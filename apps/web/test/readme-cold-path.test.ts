@@ -30,6 +30,43 @@ describe('public README cold path', () => {
     expect(next.highlighted).toBe(true); expect(next.html).toContain('shiki');
     expect(loadMarkdown).toHaveBeenCalledTimes(2);
   });
+  it('renders inline prose without probing R2 and still reuses highlighted code', async () => {
+    const get = vi.fn(async () => ({ text: async () => '<pre class="shiki">cached</pre>' }));
+    const loadMarkdown = vi.fn();
+    const options = { r2: { get } as never, skillId: 'inline', readmeVersion: 1, loadMarkdown };
+    const prose = await getPublicReadmeHtml({ ...options, inlineMarkdown: '# Prose' });
+    expect(prose.html).toContain('<h1>Prose</h1>');
+    expect(get).not.toHaveBeenCalled();
+    const code = await getPublicReadmeHtml({ ...options, inlineMarkdown: '```js\nlet x;\n```' });
+    expect(code.html).toContain('shiki');
+    expect(get).toHaveBeenCalledOnce();
+    expect(loadMarkdown).not.toHaveBeenCalled();
+  });
+  it('makes inline code readable before the highlighted object arrives', async () => {
+    const object = Promise.withResolvers<{ text: () => Promise<string> }>();
+    const onReadable = vi.fn();
+    const highlighted = getPublicReadmeHtml({
+      skillId: 'delayed', readmeVersion: 1,
+      r2: { get: () => object.promise } as never,
+      inlineMarkdown: '```js\nconst a = 1;\n```\n<script>alert(1)</script>',
+      loadMarkdown: vi.fn(), onReadable,
+    });
+    const html = onReadable.mock.calls[0][0];
+    expect(html).toContain('const a = 1;');
+    expect(html).not.toContain('<script>');
+    object.resolve({ text: async () => '<pre class="shiki">const a = 1;</pre>' });
+    await expect(highlighted).resolves.toEqual({ html: '<pre class="shiki">const a = 1;</pre>', highlighted: true });
+  });
+  it('reads R2 prose once on navigation and recovers from an unavailable source using existing HTML', async () => {
+    const get = vi.fn(async () => ({ text: async () => '<p>Stored HTML</p>' }));
+    const loadMarkdown = vi.fn<() => Promise<string | null>>().mockResolvedValueOnce('# Article').mockRejectedValueOnce(new Error('Source unavailable'));
+    const options = { skillId: 'source', readmeVersion: 1, r2: { get } as never, onReadable: vi.fn(), loadMarkdown };
+    expect((await getPublicReadmeHtml(options)).html).toContain('<h1>Article</h1>');
+    expect(get).not.toHaveBeenCalled();
+    expect((await getPublicReadmeHtml(options)).html).toBe('<p>Stored HTML</p>');
+    expect(loadMarkdown).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledOnce();
+  });
   it('does not start a highlighter for prose without fenced code', async () => {
     vi.mocked(highlightReadmeHtml).mockClear();
     const waitUntil = vi.fn();

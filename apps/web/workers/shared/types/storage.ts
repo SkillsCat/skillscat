@@ -10,6 +10,7 @@ export interface FileStructure {
   indexedAt: string;
   files: DirectoryFile[];
   fileTree: FileNode[];
+  readmeOpening?: { hash: string; markdown: string };
 }
 
 export interface FileNode {

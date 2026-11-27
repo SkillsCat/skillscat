@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import SEO from '$lib/components/common/SEO.svelte';
+  import ReadmeBody from '$lib/components/skill/ReadmeBody.svelte';
   import CopyButton from '$lib/components/ui/CopyButton.svelte';
   import DeferredSkillResourcesPanel from '$lib/components/skill/DeferredSkillResourcesPanel.svelte';
   import ErrorState from '$lib/components/feedback/ErrorState.svelte';
@@ -15,6 +16,7 @@
   import { encodeSkillSlugForPath } from '$lib/skill-path';
   import { createLazyAuthSession } from '$lib/auth-session';
   import type {
+    ReadmeContent,
     SkillDetail,
     SkillCardData,
     FileNode,
@@ -43,6 +45,7 @@
       isDotFolderSkill?: boolean;
       hasReadme?: boolean;
       renderedReadme?: string;
+      readme?: ReadmeContent | Promise<ReadmeContent>;
       seo?: {
         title: string;
         description: string;
@@ -675,9 +678,6 @@
     if (!data.skill) return;
     window.location.href = `/api/skills/${encodedApiSkillSlug}/download`;
   }
-
-  // Server-rendered README HTML, already syntax highlighted.
-  const renderedReadme = $derived(data.renderedReadme || '');
 
   // Binary file extensions that cannot be previewed
   const BINARY_EXTENSIONS = new Set([
@@ -1405,7 +1405,7 @@
         {/if}
 
         <!-- SKILL.md Content -->
-        {#if data.hasReadme ?? Boolean(data.skill.readme)}
+        {#snippet readmeCard(content?: ReadmeContent)}
           <div class="card skill-content-card">
             <div class="skill-content-header">
               <svg class="w-5 h-5 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1414,11 +1414,33 @@
               <span class="skill-content-title">SKILL.md</span>
             </div>
             <div class="skill-content-divider"></div>
-            <div lang={i18n.locale() === 'ca' ? 'und' : undefined} class="prose-readme">
-              {@html renderedReadme}
-            </div>
+            {#if content && 'html' in content}
+              <div lang={i18n.locale() === 'ca' ? 'und' : undefined} class="prose-readme">
+                <ReadmeBody
+                  html={content.html}
+                  remainder={content.remainder}
+                  loadingLabel={copy.loadingFile}
+                  failureLabel={copy.readmeUnavailable}
+                  retryLabel={messages.common.tryAgain}
+                  retry={retryCurrentPage}
+                />
+              </div>
+            {:else if content}
+              <p role="status">{copy.readmeUnavailable}</p>
+              <button type="button" class="text-primary underline" onclick={retryCurrentPage}>{messages.common.tryAgain}</button>
+            {:else}
+              <p role="status" class="text-fg-muted">{copy.loadingFile}</p>
+            {/if}
           </div>
-        {/if}
+        {/snippet}
+
+        {#await data.readme ?? (data.hasReadme ? { html: data.renderedReadme ?? '' } : null)}
+          {@render readmeCard()}
+        {:then content}
+          {#if content}{@render readmeCard(content)}{/if}
+        {:catch}
+          {@render readmeCard({ failed: true })}
+        {/await}
 
         <!-- Categories -->
         {#if data.skill.categories?.length}

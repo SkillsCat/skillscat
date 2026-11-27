@@ -87,18 +87,35 @@ export async function getPublicReadmeHtml(options: {
   skillId: string;
   readmeVersion: string | number;
   waitUntil?: (promise: Promise<unknown>) => void;
+  inlineMarkdown?: string | null;
+  onReadable?: (html: string) => void;
   loadMarkdown: () => Promise<string | null>;
 }): Promise<{ html: string; highlighted: boolean }> {
   const { r2, waitUntil } = options;
   const key = buildHighlightedReadmeR2Key(options.skillId, options.readmeVersion);
+  // On an edge miss during navigation the source alone is sufficient to
+  // display the article. Probe for highlighted HTML only when it has code
+  // or when the source is unavailable (older skills may only have the HTML).
+  let source: Promise<string | null> | undefined;
+  let markdown = options.inlineMarkdown;
+  if (options.onReadable && !markdown) {
+    source = options.loadMarkdown();
+    markdown = await source.catch(() => null);
+  }
+  const readableHtml = markdown && (options.onReadable || markdown.length <= 16_384)
+    ? renderReadmeMarkdown(markdown)
+    : undefined;
+  if (readableHtml !== undefined) {
+    if (!readableHtml.includes('<pre><code')) return { html: readableHtml, highlighted: true };
+    options.onReadable?.(readableHtml);
+  }
   if (r2) {
     try {
       const cached = await r2.get(key);
       if (cached) return { html: await cached.text(), highlighted: true };
     } catch { /* Fall back to the source, never to an empty document. */ }
   }
-  const markdown = await options.loadMarkdown();
-  const plain = renderReadmeMarkdown(markdown);
+  const plain = readableHtml ?? renderReadmeMarkdown(await (source ?? options.loadMarkdown()));
   if (!plain || !plain.includes('<pre><code')) return { html: plain, highlighted: true };
 
   const render = async () => {

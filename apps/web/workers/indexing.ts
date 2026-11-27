@@ -1,3 +1,4 @@
+import { getReadmeOpeningSource } from '../src/lib/markdown/readme-opening';
 import { CURRENT_REPO_METRICS_CTE, prepareGithubRepoMetricSync } from '../src/lib/server/skill/repo-metrics';
 import { TRENDING_SNAPSHOT_KEY } from '../src/lib/server/ranking/trending-snapshot';
 import { recordDiscoveryStats, reserveDiscoveryAllowance, releaseDiscoveryAllowance, DiscoveryBudgetExhausted } from './shared/discovery-budget';
@@ -3412,7 +3413,9 @@ async function processMessage(
       repoCreatedAt: repo.created_at ? new Date(repo.created_at).getTime() : null,
     };
     const mergedPersistenceMetadata = mergeSkillPersistenceMetadata(existingSkill, persistenceMetadata);
+    const opening = getReadmeOpeningSource(skillMdContent);
     const fileStructure: FileStructure = {
+      ...(opening ? { readmeOpening: { hash: fullHash, markdown: opening } } : {}),
       commitSha: latestCommit.sha,
       indexedAt: new Date().toISOString(),
       files: directoryFiles,

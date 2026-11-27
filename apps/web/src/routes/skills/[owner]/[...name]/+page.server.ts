@@ -1,3 +1,6 @@
+import { STREAMED_README_PARAM } from '$lib/markdown/readme-protocol';
+import { streamReadmeOpening } from '$lib/server/skill/progressive-readme';
+import { getReadmeOpeningSource } from '$lib/markdown/readme-opening';
 import { filterQualityEligibleSkills } from '$lib/server/skill/quality-discovery';
 import { sanitizeSummary } from '$lib/seo/summary';
 import { localizeHref } from '$lib/seo/locale-path';
@@ -7,7 +10,6 @@ import { getSkillBySlug } from '$lib/server/db/business/detail';
 import { getLightweightRecommendedSkills, getRecommendedSkills } from '$lib/server/db/business/recommend';
 import { loadSkillReadmeFromR2 } from '$lib/server/db/business/readme';
 import { getCached } from '$lib/server/cache';
-import { renderHighlightedReadmeMarkdown } from '$lib/server/text/highlight';
 import { getPublicReadmeHtml } from '$lib/server/skill/highlighted-readme';
 import { setPublicPageCache } from '$lib/server/cache/page';
 import { buildSkillSeoPayload } from '$lib/seo/skill-seo';
@@ -172,11 +174,11 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       return finish(createNotFoundResult());
     }
 
-    const { introductions = {}, ...skill } = detail;
+    const { introductions = {}, readmeOpening, ...skill } = detail;
 
     // Indexability falls back to raw README content when the description is
     // absent. Preserve that decision (including frontmatter-only documents).
-    if (!skill.description?.trim() && !skill.readme) {
+    if (!skill.description?.trim() && !skill.readme && !readmeOpening) {
       try {
         skill.readme = await loadSkillReadmeFromR2(env, skill);
       } catch (readmeError) {
@@ -184,8 +186,9 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       }
     }
 
+    const isIndexable = () => isSeoIndexableSkill(readmeOpening && !skill.readme ? { ...skill, readme: readmeOpening } : skill);
     if (locals.locale === 'zh-CN') {
-      if (!introductions['zh-CN'] || !isSeoIndexableSkill(skill)) {
+      if (!introductions['zh-CN'] || !isIndexable()) {
         throw redirect(307, buildSkillPathFromOwnerAndName(normalizedOwner, normalizedName));
       }
     }
@@ -195,26 +198,29 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
     // Start the readme and bookmark work immediately: neither depends on the
     // recommend cache read below, so they should overlap with it instead of
     // waiting for one extra R2 round trip before they can begin.
-    const renderedReadmePromise = timed(
+    const loadRenderedReadme = (onOpening?: (markdown: string) => void) => timed(
       'readme_html',
       async (): Promise<string> => {
         const loadRawReadme = async () => {
           // An empty D1 value also falls back to R2, as getSkillBySlug did.
           // Retain source presence even if rendering produces empty HTML.
-          if (!skill.readme) skill.readme = await loadSkillReadmeFromR2(env, skill);
+          if (!skill.readme) skill.readme = await loadSkillReadmeFromR2(env, skill, readmeOpening ? undefined : onOpening);
           return skill.readme;
         };
 
         if (skill.visibility !== 'public') {
           // Private skills never touch shared caches; highlight per request.
           const rawReadme = await loadRawReadme();
-          return rawReadme ? renderHighlightedReadmeMarkdown(rawReadme) : '';
+          if (!rawReadme) return '';
+          const { renderHighlightedReadmeMarkdown } = await import('$lib/server/text/highlight');
+          return renderHighlightedReadmeMarkdown(rawReadme);
         }
 
         // Version-keyed (updatedAt/indexedAt) so entries are immutable after a
         // skill update: colo-local Cache API in front of the R2 derived object.
         const readmeVersion = skill.contentHash ?? skill.currentVersionId ?? skill.updatedAt ?? skill.indexedAt ?? 0;
-        const { data } = await getCached(
+        const readable = isDataRequest && waitUntil ? Promise.withResolvers<string>() : null;
+        const highlighted = getCached(
           `readme:html:display:v2:${skill.id}:${readmeVersion}`,
           () => getPublicReadmeHtml({
             r2: env.R2,
@@ -222,16 +228,31 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
             readmeVersion,
             waitUntil,
             loadMarkdown: loadRawReadme,
+            inlineMarkdown: skill.readme,
+            onReadable: readable?.resolve,
           }),
           README_HTML_CACHE_TTL,
-          { waitUntil, shouldCache: (result) => result.highlighted }
-        );
-        return data.html;
+          { waitUntil, shouldCache: (result) => result.highlighted && Boolean(result.html) }
+        ).then(({ data }) => data.html);
+        if (readable && waitUntil) {
+          // On an edge miss the plain article can win. Finish the same lookup so
+          // later visitors can reuse the highlighted result without another render.
+          waitUntil(highlighted.catch(() => undefined));
+          return Promise.race([readable.promise, highlighted]);
+        }
+        return highlighted;
       },
       'secondary'
-    );
+    ).then((html) => (html || skill.readme) ? { html } : null).catch((error: unknown) => {
+      console.error('Failed to render/read cached SKILL.md HTML:', error);
+      return { failed: true } as const;
+    });
 
-    void renderedReadmePromise.catch(() => undefined);
+    const legacyData = isDataRequest && new URL(request.url).searchParams.get(STREAMED_README_PARAM) !== '1';
+    const streamContent = isDataRequest && !legacyData && skill.visibility === 'public';
+    const renderedReadmePromise = streamContent
+      ? streamReadmeOpening(readmeOpening ?? getReadmeOpeningSource(skill.readme ?? ''), loadRenderedReadme)
+      : loadRenderedReadme();
 
     const isBookmarkedPromise = shouldDeferUserState
       ? Promise.resolve(false)
@@ -245,7 +266,10 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
           return !!bookmark;
         },
         'secondary'
-      );
+      ).catch((error: unknown) => {
+        console.error('Failed to load bookmark state:', error);
+        return false;
+      });
 
     let readyRecommendations: SkillCardData[] | undefined;
     const recommendSkillsPromise = (async () => {
@@ -365,22 +389,12 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       return items;
     });
 
-    // Keep links in direct SSR. During a public client navigation the sidebar
-    // can arrive on the same data stream after the skill and README are visible.
-    const [renderedReadmeResult, isBookmarkedResult] = await Promise.allSettled([
-      renderedReadmePromise,
-      isBookmarkedPromise,
-    ]);
+    // Direct HTML includes the article for crawlers and readers without JS.
+    // SvelteKit serializes the promise as a later chunk on client navigation.
+    const readme = streamContent ? renderedReadmePromise : await renderedReadmePromise;
 
-    const renderedReadme = renderedReadmeResult.status === 'fulfilled'
-      ? renderedReadmeResult.value
-      : (console.error('Failed to render/read cached SKILL.md HTML:', renderedReadmeResult.reason), '');
-
-    const isBookmarked = isBookmarkedResult.status === 'fulfilled'
-      ? isBookmarkedResult.value
-      : (console.error('Failed to load bookmark state:', isBookmarkedResult.reason), false);
-
-    const hasChineseIntroduction = Boolean(introductions['zh-CN']) && isSeoIndexableSkill(skill);
+    const seoIndexable = isIndexable();
+    const hasChineseIntroduction = Boolean(introductions['zh-CN']) && seoIndexable;
     const localizedSkill: SkillDetail = { ...skill,
       summary: locals.locale === 'zh-CN' ? introductions['zh-CN'] : introductions.en ?? sanitizeSummary(skill.summary),
       description: locals.locale === 'zh-CN' ? introductions['zh-CN'] ?? skill.description : skill.description?.trim() || introductions.en || null,
@@ -388,9 +402,7 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
 
     // Determine if this is a dot-folder skill (e.g., .claude/SKILL.md)
     const isDotFolderSkill = skill.skillPath ? /^\.[\w-]+/.test(skill.skillPath) : false;
-    const hasReadme = Boolean(skill.readme) || Boolean(renderedReadme);
-    // Avoid sending both raw markdown and rendered HTML in the same data payload.
-    const skillForClient: SkillDetail = hasReadme ? { ...localizedSkill, readme: null } : localizedSkill;
+    const skillForClient: SkillDetail = { ...localizedSkill, readme: null };
     const install = buildSkillInstallData(skillForClient);
     const seo = buildSkillSeoPayload(localizedSkill, locals.locale === 'zh-CN' || locals.locale === 'ca' ? locals.locale : 'en');
 
@@ -408,21 +420,24 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       setHeaders({ [PUBLIC_SKILL_HTML_CACHE_HEADER]: '1' });
     }
 
-    const streamRecommendations = isDataRequest && skill.visibility === 'public' && !readyRecommendations;
+    const streamRecommendations = isDataRequest && shouldDeferUserState && !readyRecommendations;
     return finish({
       skill: skillForClient,
       install,
-      renderedReadme,
+      readme,
+      ...(legacyData && {
+        hasReadme: Boolean(readme && 'html' in readme),
+        renderedReadme: readme && 'html' in readme ? readme.html : '',
+      }),
       recommendSkills: streamRecommendations ? [] : await recommendSkillsPromise,
       streamedRecommendations: streamRecommendations ? recommendSkillsPromise : undefined,
-      isBookmarked: shouldDeferUserState ? false : isBookmarked,
+      isBookmarked: await isBookmarkedPromise,
       isAuthenticated: shouldDeferUserState ? false : Boolean(readPrincipal),
       deferUserState: shouldDeferUserState,
       trackPublicAccessClientSide: shouldDeferUserState,
       isDotFolderSkill,
-      hasReadme,
       seo,
-      seoIndexable: isSeoIndexableSkill(skill),
+      seoIndexable,
       hasChineseIntroduction,
     });
   } catch (error) {

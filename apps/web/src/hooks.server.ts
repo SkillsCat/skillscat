@@ -546,7 +546,7 @@ async function maybeRespondWithCachedSkillHtml(
   );
 }
 
-async function shouldSkipAuthForSharedSkillHtml(
+async function shouldRenderSkillAnonymously(
   event: Parameters<Handle>[0]['event']
 ): Promise<boolean> {
   if (!isSkillRouteRequest(event)) {
@@ -556,6 +556,15 @@ async function shouldSkipAuthForSharedSkillHtml(
   const slug = getSkillSlugFromPathname(event.url.pathname);
   if (!slug) {
     return false;
+  }
+
+  // The page load itself checks visibility and permissions in its slug query.
+  // With no credentials and no HTML cache to consult, a preliminary visibility
+  // lookup would add a serial Cache API read (and a D1 round trip on a miss).
+  const cookie = event.request.headers.get('cookie');
+  if (event.isDataRequest && !event.request.headers.has('authorization')
+    && (!cookie || cookie === `${LOCALE_COOKIE_NAME}=${event.locals.locale}`)) {
+    return true;
   }
 
   return await resolveSkillPageVisibility(event, slug) === 'public';
@@ -1009,7 +1018,7 @@ const baseHandle: Handle = async ({ event, resolve }) => {
   }
 
   const shouldSkipAuthForHome = isHomeRouteRequest(event);
-  const shouldSkipAuthForSharedSkill = await shouldSkipAuthForSharedSkillHtml(event);
+  const shouldSkipAuthForSharedSkill = await shouldRenderSkillAnonymously(event);
   const shouldSkipAuthForPublicDiscovery = isPublicDiscoveryRouteRequest(event);
 
   // During build or if env is not available, skip auth

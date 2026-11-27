@@ -1,3 +1,4 @@
+import { getReadmeOpeningSource, LONG_README_LENGTH, README_OPENING_LIMIT, README_SAMPLE_LIMIT } from '$lib/markdown/readme-opening';
 import type { SkillDetail } from '$lib/types';
 import { buildGithubSkillR2Keys, buildUploadSkillR2Key } from '$lib/skill-path';
 import type { DbEnv } from '$lib/server/db/shared/types';
@@ -9,33 +10,45 @@ export type SkillReadmeLookupInput = Pick<
 
 export async function loadSkillReadmeFromR2(
   env: Pick<DbEnv, 'R2'>,
-  skill: SkillReadmeLookupInput
+  skill: SkillReadmeLookupInput,
+  onOpening?: (markdown: string) => void
 ): Promise<string | null> {
   if (!env.R2) return null;
 
-  let readme: string | null = null;
+  const paths = skill.sourceType === 'upload'
+    ? [buildUploadSkillR2Key(skill.slug, 'SKILL.md')].filter(Boolean)
+    : buildGithubSkillR2Keys(skill.repoOwner, skill.repoName, skill.skillPath, 'SKILL.md');
+  for (const path of new Set(paths)) {
+    const object = await env.R2.get(path);
+    if (!object) continue;
+    if (!onOpening || object.size < LONG_README_LENGTH || !object.body) return object.text();
 
-  if (skill.sourceType === 'upload') {
-    const canonicalPath = buildUploadSkillR2Key(skill.slug, 'SKILL.md');
-    if (canonicalPath) {
-      const object = await env.R2.get(canonicalPath);
-      if (object) {
-        readme = await object.text();
+    // Consume the same body once. A UTF-8 code point can straddle two chunks.
+    const reader = object.body.getReader();
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let sample = '';
+    let nextSampleSize = README_OPENING_LIMIT;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        parts.push(text);
+        if (nextSampleSize <= README_SAMPLE_LIMIT) {
+          sample += text.slice(0, README_SAMPLE_LIMIT - sample.length);
+          if (sample.length >= nextSampleSize) {
+            const opening = getReadmeOpeningSource(sample, object.size);
+            nextSampleSize = opening ? Infinity : sample.length + README_OPENING_LIMIT;
+            if (opening) onOpening(opening);
+          }
+        }
       }
-    }
-  } else {
-    const candidatePaths = new Set<string>(
-      buildGithubSkillR2Keys(skill.repoOwner, skill.repoName, skill.skillPath, 'SKILL.md')
-    );
-
-    for (const path of candidatePaths) {
-      const object = await env.R2.get(path);
-      if (object) {
-        readme = await object.text();
-        break;
-      }
+      parts.push(decoder.decode());
+      return parts.join('');
+    } finally {
+      reader.releaseLock();
     }
   }
-
-  return readme;
+  return null;
 }

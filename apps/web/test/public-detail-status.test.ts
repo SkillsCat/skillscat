@@ -116,8 +116,7 @@ describe('lazy skill README loading', () => {
       fetch: vi.fn(), setHeaders, isDataRequest: false,
     } as never);
     expect(loadSkillReadmeFromR2).toHaveBeenCalledOnce();
-    expect(result.renderedReadme).toContain('R2 instructions');
-    expect(result.hasReadme).toBe(true);
+    expect(result.readme).toEqual({ html: '# R2 instructions' });
     expect(result.skill?.readme).toBeNull();
   });
 
@@ -142,27 +141,32 @@ describe('lazy skill README loading', () => {
     expect(getSkillBySlug).toHaveBeenCalledWith(expect.anything(), 'acme/cached', null, expect.any(Function), true);
     expect(loadSkillReadmeFromR2).not.toHaveBeenCalled();
     expect(renderReadmeMarkdown).not.toHaveBeenCalled();
-    expect(result.renderedReadme).toBe('<h1>Cached README</h1>');
-    expect(result.hasReadme).toBe(true);
+    expect(await result.readme).toEqual({ html: '<h1>Cached README</h1>' });
+    if (isDataRequest) expect(result).toMatchObject({ hasReadme: true, renderedReadme: '<h1>Cached README</h1>' });
     expect(result.skill?.readme).toBeNull();
   });
 
-  it('returns the public skill before pending navigation recommendations and keeps their result', async () => {
+  it('returns the public skill before either its README or its recommendations resolve', async () => {
     const skill = {
       id: 'early', name: 'Early', slug: 'acme/early', description: 'Description',
       repoOwner: 'acme', repoName: 'early', visibility: 'public', categories: [],
-      readme: 'Read this first.', indexedAt: 123, updatedAt: 123, stars: 0,
+      readme: null, indexedAt: 123, updatedAt: 123, stars: 0,
     };
     getSkillBySlug.mockResolvedValue(skill);
+    const markdown = Promise.withResolvers<string>();
+    loadSkillReadmeFromR2.mockReturnValue(markdown.promise);
     const pending = Promise.withResolvers<{ recommendSkills: typeof skill[] }>();
     readCachedRecommendSkills.mockReturnValue(pending.promise);
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
     const result = await load({
       params: { owner: 'acme', name: 'early' }, platform: createPlatform(),
-      locals: { user: null, locale: 'en' }, request: new Request('https://skills.cat/skills/acme/early'),
+      locals: { user: null, locale: 'en' }, request: new Request('https://skills.cat/skills/acme/early/__data.json?sc_readme=1'),
       fetch: vi.fn(), setHeaders: createHeadersRecorder().setHeaders, isDataRequest: true,
     } as never);
-    expect(result.renderedReadme).toBe('Read this first.');
+    expect(result.skill?.slug).toBe('acme/early');
+    expect(result.readme).toBeInstanceOf(Promise);
+    markdown.resolve('Read this first.');
+    await expect(result.readme).resolves.toEqual({ html: 'Read this first.' });
     expect(result.recommendSkills).toEqual([]);
     const related = { ...skill, id: 'related', slug: 'acme/related' };
     pending.resolve({ recommendSkills: [related] });
@@ -190,7 +194,7 @@ describe('lazy skill README loading', () => {
     } as never);
     expect(loadSkillReadmeFromR2).toHaveBeenCalledOnce();
     expect(result.seoIndexable).toBe(true);
-    expect(result.hasReadme).toBe(true);
+    expect(result.readme).toEqual({ html: '<h1>Instructions</h1>' });
   });
 });
 

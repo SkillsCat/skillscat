@@ -175,3 +175,6 @@ export interface ScanResult {
   found: SkillMdLocation[];
   truncated: boolean;
 }
+
+export type ReadmeRemainder = { append: string } | { replace: string } | { failed: true };
+export type ReadmeContent = { html: string; remainder?: Promise<ReadmeRemainder> } | { failed: true } | null;

@@ -195,6 +195,31 @@ describe('discovery HTML cache', () => {
     }
   );
 
+  it.each([undefined, 'sc_locale=en'])('avoids a duplicate slug lookup on anonymous skill navigation (%s)', async (cookie) => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ pathname: '/skills/acme/demo', routeId: '/skills/[owner]/[...name]', waitUntil: () => {}, cookie });
+    event.isDataRequest = true;
+    const resolve = vi.fn(async () => new Response('{}'));
+    await handle({ event, resolve } as never);
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({
+      locals: expect.objectContaining({ authPrincipal: null, user: null }),
+    }), expect.anything());
+    expect(mocks.getCurrentSkillVisibility).not.toHaveBeenCalled();
+    expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+  });
+
+  it.each(['Cookie', 'Authorization'])('keeps private skill navigation with a %s header on the auth path', async (header) => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ pathname: '/skills/acme/private', routeId: '/skills/[owner]/[...name]', waitUntil: () => {} });
+    event.isDataRequest = true;
+    event.request.headers.set(header, header === 'Cookie' ? 'better-auth.session_token=fixture' : 'Bearer fixture');
+    mocks.getCurrentSkillVisibility.mockResolvedValueOnce('private');
+    await handle({ event, resolve: vi.fn(async () => new Response('{}')) } as never);
+    expect(mocks.createAuth).toHaveBeenCalledOnce();
+    expect(mocks.getCurrentSkillVisibility).toHaveBeenCalledOnce();
+    expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+  });
+
   it('keeps navigation data outside the HTML cache and preserves its existing session resolution', async () => {
     const { handle } = await import('../src/hooks.server');
     const event = discoveryEvent({ pathname: '/recent', routeId: '/recent', waitUntil: () => {} });

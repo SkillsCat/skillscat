@@ -1,3 +1,4 @@
+import { README_OPENING_LIMIT } from '$lib/markdown/readme-opening';
 import { parseLocalizedSummaries, sanitizeSummary, SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
 import type { SkillDetail } from '$lib/types';
 import { buildSkillSecuritySummary } from '$lib/server/skill/security-summary';
@@ -17,6 +18,7 @@ interface SkillDetailRow {
   skill_path: string | null;
   summary: string | null;
   content_hash: string | null;
+  readmeOpening?: string | null;
   introductionsJson?: string | null;
   stars: number | null;
   forks: number | null;
@@ -91,12 +93,17 @@ export async function getSkillBySlug(
   principalInput?: string | null | SkillAccessPrincipal,
   timingCollector?: TimingCollector,
   forPageRender = false
-): Promise<(SkillDetail & { introductions?: ReturnType<typeof parseLocalizedSummaries> }) | null> {
+): Promise<(SkillDetail & { readmeOpening?: string; introductions?: ReturnType<typeof parseLocalizedSummaries> }) | null> {
   if (!env.DB) return null;
 
   // One slug lookup also retrieves the two current public introductions for
   // page rendering. The (skill_id, locale) primary key bounds the subquery.
-  const introductionsColumn = forPageRender ? `
+  const pageColumns = forPageRender ? `
+        CASE WHEN s.visibility = 'public' AND json_valid(s.file_structure) THEN
+          CASE WHEN json_extract(s.file_structure, '$.readmeOpening.hash') = s.content_hash
+            THEN substr(json_extract(s.file_structure, '$.readmeOpening.markdown'), 1, ${README_OPENING_LIMIT})
+          END
+        END AS readmeOpening,
         CASE WHEN s.visibility = 'public' THEN (
           SELECT json_group_object(l.locale, l.summary)
           FROM skill_localizations l
@@ -118,7 +125,7 @@ export async function getSkillBySlug(
         s.repo_name,
         s.github_url,
         s.skill_path,
-        s.summary,${introductionsColumn}
+        s.summary,${pageColumns}
         COALESCE(s.content_hash, s.commit_sha, CAST(s.indexed_at AS TEXT)) AS content_hash,
         s.stars,
         s.forks,
@@ -326,6 +333,7 @@ export async function getSkillBySlug(
     skillPath: skillData.skill_path || '',
     summary: sanitizeSummary(skillData.summary),
     contentHash: skillData.content_hash,
+    ...(typeof skillData.readmeOpening === 'string' ? { readmeOpening: skillData.readmeOpening } : {}),
     ...(skillData.introductionsJson
       ? { introductions: parseLocalizedSummaries(JSON.parse(skillData.introductionsJson)) }
       : {}),
