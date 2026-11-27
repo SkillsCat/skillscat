@@ -1,0 +1,1325 @@
+{
+  "at": "2026-11-27T04:40:50+00:00",
+  "sourceCommit": "828e06c51a48d49c3e79a6204a0da4de005c584c",
+  "sourceTree": "17f86302ca560232894727c83bf6d6fe7319ad03",
+  "priorSourceDigest": "4868c0069aba930bdbbda4c3f65d5739cbe854f47e733d283e66dcb75f27ab67",
+  "local": {
+    "tests": 1076,
+    "files": 138,
+    "typecheck": {
+      "errors": 0,
+      "warnings": 0
+    },
+    "lint": "pass",
+    "build": "pass",
+    "workerDryRun": [
+      "web",
+      "indexing"
+    ],
+    "browserSkew": [
+      "old-client/new-server",
+      "new-client/old-server",
+      "new-client/new-server"
+    ],
+    "headings": 1000,
+    "coldStream": [
+      "private 404",
+      "stale preview",
+      "no-JS SSR",
+      "navigation under service worker",
+      "back navigation",
+      "first DOM node and selection preserved"
+    ],
+    "fixtureSourceBytes": 94014,
+    "R2LatencyMs": 300,
+    "chunkDelayMs": 20,
+    "chunkBytes": 8192,
+    "benchmarks": [
+      {
+        "n": 6,
+        "port": 4394,
+        "first": 614,
+        "full": 614,
+        "preserved": true
+      },
+      {
+        "n": 6,
+        "port": 4395,
+        "first": 22,
+        "full": 603,
+        "preserved": true
+      },
+      {
+        "n": 7,
+        "port": 4395,
+        "first": 334,
+        "full": 587,
+        "preserved": true
+      },
+      {
+        "n": 7,
+        "port": 4394,
+        "first": 594,
+        "full": 594,
+        "preserved": true
+      },
+      {
+        "n": 8,
+        "port": 4394,
+        "first": 603,
+        "full": 603,
+        "preserved": true
+      },
+      {
+        "n": 8,
+        "port": 4395,
+        "first": 17,
+        "full": 592,
+        "preserved": true
+      },
+      {
+        "n": 9,
+        "port": 4395,
+        "first": 332,
+        "full": 584,
+        "preserved": true
+      },
+      {
+        "n": 9,
+        "port": 4394,
+        "first": 594,
+        "full": 594,
+        "preserved": true
+      },
+      {
+        "n": 10,
+        "port": 4394,
+        "first": 591,
+        "full": 591,
+        "preserved": true
+      },
+      {
+        "n": 10,
+        "port": 4395,
+        "first": 21,
+        "full": 589,
+        "preserved": true
+      },
+      {
+        "n": 11,
+        "port": 4395,
+        "first": 333,
+        "full": 581,
+        "preserved": true
+      },
+      {
+        "n": 11,
+        "port": 4394,
+        "first": 595,
+        "full": 595,
+        "preserved": true
+      },
+      {
+        "n": 6,
+        "port": 4394,
+        "first": 19,
+        "full": 19,
+        "preserved": true
+      },
+      {
+        "n": 6,
+        "port": 4395,
+        "first": 20,
+        "full": 21,
+        "preserved": true
+      },
+      {
+        "n": 7,
+        "port": 4395,
+        "first": 14,
+        "full": 15,
+        "preserved": true
+      },
+      {
+        "n": 7,
+        "port": 4394,
+        "first": 18,
+        "full": 18,
+        "preserved": true
+      }
+    ],
+    "baselinePort": 4394,
+    "candidatePort": 4395
+  },
+  "productionVersions": {
+    "indexing": {
+      "deployed": "42866b33-eef3-40a8-802c-46c7038fdf60",
+      "previous": "3725bc4d-b881-467b-a67d-5389067956c4",
+      "percent": 100,
+      "deployedAt": "2026-11-27T04:33:38.512864Z",
+      "matchedBindings": 22,
+      "compatibilityDate": "2025-01-01",
+      "flags": [
+        "nodejs_compat"
+      ],
+      "cron": []
+    },
+    "preview": {
+      "deployed": "3cd9b977-9e5e-4203-8cda-6e5e84730e3e",
+      "previous": "9ee0319d-0ef3-49d0-918f-504f79047ea4",
+      "percent": 100,
+      "deployedAt": "2026-11-27T04:33:43.018366Z",
+      "matchedBindings": 29,
+      "compatibilityDate": "2025-01-01",
+      "flags": [
+        "nodejs_compat"
+      ],
+      "cron": []
+    }
+  },
+  "retainedAssets": {
+    "previousReachable": 222,
+    "preserved": 435,
+    "downloadedMissing": 106,
+    "entries": [
+      "/_app/immutable/entry/app.CujenQAE.js",
+      "/_app/immutable/entry/start.PTCg-Yq9.js"
+    ]
+  },
+  "http": [
+    {
+      "path": "/docs",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 44245,
+      "at": "2026-11-27T04:34:47.533Z",
+      "title": "SkillsCat Documentation",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/docs",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 44245,
+      "at": "2026-11-27T04:34:48.288Z",
+      "title": "SkillsCat Documentation",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/ca/docs",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 45561,
+      "at": "2026-11-27T04:34:48.638Z",
+      "title": "Documentació de SkillsCat",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/zh-CN/docs",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 44493,
+      "at": "2026-11-27T04:34:48.886Z",
+      "title": "SkillsCat 使用文档",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/privacy",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 35185,
+      "at": "2026-11-27T04:34:49.530Z",
+      "title": "Privacy Policy - SkillsCat",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/terms",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 35150,
+      "at": "2026-11-27T04:34:49.805Z",
+      "title": "Terms of Service - SkillsCat",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/recent",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 126118,
+      "at": "2026-11-27T04:34:50.493Z",
+      "title": "Recently Added - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/recent?page=2",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=60, stale-while-revalidate=180, private=Set-Cookie",
+      "bytes": 131524,
+      "at": "2026-11-27T04:34:51.009Z",
+      "title": "Recently Added - Page 2 - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/top",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 127827,
+      "at": "2026-11-27T04:34:51.821Z",
+      "title": "Top Rated - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/trending",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 134819,
+      "at": "2026-11-27T04:34:53.028Z",
+      "title": "Trending Skills - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/trending?page=2",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=60, stale-while-revalidate=180, private=Set-Cookie",
+      "bytes": 124934,
+      "at": "2026-11-27T04:34:53.518Z",
+      "title": "Trending Skills - Page 2 - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/search?q=testing",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=60, stale-while-revalidate=300, private=Set-Cookie",
+      "bytes": 238156,
+      "at": "2026-11-27T04:34:53.780Z",
+      "title": "Search: testing - SkillsCat",
+      "links": 50,
+      "robots": "noindex, follow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/search?q=zxqvfybpw61124",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=60, stale-while-revalidate=300, private=Set-Cookie",
+      "bytes": 47735,
+      "at": "2026-11-27T04:34:54.050Z",
+      "title": "Search: zxqvfybpw61124 - SkillsCat",
+      "links": 0,
+      "robots": "noindex, follow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/search?q=testing&page=101",
+      "status": 404,
+      "expected": 404,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=60, stale-while-revalidate=300",
+      "bytes": 25815,
+      "at": "2026-11-27T04:34:54.293Z",
+      "title": "404 - SkillsCat",
+      "links": 0,
+      "robots": "noindex, nofollow",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/categories",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 136862,
+      "at": "2026-11-27T04:34:54.826Z",
+      "title": "Categories - SkillsCat",
+      "links": 0,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/category/testing",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 131805,
+      "at": "2026-11-27T04:34:55.305Z",
+      "title": "Testing - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/category/testing?page=2",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=120, stale-while-revalidate=600, private=Set-Cookie",
+      "bytes": 127057,
+      "at": "2026-11-27T04:34:55.669Z",
+      "title": "Testing - Page 2 - SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/category/zxqvfybpw61124",
+      "status": 404,
+      "expected": 404,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 37447,
+      "at": "2026-11-27T04:34:55.982Z",
+      "title": "Category Not Found - SkillsCat",
+      "links": 0,
+      "robots": "noindex, nofollow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/u/anthropics",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=1800, stale-while-revalidate=3600, private=Set-Cookie",
+      "bytes": 125325,
+      "at": "2026-11-27T04:34:56.264Z",
+      "title": "anthropics AI Agent Skills (126) | SkillsCat",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/u/anthropics?page=2",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=1800, stale-while-revalidate=3600, private=Set-Cookie",
+      "bytes": 120497,
+      "at": "2026-11-27T04:34:56.528Z",
+      "title": "anthropics AI Agent Skills (126) | SkillsCat - Page 2",
+      "links": 24,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/u/zxqvfybpw61124",
+      "status": 404,
+      "expected": 404,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "public, max-age=0, s-maxage=1800, stale-while-revalidate=3600",
+      "bytes": 38811,
+      "at": "2026-11-27T04:34:56.909Z",
+      "title": "User Not Found - SkillsCat",
+      "links": 0,
+      "robots": "noindex, nofollow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/org/yottameta",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 37745,
+      "at": "2026-11-27T04:34:57.415Z",
+      "title": "YottaMeta Organization AI Agent Skills | SkillsCat",
+      "links": 0,
+      "robots": "noindex, follow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/org/zxqvfybpw61124",
+      "status": 404,
+      "expected": 404,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": "no-store",
+      "bytes": 35081,
+      "at": "2026-11-27T04:34:57.793Z",
+      "title": "Organization Not Found - SkillsCat",
+      "links": 0,
+      "robots": "noindex, nofollow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/skills/anthropics/skills/academy-guide",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 89563,
+      "at": "2026-11-27T04:34:58.440Z",
+      "title": "academy-guide | Docs Gen AI Agent Skill | SkillsCat",
+      "links": 8,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "install": true,
+      "article": true,
+      "ok": true
+    },
+    {
+      "path": "/skills/anthropics/skills/algorithmic-art",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 150697,
+      "at": "2026-11-27T04:34:58.909Z",
+      "title": "algorithmic-art | Code Gen AI Agent Skill | SkillsCat",
+      "links": 10,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "install": true,
+      "article": true,
+      "ok": true
+    },
+    {
+      "path": "/skills/zazzles2908/mini-agent-acp/template-skill",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 72898,
+      "at": "2026-11-27T04:34:59.317Z",
+      "title": "template-skill | Code Gen AI Agent Skill | SkillsCat",
+      "links": 10,
+      "robots": "noindex, follow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "install": true,
+      "article": true,
+      "ok": true
+    },
+    {
+      "path": "/skills/google-labs-code/stitch-skills/design-md",
+      "status": 200,
+      "expected": 200,
+      "type": "text/html",
+      "cache": "MISS",
+      "cdn": "MISS",
+      "cacheControl": "no-store",
+      "bytes": 102004,
+      "at": "2026-11-27T04:34:59.747Z",
+      "title": "design-md | Design AI Agent Skill | SkillsCat",
+      "links": 10,
+      "robots": "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "install": true,
+      "article": true,
+      "ok": true
+    },
+    {
+      "path": "/skills/zxqvfybpw61124/missing",
+      "status": 404,
+      "expected": 404,
+      "type": "text/html",
+      "cache": null,
+      "cdn": "BYPASS",
+      "cacheControl": null,
+      "bytes": 34409,
+      "at": "2026-11-27T04:35:00.073Z",
+      "title": "Skill Not Found - SkillsCat",
+      "links": 0,
+      "robots": "noindex, nofollow, noarchive",
+      "entries": [
+        "_app/immutable/entry/start.W9Y8jft6.js",
+        "_app/immutable/entry/app.CKI1zJmq.js"
+      ],
+      "ok": true
+    },
+    {
+      "path": "/_app/version.json",
+      "status": 200,
+      "expected": 200,
+      "type": "application/json",
+      "cache": null,
+      "cdn": "MISS",
+      "cacheControl": "no-cache",
+      "bytes": 27,
+      "at": "2026-11-27T04:35:00.633Z",
+      "sha256": "1be89c909529ed7955078ac3f64e6df9080133edcc0e0c9dc12d73b355718a87",
+      "ok": true
+    },
+    {
+      "path": "/sw.js",
+      "status": 200,
+      "expected": 200,
+      "type": "text/javascript",
+      "cache": null,
+      "cdn": "MISS",
+      "cacheControl": "public, max-age=0, must-revalidate",
+      "bytes": 5147,
+      "at": "2026-11-27T04:35:01.042Z",
+      "sha256": "d07af278dbe628fe3a634232c486c9eda6e527f9850badb3995bf536ef70e29b",
+      "ok": true
+    },
+    {
+      "at": "2026-11-27T04:36:26.748Z",
+      "path": "/",
+      "status": 200,
+      "cache": "MISS",
+      "cacheControl": "no-store",
+      "title": "SkillsCat | AI Agent Skill Registry and CLI",
+      "hasSkillLink": true,
+      "buildEntry": "_app/immutable/entry/app.CKI1zJmq.js",
+      "ok": true
+    }
+  ],
+  "cacheAndPriorAssets": [
+    {
+      "path": "/docs",
+      "ok": true,
+      "status": 200,
+      "cache": "HIT",
+      "cdn": "BYPASS",
+      "colo": "HKG",
+      "serverTiming": "ssr_cache;dur=7.0;desc=\"HIT\", cfCacheStatus;desc=\"BYPASS\", cfEdge;dur=44,cfOrigin;dur=0"
+    },
+    {
+      "path": "/privacy",
+      "ok": true,
+      "status": 200,
+      "cache": "HIT",
+      "cdn": "BYPASS",
+      "colo": "HKG",
+      "serverTiming": "ssr_cache;dur=8.0;desc=\"HIT\", cfCacheStatus;desc=\"BYPASS\", cfEdge;dur=98,cfOrigin;dur=0"
+    },
+    {
+      "path": "/docs",
+      "ok": true,
+      "status": 200,
+      "cache": "HIT",
+      "cdn": "BYPASS",
+      "colo": "HKG",
+      "serverTiming": "ssr_cache;dur=5.0;desc=\"HIT\", cfCacheStatus;desc=\"BYPASS\", cfEdge;dur=33,cfOrigin;dur=0"
+    },
+    {
+      "path": "/_app/immutable/entry/app.CujenQAE.js",
+      "ok": true,
+      "status": 200,
+      "cache": null,
+      "cdn": "MISS",
+      "colo": "HKG"
+    },
+    {
+      "path": "/_app/immutable/entry/start.PTCg-Yq9.js",
+      "ok": true,
+      "status": 200,
+      "cache": null,
+      "cdn": "MISS",
+      "colo": "HKG"
+    }
+  ],
+  "browser": {
+    "at": "2026-11-27T04:36:26.105Z",
+    "checks": [
+      {
+        "tag": "home-direct",
+        "status": 200,
+        "title": "SkillsCat | AI Agent Skill Registry and CLI",
+        "lang": "en",
+        "heading": "An open platform for discovering, sharing, and installing AI Agent Skills.",
+        "cards": 36,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 1156,
+          "fcp": 1156
+        },
+        "install": false,
+        "path": "/",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "home-skill",
+        "status": 200,
+        "articleHash": "66bdbad3f8d374c6fe3387f943830e575ea2d31702f97b76add907d0c105c811",
+        "title": "design-md | Design AI Agent Skill | SkillsCat",
+        "lang": "en",
+        "heading": "design-md",
+        "cards": 0,
+        "font": "loaded",
+        "paints": {
+          "cls": 0.6338427734375,
+          "lcp": 1156,
+          "fcp": 1156
+        },
+        "articleLength": 6911,
+        "install": true,
+        "path": "/skills/google-labs-code/stitch-skills/design-md",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ],
+        "clickToHeadingMs": 512
+      },
+      {
+        "tag": "skill-reload",
+        "status": 200,
+        "articleHash": "66bdbad3f8d374c6fe3387f943830e575ea2d31702f97b76add907d0c105c811",
+        "title": "design-md | Design AI Agent Skill | SkillsCat",
+        "lang": "en",
+        "heading": "design-md",
+        "cards": 10,
+        "font": "loaded",
+        "paints": {
+          "cls": 0.00019921875000000001,
+          "lcp": 488,
+          "fcp": 488
+        },
+        "articleLength": 6911,
+        "install": true,
+        "path": "/skills/google-labs-code/stitch-skills/design-md",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "home-second",
+        "status": 200,
+        "title": "SkillsCat | AI Agent Skill Registry and CLI",
+        "lang": "en",
+        "heading": "An open platform for discovering, sharing, and installing AI Agent Skills.",
+        "cards": 36,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 416,
+          "fcp": 416
+        },
+        "install": false,
+        "path": "/",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "home-trending",
+        "status": 200,
+        "title": "Trending Skills - SkillsCat",
+        "lang": "en",
+        "heading": "Trending Skills",
+        "cards": 24,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 416,
+          "fcp": 416
+        },
+        "install": false,
+        "path": "/trending",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ],
+        "clickToHeadingMs": 102
+      },
+      {
+        "tag": "long-direct",
+        "status": 200,
+        "articleHash": "b9563c0d868383a9fbca1ee617a629bacc89e6996c739e8eb41c01a8c798e554",
+        "title": "skill-creator | Code Gen AI Agent Skill | SkillsCat",
+        "lang": "en",
+        "heading": "skill-creator",
+        "cards": 10,
+        "font": "loaded",
+        "paints": {
+          "cls": 0.00019921875000000001,
+          "lcp": 576,
+          "fcp": 576
+        },
+        "articleLength": 31667,
+        "install": true,
+        "path": "/skills/anthropics/skills/skill-creator",
+        "ssrCache": [
+          "sd_row",
+          "sd_filetree",
+          "skill_detail",
+          "recommend_cached",
+          "readme_html",
+          "recommend",
+          "total",
+          "ssr_render",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "docs-direct",
+        "status": 200,
+        "title": "SkillsCat Documentation",
+        "lang": "en",
+        "heading": "SkillsCat Documentation",
+        "cards": 0,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 436,
+          "fcp": 436
+        },
+        "articleLength": 997,
+        "install": false,
+        "path": "/docs",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "docs-reload",
+        "status": 200,
+        "title": "SkillsCat Documentation",
+        "lang": "en",
+        "heading": "SkillsCat Documentation",
+        "cards": 0,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 400,
+          "fcp": 400
+        },
+        "articleLength": 997,
+        "install": false,
+        "path": "/docs",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "zh-docs",
+        "status": 200,
+        "title": "SkillsCat 使用文档",
+        "lang": "zh-CN",
+        "heading": "SkillsCat 使用文档",
+        "cards": 0,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 440,
+          "fcp": 440
+        },
+        "articleLength": 583,
+        "install": false,
+        "path": "/zh-CN/docs",
+        "ssrCache": [
+          "ssr_cache",
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      },
+      {
+        "tag": "ca-docs",
+        "status": 200,
+        "title": "Documentació de SkillsCat",
+        "lang": "ca",
+        "heading": "Documentació de SkillsCat",
+        "cards": 0,
+        "font": "loaded",
+        "paints": {
+          "cls": 0,
+          "lcp": 412,
+          "fcp": 412
+        },
+        "articleLength": 1809,
+        "install": false,
+        "path": "/ca/docs",
+        "ssrCache": [
+          "cfCacheStatus",
+          "cfEdge",
+          "cfOrigin"
+        ]
+      }
+    ],
+    "intercepted": {
+      "edge-speculation": 16,
+      "avatar": 49,
+      "rum": 15,
+      "skill-access": 3
+    },
+    "data": [
+      {
+        "path": "/skills/google-labs-code/stitch-skills/design-md/__data.json",
+        "status": 200,
+        "stream": "1"
+      },
+      {
+        "path": "/trending/__data.json",
+        "status": 200,
+        "stream": null
+      }
+    ],
+    "resources": {
+      "document": 8,
+      "other": 18,
+      "image": 57,
+      "font": 32,
+      "script": 327,
+      "stylesheet": 41,
+      "xhr": 10,
+      "fetch": 5,
+      "ping": 2
+    },
+    "failed": [
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ],
+      [
+        "net::ERR_ABORTED",
+        "/cdn-cgi/rum"
+      ]
+    ],
+    "exceptions": [],
+    "consoleErrors": [],
+    "unexpected": []
+  },
+  "homeClickBeforeMs": 422,
+  "longDocument": {
+    "path": "/skills/anthropics/skills/skill-creator",
+    "sourceSize": 33168,
+    "inlineLength": null,
+    "htmlLength": 53972
+  },
+  "longDocumentRequests": [
+    {
+      "stream": true,
+      "cache": null,
+      "times": {
+        "headers": 1070,
+        "first": 1305,
+        "full": 1337
+      },
+      "frames": [
+        {
+          "type": "data",
+          "ms": 1072
+        },
+        {
+          "type": "chunk",
+          "ms": 1304
+        },
+        {
+          "type": "chunk",
+          "ms": 1337
+        },
+        {
+          "type": "chunk",
+          "ms": 1687
+        }
+      ],
+      "tailMode": "append",
+      "leadLength": 2193,
+      "totalLength": 38009,
+      "headings": 34,
+      "textLength": 31375,
+      "textHash": "b9563c0d868383a9fbca1ee617a629bacc89e6996c739e8eb41c01a8c798e554"
+    },
+    {
+      "stream": false,
+      "cache": null,
+      "times": {
+        "headers": 715,
+        "first": 757,
+        "full": 757
+      },
+      "frames": [
+        {
+          "type": "data",
+          "ms": 757
+        },
+        {
+          "type": "chunk",
+          "ms": 903
+        }
+      ],
+      "leadLength": 38009,
+      "totalLength": 38009,
+      "headings": 34,
+      "textLength": 31375,
+      "textHash": "b9563c0d868383a9fbca1ee617a629bacc89e6996c739e8eb41c01a8c798e554"
+    },
+    {
+      "stream": false,
+      "cache": null,
+      "serverTiming": "sd_row;dur=41;desc=\"skill row\", sd_filetree;dur=0;desc=\"file tree parse\", skill_detail;dur=41;desc=\"db+r2\", recommend_cached;dur=6;desc=\"cache+r2\", readme_html;dur=6;desc=\"secondary\", total;dur=47;desc=\"data\"",
+      "colo": "HKG",
+      "times": {
+        "headers": 603,
+        "first": 756,
+        "full": 756
+      },
+      "frames": [
+        {
+          "type": "data",
+          "ms": 755
+        },
+        {
+          "type": "chunk",
+          "ms": 758
+        }
+      ],
+      "leadLength": 53972,
+      "totalLength": 53972,
+      "headings": 34,
+      "textLength": 31375,
+      "textHash": "b9563c0d868383a9fbca1ee617a629bacc89e6996c739e8eb41c01a8c798e554"
+    },
+    {
+      "stream": true,
+      "cache": null,
+      "serverTiming": "sd_row;dur=46;desc=\"skill row\", sd_filetree;dur=0;desc=\"file tree parse\", skill_detail;dur=46;desc=\"db+r2\", total;dur=46;desc=\"data\"",
+      "colo": "HKG",
+      "times": {
+        "headers": 277,
+        "first": 281,
+        "full": 331
+      },
+      "frames": [
+        {
+          "type": "data",
+          "ms": 281
+        },
+        {
+          "type": "chunk",
+          "ms": 281
+        },
+        {
+          "type": "chunk",
+          "ms": 330
+        },
+        {
+          "type": "chunk",
+          "ms": 331
+        }
+      ],
+      "tailMode": "append",
+      "leadLength": 166,
+      "totalLength": 53972,
+      "headings": 34,
+      "textLength": 31375,
+      "textHash": "b9563c0d868383a9fbca1ee617a629bacc89e6996c739e8eb41c01a8c798e554"
+    }
+  ],
+  "observedLogs": {
+    "web": {
+      "events": 429,
+      "outcomes": {
+        "ok": 429
+      },
+      "first": "2026-11-27T04:33:45+00:00",
+      "last": "2026-11-27T04:40:48+00:00",
+      "5xx": 0,
+      "exceptions": 0,
+      "errorLogs": 0,
+      "naturalQueueBatches": 0
+    },
+    "indexing": {
+      "events": 0,
+      "outcomes": {},
+      "first": null,
+      "last": null,
+      "5xx": 0,
+      "exceptions": 0,
+      "errorLogs": 0,
+      "naturalQueueBatches": 0
+    }
+  },
+  "queuesBefore": {
+    "at": "2026-11-27T04:23:30.826Z",
+    "rows": {
+      "skillscat-classification": 0,
+      "skillscat-classification-dlq": 0,
+      "skillscat-indexing": 12,
+      "skillscat-indexing-dlq": 0
+    }
+  },
+  "queuesAfter": {
+    "at": "2026-11-27T04:40:50.127Z",
+    "rows": {
+      "skillscat-classification": 0,
+      "skillscat-classification-dlq": 0,
+      "skillscat-indexing": 12,
+      "skillscat-indexing-dlq": 0
+    }
+  },
+  "queueConsumers": {
+    "skillscat-classification": {
+      "consumers": [
+        {
+          "type": "worker",
+          "script": "skillscat-classification-production",
+          "settings": {
+            "batch_size": 5,
+            "max_retries": 3,
+            "max_wait_time_ms": 60000,
+            "retry_delay": 0
+          }
+        }
+      ],
+      "backlog": 0,
+      "oldest": 0
+    },
+    "skillscat-indexing": {
+      "consumers": [
+        {
+          "type": "worker",
+          "script": "skillscat-indexing-production",
+          "settings": {
+            "batch_size": 10,
+            "max_retries": 3,
+            "max_wait_time_ms": 30000,
+            "max_concurrency": 1,
+            "retry_delay": 0
+          }
+        }
+      ],
+      "backlog": 12,
+      "oldest": 1795742113723
+    }
+  },
+  "limitations": [
+    "No natural indexing batch for the deployed version was observed during this bounded window. Production queue processing, retries and creation of new indexed openings remain unverified."
+  ]
+}
