@@ -1,0 +1,1 @@
+CREATE INDEX `skills_github_repo_metrics_idx` ON `skills` (repo_owner COLLATE NOCASE,repo_name COLLATE NOCASE,`stars`,`forks`) WHERE "skills"."source_type" = 'github';

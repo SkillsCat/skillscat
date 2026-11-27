@@ -1,4 +1,4 @@
-import { sanitizeSummary } from '$lib/seo/summary';
+import { parseLocalizedSummaries, sanitizeSummary, SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
 import type { SkillDetail } from '$lib/types';
 import { buildSkillSecuritySummary } from '$lib/server/skill/security-summary';
 import { loadSkillReadmeFromR2 } from '$lib/server/db/business/readme';
@@ -17,6 +17,7 @@ interface SkillDetailRow {
   skill_path: string | null;
   summary: string | null;
   content_hash: string | null;
+  introductionsJson?: string | null;
   stars: number | null;
   forks: number | null;
   trending_score: number | null;
@@ -40,6 +41,7 @@ interface SkillDetailRow {
   origin_skill_path: string | null;
   origin_commit_sha: string | null;
   origin_relation_type: SkillDetail['originRelationType'] | null;
+  quality_status: string;
   tier: string | null;
   owner_id: string | null;
   org_id: string | null;
@@ -88,9 +90,20 @@ export async function getSkillBySlug(
   slug: string,
   principalInput?: string | null | SkillAccessPrincipal,
   timingCollector?: TimingCollector,
-  skipR2Readme: boolean = false
-): Promise<SkillDetail | null> {
+  forPageRender = false
+): Promise<(SkillDetail & { introductions?: ReturnType<typeof parseLocalizedSummaries> }) | null> {
   if (!env.DB) return null;
+
+  // One slug lookup also retrieves the two current public introductions for
+  // page rendering. The (skill_id, locale) primary key bounds the subquery.
+  const introductionsColumn = forPageRender ? `
+        CASE WHEN s.visibility = 'public' THEN (
+          SELECT json_group_object(l.locale, l.summary)
+          FROM skill_localizations l
+          WHERE l.skill_id = s.id AND l.locale IN ('en', 'zh-CN')
+            AND l.source_hash = COALESCE(s.content_hash, s.commit_sha, CAST(s.indexed_at AS TEXT))
+            AND l.generation_version = ? AND l.summary IS NOT NULL
+        ) END AS introductionsJson,` : '';
 
   const result = await timedTask(
     timingCollector,
@@ -105,7 +118,7 @@ export async function getSkillBySlug(
         s.repo_name,
         s.github_url,
         s.skill_path,
-        s.summary,
+        s.summary,${introductionsColumn}
         COALESCE(s.content_hash, s.commit_sha, CAST(s.indexed_at AS TEXT)) AS content_hash,
         s.stars,
         s.forks,
@@ -134,6 +147,7 @@ export async function getSkillBySlug(
         s.origin_skill_path,
         s.origin_commit_sha,
         s.origin_relation_type,
+        s.quality_status,
         s.tier,
         s.owner_id,
         s.org_id,
@@ -178,7 +192,7 @@ export async function getSkillBySlug(
       WHERE s.slug = ?
       LIMIT 1
     `)
-      .bind(slug)
+      .bind(...(forPageRender ? [SUMMARY_GENERATION_VERSION, slug] : [slug]))
       .first<SkillDetailRow>(),
     'skill row'
   );
@@ -254,7 +268,7 @@ export async function getSkillBySlug(
 
   const readmePromise = (async (): Promise<string | null> => {
     let readme = skillData.readme;
-    if (!env.R2 || readme || skipR2Readme) return readme;
+    if (!env.R2 || readme || forPageRender) return readme;
 
     const r2Start = performance.now();
     try {
@@ -312,6 +326,9 @@ export async function getSkillBySlug(
     skillPath: skillData.skill_path || '',
     summary: sanitizeSummary(skillData.summary),
     contentHash: skillData.content_hash,
+    ...(skillData.introductionsJson
+      ? { introductions: parseLocalizedSummaries(JSON.parse(skillData.introductionsJson)) }
+      : {}),
     stars: skillData.stars || 0,
     forks: skillData.forks || 0,
     trendingScore: skillData.trending_score || 0,
@@ -345,6 +362,7 @@ export async function getSkillBySlug(
     originSkillPath: skillData.origin_skill_path,
     originCommitSha: skillData.origin_commit_sha,
     originRelationType: skillData.origin_relation_type,
+    qualityStatus: skillData.quality_status,
     tier: skillData.tier,
     ownerId: skillData.owner_id,
     ownerName: skillData.ownerName,

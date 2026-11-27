@@ -2,7 +2,7 @@ import { firstPublishedSql } from '$lib/server/seo/freshness';
 import { loadTrendingSnapshot } from '$lib/server/ranking/trending-snapshot';
 import type { SkillCardData } from '$lib/types';
 import { buildRecentActivitySortSql, buildTopRatedSortScoreSql } from '$lib/server/ranking';
-import { LIST_CACHE_MAX_AGE_MS } from '$lib/server/db/shared/constants';
+import { GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS, LIST_CACHE_MAX_AGE_MS } from '$lib/server/db/shared/constants';
 import { buildListCacheKeys } from '$lib/server/db/shared/cache';
 import { addCategoriesToSkills, hydrateCachedSkills, normalizeCachedSkill } from '$lib/server/db/shared/skills';
 import type { CachedSkillCardRaw, DbEnv, SkillListRow } from '$lib/server/db/shared/types';
@@ -13,6 +13,9 @@ interface CategoryListSnapshotRow {
   publicSkillCount: number;
   topRankedSkillIdsJson?: string | null;
 }
+
+const categoryRankSql = `CASE WHEN s.classification_method = 'direct' THEN 0
+  WHEN s.classification_method = 'ai' THEN 1 WHEN s.classification_method = 'keyword' THEN 2 ELSE 3 END`;
 
 const categoryTopRankedSkillIdsColumnSupportCache = new WeakMap<object, boolean>();
 
@@ -212,44 +215,54 @@ async function loadCategorySkillsLive(
   categorySlug: string,
   queryLimit: number,
   offset: number
-): Promise<SkillListRow[]> {
+): Promise<{ rows: SkillListRow[]; total: number }> {
   const result = await db.prepare(`
-    WITH matched AS (
-      SELECT
-        s.id,
-        s.name,
-        s.slug,
-        s.description,
-        s.repo_owner as repoOwner,
-        s.repo_name as repoName,
-        s.stars,
-        s.forks,
-        s.trending_score as trendingScore,
-        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
-        CASE
-          WHEN s.classification_method = 'direct' THEN 0
-          WHEN s.classification_method = 'ai' THEN 1
-          WHEN s.classification_method = 'keyword' THEN 2
-          ELSE 3
-        END as classificationRank
+    WITH members AS MATERIALIZED (
+      SELECT s.id, ${categoryRankSql} AS classificationRank, s.trending_score AS score
       FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
       CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-      WHERE sc.category_slug = ?
-        AND s.id = sc.skill_id
-        AND s.visibility = 'public'
-      ORDER BY classificationRank ASC, s.trending_score DESC
-      LIMIT ? OFFSET ?
+      WHERE sc.category_slug = ? AND s.id = sc.skill_id AND s.visibility = 'public'
+    ), page AS MATERIALIZED (
+      SELECT id, classificationRank, score FROM members
+      ORDER BY classificationRank, score DESC, id LIMIT ? OFFSET ?
     )
-    SELECT matched.*, a.avatar_url as authorAvatar
-    FROM matched
-    LEFT JOIN authors a INDEXED BY authors_username_idx
-      ON matched.repoOwner = a.username
-    ORDER BY matched.classificationRank ASC, matched.trendingScore DESC
-  `)
-    .bind(categorySlug, queryLimit, offset)
-    .all<SkillListRow>();
+    SELECT totals.total, s.id, s.name, s.slug, s.description, s.repo_owner AS repoOwner,
+      s.repo_name AS repoName, s.stars, s.forks, s.trending_score AS trendingScore,
+      COALESCE(s.last_commit_at, s.updated_at) AS updatedAt, a.avatar_url AS authorAvatar
+    FROM (SELECT COUNT(*) AS total FROM members) totals
+    LEFT JOIN page ON 1
+    LEFT JOIN skills s ON s.id = page.id
+    LEFT JOIN authors a INDEXED BY authors_username_idx ON a.username = s.repo_owner
+    ORDER BY page.classificationRank, page.score DESC, page.id
+  `).bind(categorySlug, queryLimit, offset).all<(SkillListRow | { id: null }) & { total: number }>();
 
-  return result.results || [];
+  // The count row survives even when the offset is past the last skill.
+  const rows: SkillListRow[] = [];
+  for (const { total: _total, ...row } of result.results) {
+    if (row.id !== null) rows.push(row);
+  }
+  return { rows, total: result.results[0]?.total ?? 0 };
+}
+
+// Probe a bounded prefix of the public ranking for broad categories. If the
+// prefix cannot fill this page, the category-first query supplies the exact page.
+async function loadCategoryRankHeadPage(
+  db: D1Database, slug: string, limit: number, offset: number
+): Promise<SkillListRow[] | null> {
+  const headLimit = Math.min(2048, (offset + limit) * 8);
+  const result = await db.prepare(`
+    WITH head AS (
+      SELECT s.id, ${categoryRankSql} AS rank, s.trending_score AS score
+      FROM skills s INDEXED BY skills_public_category_rank_idx WHERE s.visibility = 'public'
+      ORDER BY rank, score DESC, s.id LIMIT ?
+    )
+    SELECT h.id FROM head h
+    WHERE EXISTS (SELECT 1 FROM skill_categories sc WHERE sc.skill_id = h.id AND sc.category_slug = ?)
+    ORDER BY h.rank, h.score DESC, h.id LIMIT ? OFFSET ?
+  `).bind(headLimit, slug, limit, offset).all<{ id: string }>();
+  if (result.results.length !== limit) return null;
+  const rows = await loadCategorySkillsByIds(db, slug, result.results.map((row) => row.id));
+  return rows.length === limit ? rows : null;
 }
 
 /**
@@ -605,7 +618,7 @@ export async function getSkillsByCategory(
   const snapshot = await readCategoryListSnapshot(env.DB, categorySlug);
   const totalFromStats = snapshot.total;
   let verifiedTotal: number | null = null;
-  if (typeof totalFromStats === 'number' && offset >= totalFromStats) {
+  if (typeof totalFromStats === 'number' && offset > 0 && offset >= totalFromStats) {
     verifiedTotal = await countSkillsByCategory(env.DB, categorySlug);
     if (offset >= verifiedTotal) {
       return { skills: [], total: verifiedTotal };
@@ -616,11 +629,10 @@ export async function getSkillsByCategory(
     && requestedIds.length === queryLimit
     && totalFromStats >= offset + requestedIds.length;
 
-  let pageRows: SkillListRow[];
   if (canUsePrecomputedPage) {
     const precomputedRows = await loadCategorySkillsByIds(env.DB, categorySlug, requestedIds);
     if (precomputedRows.length === requestedIds.length) {
-      pageRows = offset === 0 && typeof totalFromStats === 'number' && totalFromStats > limit
+      const pageRows = offset === 0 && typeof totalFromStats === 'number' && totalFromStats > limit
         ? precomputedRows.slice(0, limit)
         : precomputedRows;
 
@@ -632,23 +644,14 @@ export async function getSkillsByCategory(
     }
   }
 
-  const liveRows = await loadCategorySkillsLive(env.DB, categorySlug, queryLimit, offset);
-  const hasMoreOnFirstPage = offset === 0 && liveRows.length > limit;
-  pageRows = hasMoreOnFirstPage ? liveRows.slice(0, limit) : liveRows;
-
-  let total: number;
-  if (offset === 0 && !hasMoreOnFirstPage) {
-    total = pageRows.length;
-  } else {
-    total = verifiedTotal ?? await countSkillsByCategory(env.DB, categorySlug);
-  }
-
-  const skills = await addCategoriesToSkills(env.DB, pageRows);
-
-  return {
-    skills,
-    total,
-  };
+  const useRankHead = (verifiedTotal ?? totalFromStats ?? 0) >= GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS
+    && queryLimit < 100 && offset + queryLimit <= 256;
+  const headRows = useRankHead ? await loadCategoryRankHeadPage(env.DB, categorySlug, queryLimit, offset) : null;
+  const live = headRows
+    ? { rows: headRows, total: verifiedTotal ?? await countSkillsByCategory(env.DB, categorySlug) }
+    : await loadCategorySkillsLive(env.DB, categorySlug, queryLimit, offset);
+  const skills = await addCategoriesToSkills(env.DB, live.rows.slice(0, limit));
+  return { skills, total: live.total };
 }
 
 /**

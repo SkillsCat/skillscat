@@ -328,6 +328,9 @@ export const skills = sqliteTable('skills', {
         AND COALESCE(${table.fileStructure}, '') = ''
         AND COALESCE(${table.readme}, '') = ''`
     ),
+  index('skills_github_repo_metrics_idx').on(
+    sql.raw('repo_owner COLLATE NOCASE'), sql.raw('repo_name COLLATE NOCASE'), table.stars, table.forks
+  ).where(sql`${table.sourceType} = 'github'`),
   // Unique constraint for multi-skill repos (same repo can have multiple skills with different paths)
   uniqueIndex('skills_repo_path_unique').on(
     table.repoOwner,

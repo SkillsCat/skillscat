@@ -1,5 +1,13 @@
 import { LOCALES, type SupportedLocale } from '$lib/i18n/config';
 
+// Sitemap eligibility changes must rotate both the edge XML and the R2 snapshots.
+export const SITEMAP_CACHE_VERSION = 'v5';
+export const SITEMAP_CACHE_PREFIX = `sitemap:${SITEMAP_CACHE_VERSION}`;
+
+export function getSitemapXmlCacheKey(segment: string): string {
+  return `${SITEMAP_CACHE_PREFIX}:${segment}:xml`;
+}
+
 export const HOME_CRITICAL_CACHE_KEY = 'page:home:critical:v2';
 export const HOME_RECENT_CACHE_KEY = 'page:home:recent:v2';
 export const HOME_TOP_CACHE_KEY = 'page:home:top:v2';

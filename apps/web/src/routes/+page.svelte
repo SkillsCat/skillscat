@@ -117,7 +117,8 @@
       {#if data.trending.length > 0}
         <Grid cols={3} gap="xl">
           {#each data.trending as skill, i (skill.id)}
-            <SkillCard {skill} priority={i < 3} preloadCode="viewport" />
+            <!-- All skill cards use the same route bundle, even below the mobile fold. -->
+            <SkillCard {skill} priority={i < 3} preloadCode={i === 0 ? 'eager' : 'viewport'} />
           {/each}
         </Grid>
       {:else}

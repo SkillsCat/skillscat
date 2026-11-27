@@ -73,22 +73,49 @@ const RECOMMEND_SKILL_COLUMNS_BASE = `
   COALESCE(s.last_commit_at, s.updated_at) as updatedAt, s.last_commit_at as lastCommitAt`;
 const SKILL_COLUMNS_BASE = RECOMMEND_SKILL_COLUMNS_BASE;
 
-async function loadFreshRelatedCandidates(db: D1Database, skillId: string, categories: string[]): Promise<RecommendSkillCandidateRow[]> {
+type PublicCandidateCache = { waitUntil?: (task: Promise<unknown>) => void };
+
+async function loadFreshRelatedCandidates(
+  db: D1Database, skillId: string, categories: string[], publicCache?: PublicCandidateCache
+): Promise<RecommendSkillCandidateRow[]> {
   if (!categories.length) return [];
+  const categoryJson = JSON.stringify([...new Set(categories.slice(0, 3))].sort());
+  const cutoff = Date.now() - 14 * 86400000;
+  // The same category set serves many source skills. Keep one extra ID so
+  // excluding the source still leaves the original twelve highest-ranked matches.
+  const findIds = async () => {
+    const matches = await db.prepare(`
+      WITH recent AS (
+        SELECT id, trending_score, origin_relation_type FROM skills INDEXED BY skills_discovery_recent_idx
+        WHERE visibility = 'public' AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
+        ORDER BY (${firstPublishedSql()}) DESC, id LIMIT 48
+      )
+      SELECT r.id FROM recent r
+      WHERE COALESCE(r.origin_relation_type, '') <> 'historical_copy_of'
+        AND EXISTS (SELECT 1 FROM skill_categories sc WHERE sc.skill_id = r.id
+          AND sc.category_slug IN (SELECT value FROM json_each(?)))
+      ORDER BY r.trending_score DESC, r.id LIMIT 13
+    `).bind(cutoff, categoryJson).all<{ id: string }>();
+    return matches.results.map((row) => row.id);
+  };
+  const ids = publicCache
+    ? (await getCached(`recommend:fresh-ids:v1:${encodeURIComponent(categoryJson)}`, findIds, 300, publicCache)).data
+    : await findIds();
+  if (!ids.length) return [];
+
+  // Only IDs are shared. Recheck membership, visibility and eligibility before
+  // reading current card data, including when a skill changes during the TTL.
   const result = await db.prepare(`
-    WITH recent AS MATERIALIZED (
-      SELECT id FROM skills INDEXED BY skills_discovery_recent_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
-      ORDER BY (${firstPublishedSql()}) DESC, id LIMIT 48
-    )
     SELECT ${RECOMMEND_SKILL_COLUMNS_BASE}, NULL AS authorAvatar
-    FROM recent r JOIN skills s ON s.id = r.id
-    WHERE s.id <> ? AND EXISTS (
+    FROM skills s INDEXED BY skills_visibility_id_idx
+    WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+      AND s.id IN (${ids.map(() => '?').join(',')}) AND s.id <> ?
+      AND (${firstPublishedSql('s')}) >= ? AND EXISTS (
       SELECT 1 FROM skill_categories sc WHERE sc.skill_id = s.id
         AND sc.category_slug IN (SELECT value FROM json_each(?))
     ) AND COALESCE(s.origin_relation_type, '') <> 'historical_copy_of'
     ORDER BY s.trending_score DESC, s.id LIMIT 12
-  `).bind(Date.now() - 14 * 86400000, skillId, JSON.stringify(categories.slice(0, 3))).all<RecommendSkillCandidateRow>();
+  `).bind(...ids, skillId, cutoff, categoryJson).all<RecommendSkillCandidateRow>();
   return result.results || [];
 }
 
@@ -478,7 +505,8 @@ export async function getLightweightRecommendedSkills(
   repoOwner: string = '',
   limit: number = 8,
   timingCollector?: TimingCollector,
-  includeCategories: boolean = true
+  includeCategories: boolean = true,
+  publicCache?: PublicCandidateCache
 ): Promise<SkillCardData[]> {
   const db = env.DB;
   if (!db || limit <= 0) return [];
@@ -508,7 +536,7 @@ export async function getLightweightRecommendedSkills(
     normalizedCategories.length > 0
       ? loadRecommendDiscoveryCategories(db, normalizedCategories, timingCollector)
       : Promise.resolve(null),
-    loadFreshRelatedCandidates(db, skillId, normalizedCategories),
+    loadFreshRelatedCandidates(db, skillId, normalizedCategories, publicCache),
   ]);
   if (discovery) {
     const seedSkillIds = discovery.seedSkillIds
@@ -599,7 +627,8 @@ export async function getRecommendedSkills(
   limit: number = 8,
   timingCollector?: TimingCollector,
   includeCategories: boolean = true,
-  preloadedTags?: string[] | null
+  preloadedTags?: string[] | null,
+  publicCache?: PublicCandidateCache
 ): Promise<SkillCardData[]> {
   const db = env.DB;
   if (!db) return [];
@@ -849,7 +878,7 @@ export async function getRecommendedSkills(
     addCandidates(result.results, 2);
   }
 
-  addCandidates(await loadFreshRelatedCandidates(db, skillId, recommendCategories), 1);
+  addCandidates(await loadFreshRelatedCandidates(db, skillId, recommendCategories, publicCache), 1);
   if (candidateMap.size === 0) return [];
 
   const allCandidates = Array.from(candidateMap.values())

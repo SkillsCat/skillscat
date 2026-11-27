@@ -216,6 +216,8 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       s.repo_owner AS repo_owner,
       s.repo_name AS repo_name,
       s.description AS description,
+      s.quality_status AS qualityStatus,
+      s.origin_relation_type AS originRelationType,
       s.tier AS tier,
       s.indexed_at AS indexed_at,
       (TRIM(COALESCE(s.readme, '')) <> '') AS has_readme,
@@ -237,6 +239,8 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       repo_owner: string | null;
       repo_name: string | null;
       description: string | null;
+      qualityStatus: string;
+      originRelationType: string | null;
       tier: string | null;
       indexed_at: number | null;
       has_readme: number | null;
@@ -369,6 +373,8 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
         seoIndexable: isSeoIndexableSkill({
           visibility,
           description: skill.description,
+          qualityStatus: skill.qualityStatus,
+          originRelationType: skill.originRelationType,
           tier: skill.tier,
           readme: skill.has_readme ? 'present' : null,
         }),

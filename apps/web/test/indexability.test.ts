@@ -46,6 +46,8 @@ describe('isSeoIndexableSkill', () => {
       description: 'Old skill',
     };
 
+    expect(isSeoIndexableSkill({ ...base, qualityStatus: 'low_quality' })).toBe(false);
+    expect(isSeoIndexableSkill({ ...base, qualityStatus: 'pending' })).toBe(true);
     expect(isSeoIndexableSkill({ ...base, tier: 'archived' })).toBe(false);
     expect(isSeoIndexableSkill({ ...base, visibility: 'private' })).toBe(false);
     expect(isSeoIndexableSkill({ ...base, visibility: 'unlisted' })).toBe(false);

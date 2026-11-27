@@ -24,7 +24,7 @@
     /** Eager-load the avatar for above-the-fold cards (e.g. first row of a list) */
     priority?: boolean;
     /** Home entry points can warm the shared detail route without fetching data. */
-    preloadCode?: 'hover' | 'viewport';
+    preloadCode?: 'hover' | 'viewport' | 'eager';
   }
 
   let { skill, hideAvatar = false, priority = false, preloadCode = 'hover' }: Props = $props();

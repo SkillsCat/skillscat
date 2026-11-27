@@ -262,6 +262,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
       mode: RealtimeRecommendMode
     ): Promise<SkillCardData[]> => {
       const runCompute = async () => {
+        const publicCache = skill.visibility === 'public' && !forceRefresh ? { waitUntil } : undefined;
         if (mode === 'lightweight') {
           return getLightweightRecommendedSkills(
             { DB: db },
@@ -272,7 +273,8 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
             (name, dur, desc) => {
               serverTimings.push({ name, dur, desc });
             },
-            false
+            false,
+            publicCache
           );
         }
 
@@ -289,7 +291,8 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
             serverTimings.push({ name, dur, desc });
           },
           false,
-          signals.tags
+          signals.tags,
+          publicCache
         );
       };
 

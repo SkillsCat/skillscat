@@ -73,6 +73,27 @@ describe('public stats cache', () => {
       .resolves.toEqual({ totalSkills: 42 });
   });
 
+  it('reuses the hourly display count and persists a fresh exact count after expiry', async () => {
+    const generatedAt = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(generatedAt + 59 * 60_000);
+    try {
+      const r2 = createR2({ 'cache/stats/public.json': JSON.stringify({ data: { totalSkills: 42 }, generatedAt }) });
+      const db = { prepare: vi.fn(() => ({ first: async () => ({ total: 43 }) })) };
+      const env = { R2: r2, DB: db as never };
+      expect(await getStats(env)).toEqual({ totalSkills: 42 });
+      expect(db.prepare).not.toHaveBeenCalled();
+      now.mockReturnValue(generatedAt + 61 * 60_000);
+      const writes: Promise<unknown>[] = [];
+      expect(await getStats(env, (task) => writes.push(task))).toEqual({ totalSkills: 43 });
+      await Promise.all(writes);
+      expect(await getStats(env)).toEqual({ totalSkills: 43 });
+      expect(db.prepare).toHaveBeenCalledOnce();
+      expect(r2.delete).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('uses the R2 top list for the first top-rated page', async () => {
     const now = Date.now();
     const cachedSkills = Array.from({ length: 24 }, (_, index) => createSkill(index + 1));

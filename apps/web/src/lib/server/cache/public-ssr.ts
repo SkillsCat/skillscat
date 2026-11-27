@@ -36,12 +36,14 @@ export function createPublicHtmlCacheResponse(
   // Refresh during the final 10% of the EXISTING TTL (at most 30 seconds).
   // Never extend the stale visibility/content window beyond the old policy.
   const refreshWindow = Math.min(30, ttlSeconds * 0.1);
-  return new Response(response.body, {
-    headers: {
-      'Content-Type': response.headers.get('content-type')!,
-      [HTML_BUILD_HEADER]: build,
-      [REFRESH_AFTER_HEADER]: String(now + (ttlSeconds - refreshWindow) * 1000),
-      [EXPIRES_HEADER]: String(now + ttlSeconds * 1000),
-    },
+  const headers = new Headers({
+    'Content-Type': response.headers.get('content-type')!,
+    [HTML_BUILD_HEADER]: build,
+    [REFRESH_AFTER_HEADER]: String(now + (ttlSeconds - refreshWindow) * 1000),
+    [EXPIRES_HEADER]: String(now + ttlSeconds * 1000),
   });
+  // SvelteKit emits asset hints as HTTP Link headers outside the HTML body.
+  const link = response.headers.get('Link');
+  if (link) headers.set('Link', link);
+  return new Response(response.body, { headers });
 }

@@ -2,6 +2,7 @@ import { buildGithubSkillR2Key, buildUploadSkillR2Key } from '$lib/skill-path';
 import { invalidateCategoryCaches } from '$lib/server/cache/categories';
 import { syncCategoryPublicStats } from '$lib/server/db/business/stats';
 import { findSkillArchiveObjectKey } from '$lib/server/skill/archive';
+import { prepareGithubRepoMetricSync } from './repo-metrics';
 
 interface ArchiveData {
   categories?: string[];
@@ -87,15 +88,17 @@ export async function restoreArchivedSkillFromR2(params: {
     }
   }
 
+  if (stars !== null && skillLocation?.source_type === 'github' && skillLocation.repo_owner && skillLocation.repo_name) {
+    await prepareGithubRepoMetricSync(db, skillLocation.repo_owner, skillLocation.repo_name, stars).run();
+  }
   await db.prepare(`
     UPDATE skills
     SET tier = ?,
-        stars = COALESCE(?, stars),
         last_accessed_at = ?,
         updated_at = ?
     WHERE id = ?
   `)
-    .bind(nextTier, stars, now, now, skillId)
+    .bind(nextTier, now, now, skillId)
     .run();
 
   for (const categorySlug of categorySlugs) {

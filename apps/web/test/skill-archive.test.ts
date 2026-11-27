@@ -142,6 +142,8 @@ describe('skill archive helpers', () => {
     `);
 
     const puts: Array<{ key: string; value: string }> = [];
+    sqlite.exec(`INSERT INTO skills(id,slug,source_type,repo_owner,repo_name,visibility,tier,stars)
+      VALUES ('sibling','alice/sibling','github','ALICE','toolbox','public','hot',91)`);
     const deletes: string[] = [];
     const r2 = {
       list: vi.fn(async () => ({
@@ -177,6 +179,7 @@ describe('skill archive helpers', () => {
     });
 
     expect(restored).toBe(true);
+    expect(sqlite.prepare("SELECT tier,stars FROM skills WHERE id='sibling'").get()).toEqual({ tier: 'hot', stars: 42 });
     expect(puts).toEqual([{
       key: 'skills/github/alice/toolbox/p:.claude/SKILL.md',
       value: '# Restored skill',

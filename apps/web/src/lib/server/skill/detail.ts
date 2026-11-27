@@ -111,8 +111,10 @@ function parseFileStructure(fileStructure: string | null): FileNode[] | null {
 async function fetchRecommendedSkills(
   db: D1Database,
   skill: SkillDetail,
-  mode: RealtimeRecommendMode
+  mode: RealtimeRecommendMode,
+  waitUntil?: WaitUntilFn
 ): Promise<SkillCardData[]> {
+  const publicCache = skill.visibility === 'public' ? { waitUntil } : undefined;
   if (mode === 'lightweight') {
     return getLightweightRecommendedSkills(
       { DB: db },
@@ -121,7 +123,8 @@ async function fetchRecommendedSkills(
       skill.repoOwner || '',
       6,
       undefined,
-      true
+      true,
+      publicCache
     );
   }
 
@@ -134,7 +137,8 @@ async function fetchRecommendedSkills(
     6,
     undefined,
     true,
-    shouldUseSignals ? null : []
+    shouldUseSignals ? null : [],
+    publicCache
   );
 }
 
@@ -168,7 +172,7 @@ async function resolveRecommendSkills(
     const realtimeRecommendMode = getRealtimeRecommendMode(skill.visibility, options?.tier, false);
     const { data } = await getCached(
       buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
-      () => fetchRecommendedSkills(db, skill, realtimeRecommendMode),
+      () => fetchRecommendedSkills(db, skill, realtimeRecommendMode, options?.waitUntil),
       RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
       { waitUntil: options?.waitUntil }
     );

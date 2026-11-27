@@ -147,6 +147,28 @@ describe('lazy skill README loading', () => {
     expect(result.skill?.readme).toBeNull();
   });
 
+  it('returns the public skill before pending navigation recommendations and keeps their result', async () => {
+    const skill = {
+      id: 'early', name: 'Early', slug: 'acme/early', description: 'Description',
+      repoOwner: 'acme', repoName: 'early', visibility: 'public', categories: [],
+      readme: 'Read this first.', indexedAt: 123, updatedAt: 123, stars: 0,
+    };
+    getSkillBySlug.mockResolvedValue(skill);
+    const pending = Promise.withResolvers<{ recommendSkills: typeof skill[] }>();
+    readCachedRecommendSkills.mockReturnValue(pending.promise);
+    const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
+    const result = await load({
+      params: { owner: 'acme', name: 'early' }, platform: createPlatform(),
+      locals: { user: null, locale: 'en' }, request: new Request('https://skills.cat/skills/acme/early'),
+      fetch: vi.fn(), setHeaders: createHeadersRecorder().setHeaders, isDataRequest: true,
+    } as never);
+    expect(result.renderedReadme).toBe('Read this first.');
+    expect(result.recommendSkills).toEqual([]);
+    const related = { ...skill, id: 'related', slug: 'acme/related' };
+    pending.resolve({ recommendSkills: [related] });
+    await expect(result.streamedRecommendations).resolves.toEqual([related]);
+  });
+
   it('preserves README-based indexability when there is no description', async () => {
     getSkillBySlug.mockResolvedValue({
       id: 'no-description', name: 'Cached', slug: 'acme/cached', description: null,

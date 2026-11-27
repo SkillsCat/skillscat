@@ -37,6 +37,8 @@ interface LoadedSkillTargetRow {
   repoOwner: string | null;
   ownerUsername: string | null;
   description: string | null;
+  qualityStatus: string;
+  originRelationType: string | null;
   tier: string | null;
   hasReadme: number | null;
 }
@@ -337,6 +339,8 @@ export async function loadIndexNowSkillTarget(
       s.repo_owner AS repoOwner,
       a.username AS ownerUsername,
       s.description AS description,
+      s.quality_status AS qualityStatus,
+      s.origin_relation_type AS originRelationType,
       s.tier AS tier,
       (TRIM(COALESCE(s.readme, '')) <> '') AS hasReadme
     FROM skills s
@@ -360,6 +364,8 @@ export async function loadIndexNowSkillTarget(
     seoIndexable: isSeoIndexableSkill({
       visibility: row.visibility,
       description: row.description,
+      qualityStatus: row.qualityStatus,
+      originRelationType: row.originRelationType,
       tier: row.tier,
       readme: row.hasReadme ? 'present' : null,
     }),

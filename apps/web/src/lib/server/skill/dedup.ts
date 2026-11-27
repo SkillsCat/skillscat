@@ -1,3 +1,4 @@
+import { CURRENT_REPO_METRICS_CTE } from './repo-metrics';
 export interface SkillMdHashes {
   fullHash: string;
   normalizedHash: string;
@@ -230,6 +231,7 @@ export async function convertPrivateSkillToPublicGithub(
   const normalizedFileStructure = input.fileStructure ?? null;
 
   await db.prepare(`
+    WITH ${CURRENT_REPO_METRICS_CTE}
     UPDATE skills
     SET
       name = ?,
@@ -241,8 +243,8 @@ export async function convertPrivateSkillToPublicGithub(
       repo_name = ?,
       skill_path = ?,
       github_url = ?,
-      stars = ?,
-      forks = ?,
+      stars = COALESCE((SELECT stars FROM repo_metrics), ?),
+      forks = COALESCE((SELECT forks FROM repo_metrics), ?),
       content_hash = ?,
       commit_sha = ?,
       file_structure = ?,
@@ -255,6 +257,7 @@ export async function convertPrivateSkillToPublicGithub(
     WHERE id = ?
   `)
     .bind(
+      input.repoOwner, input.repoName,
       input.name,
       normalizedDescription,
       input.indexedAt,

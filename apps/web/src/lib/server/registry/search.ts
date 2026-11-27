@@ -407,16 +407,23 @@ async function fetchSearchTermResults(
     'repo_name',
   ].map((columnName) => buildLowerPrefixPredicate(`s.${columnName}`, prefixRange));
 
-  rawCandidateBranches.push(`
-    SELECT s.id as skill_id
-    FROM skills s
-    WHERE ${visibilityFilter.sql}
-      AND (${skillPrefixPredicates.join('\n        OR ')})
-  `);
-  rawCandidateParams.push(
-    ...visibilityFilter.params,
-    ...skillPrefixPredicates.flatMap(() => prefixParams)
-  );
+  if (!access.userId && !access.orgId) {
+    // Each branch can seek its own (visibility, LOWER(column)) index. A single
+    // OR across four columns makes SQLite walk the public registry on a miss.
+    for (const predicate of skillPrefixPredicates) {
+      rawCandidateBranches.push(`
+        SELECT s.id as skill_id FROM skills s
+        WHERE ${visibilityFilter.sql} AND ${predicate}
+      `);
+      rawCandidateParams.push(...prefixParams);
+    }
+  } else {
+    rawCandidateBranches.push(`
+      SELECT s.id as skill_id FROM skills s
+      WHERE ${visibilityFilter.sql} AND (${skillPrefixPredicates.join(' OR ')})
+    `);
+    rawCandidateParams.push(...visibilityFilter.params, ...skillPrefixPredicates.flatMap(() => prefixParams));
+  }
 
   if (queryTokens.length > 0) {
     const termPredicates = [
@@ -455,7 +462,7 @@ async function fetchSearchTermResults(
     )
     SELECT s.id
     FROM candidate_ids c
-    INNER JOIN skills s ON s.id = c.skill_id
+    CROSS JOIN skills s ON s.id = c.skill_id
     ${categoryJoinSql}
     WHERE ${visibilityFilter.sql}
     ORDER BY s.trending_score DESC
@@ -481,7 +488,7 @@ async function fetchSearchTermResults(
       )
       SELECT COUNT(*) as total
       FROM candidate_ids c
-      INNER JOIN skills s ON s.id = c.skill_id
+      CROSS JOIN skills s ON s.id = c.skill_id
       ${categoryJoinSql}
       WHERE ${visibilityFilter.sql}
     `)

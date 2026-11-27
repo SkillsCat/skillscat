@@ -71,7 +71,7 @@ function buildGroundedSeoDescription(skill: SkillDetail): string {
   // summary so the meta description (and JSON-LD) carry more unique text —
   // thin snippets are a common "crawled, not indexed" driver on detail pages.
   const summary = cleanSummaryText(sanitizeSummary(skill.summary));
-  if (summary) {
+  if (summary && cleanDescriptionText(summary) !== fromSkillDescription) {
     const combined = fromSkillDescription ? `${fromSkillDescription} ${summary}` : summary;
     return trimToLength(combined, MAX_SEO_DESCRIPTION_LENGTH);
   }

@@ -1,4 +1,6 @@
 import { writeHomeSnapshot } from '../src/lib/server/cache/home-snapshot';
+import { GITHUB_REPO_FILTER, prepareGithubRepoMetricSync } from '../src/lib/server/skill/repo-metrics';
+import { findDivergentGithubRepos } from './shared/trending/repo-metrics-repair';
 import { backfillSkillQuality } from './shared/quality-backfill';
 import { countQualityEligibleSkills, QUALITY_DISCOVERY_COUNT_KEY } from '../src/lib/server/skill/quality-discovery';
 import { firstPublishedSql } from '../src/lib/server/seo/freshness';
@@ -229,7 +231,10 @@ async function batchFetchGitHubRepos(
       continueOnChunkError: true,
     });
     batch.forEach((value, key) => {
-      results.set(key, value as GitHubGraphQLRepoData);
+      if (Number.isSafeInteger(value.stargazerCount) && value.stargazerCount >= 0
+        && Number.isSafeInteger(value.forkCount) && value.forkCount >= 0) {
+        results.set(key, value as GitHubGraphQLRepoData);
+      }
     });
   } catch (error) {
     console.error('GitHub GraphQL batch fetch failed:', error);
@@ -264,6 +269,26 @@ interface SkillRefreshRunResult {
 
 function getRepoMetricSyncKey(owner: string, name: string): string {
   return `${owner.toLowerCase()}/${name.toLowerCase()}`;
+}
+
+async function repairStoredRepoMetrics(env: TrendingEnv) {
+  const skipped = { repaired: 0, githubApiCalls: 0 };
+  if (!hasGitHubAuthConfigured(env)) return skipped;
+  const key = 'trending:repo-metrics-repair:v1';
+  const cursor = await env.KV.get(key);
+  if (cursor === 'done') return skipped;
+  const [owner, name] = cursor?.split('/') ?? [];
+  const page = await findDivergentGithubRepos(env.DB, owner && name ? { owner, name } : null);
+  const requests = page.repos.map(repo => ({ ...repo, id: getRepoMetricSyncKey(repo.owner, repo.name) }));
+  const observations = await batchFetchGitHubRepos(requests, env);
+  const writes = requests.flatMap(repo => {
+    const data = observations.get(repo.id);
+    return data ? [prepareGithubRepoMetricSync(env.DB, repo.owner, repo.name, data.stargazerCount, data.forkCount)] : [];
+  });
+  if (writes.length) await env.DB.batch(writes);
+  if (page.cursor) await env.KV.put(key, getRepoMetricSyncKey(page.cursor.owner, page.cursor.name));
+  else await env.KV.put(key, 'done', { expirationTtl: 7 * 86400 });
+  return { repaired: writes.length, githubApiCalls: estimateGraphqlBatchRepoMetadataCalls(requests) };
 }
 
 function parseStoredStarSnapshots(skill: Pick<SkillRecord, 'id' | 'star_snapshots'>): StarSnapshot[] {
@@ -304,7 +329,7 @@ function buildSkillRefreshUpdate(
 
   const snapshots = parseStoredStarSnapshots(skill);
 
-  if (ghData && repoMetrics.stars !== skill.stars) {
+  if (ghData && snapshots.at(-1)?.s !== repoMetrics.stars) {
     snapshots.push({
       d: new Date().toISOString().split('T')[0],
       s: repoMetrics.stars,
@@ -341,7 +366,6 @@ function buildSkillRefreshUpdate(
 function rememberRepoMetricSync(
   syncs: Map<string, RepoMetricSync>,
   skill: SkillRecord,
-  update: Pick<SkillRefreshUpdate, 'stars' | 'forks'>,
   ghData: GitHubGraphQLRepoData | undefined
 ): void {
   if (!ghData) return;
@@ -349,8 +373,8 @@ function rememberRepoMetricSync(
   syncs.set(getRepoMetricSyncKey(skill.repo_owner, skill.repo_name), {
     owner: skill.repo_owner,
     name: skill.repo_name,
-    stars: update.stars,
-    forks: update.forks,
+    stars: ghData.stargazerCount,
+    forks: ghData.forkCount,
     pushedAt: ghData.pushedAt,
   });
 }
@@ -380,11 +404,7 @@ export async function loadRepoSiblingRefreshUpdates(
     const siblingCtes = chunk.map((_, index) => `repo_${index} AS (
       SELECT ${SKILL_REFRESH_SELECT_COLUMNS}
       FROM skills
-      WHERE source_type = 'github'
-        AND tier != 'archived'
-        AND repo_owner = ?
-        AND repo_name = ?
-      ORDER BY id
+      WHERE ${GITHUB_REPO_FILTER} AND tier != 'archived'
       LIMIT ${MAX_SIBLINGS_PER_REPO}
     )`).join(',');
     const siblingUnion = chunk.map((_, index) =>
@@ -426,7 +446,7 @@ export async function loadRepoSiblingRefreshUpdates(
   return siblingUpdates;
 }
 
-async function applySkillRefreshUpdates(
+export async function applySkillRefreshUpdates(
   env: TrendingEnv,
   updates: SkillRefreshUpdate[],
   repoMetricSyncs: RepoMetricSync[]
@@ -439,10 +459,17 @@ async function applySkillRefreshUpdates(
   const allUpdates = [...updates, ...siblingUpdates];
   const updatedIds = allUpdates.map((update) => update.id);
 
+  // The sibling budget bounds score and tier work. Repository counts are
+  // published atomically for every GitHub path, including archived rows.
+  for (let i = 0; i < repoMetricSyncs.length; i += D1_SKILL_UPDATE_BATCH_SIZE) {
+    await env.DB.batch(repoMetricSyncs.slice(i, i + D1_SKILL_UPDATE_BATCH_SIZE).map((repo) =>
+      prepareGithubRepoMetricSync(env.DB, repo.owner, repo.name, repo.stars, repo.forks)
+    ));
+  }
   if (allUpdates.length > 0) {
     const statement = env.DB.prepare(`
       UPDATE skills
-      SET stars = ?, forks = ?, star_snapshots = ?,
+      SET star_snapshots = ?,
           trending_score = ?, tier = ?, next_update_at = ?
       WHERE id = ?
     `);
@@ -451,7 +478,7 @@ async function applySkillRefreshUpdates(
       const chunk = allUpdates.slice(i, i + D1_SKILL_UPDATE_BATCH_SIZE);
       await env.DB.batch(
         chunk.map((u) =>
-          statement.bind(u.stars, u.forks, u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id)
+          statement.bind(u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id)
         )
       );
     }
@@ -525,7 +552,7 @@ async function updateMarkedSkills(
   }
 
   // Batch fetch from GitHub
-  const reposToFetch = skills.results.map(s => ({
+  const reposToFetch = skills.results.filter(s => s.source_type === 'github' && s.repo_owner && s.repo_name).map(s => ({
     owner: s.repo_owner,
     name: s.repo_name,
     id: s.id,
@@ -541,14 +568,14 @@ async function updateMarkedSkills(
 
   for (const skill of skills.results) {
     const ghData = githubData.get(skill.id);
-    const update = buildSkillRefreshUpdate(skill, ghData, { requireGithubData: true });
+    const update = buildSkillRefreshUpdate(skill, ghData, { requireGithubData: skill.source_type === 'github' });
     if (!update) {
       console.warn(`Skipping marked skill ${skill.id}: repo metrics unavailable`);
       continue;
     }
 
     updates.push(update);
-    rememberRepoMetricSync(repoMetricSyncs, skill, update, ghData);
+    rememberRepoMetricSync(repoMetricSyncs, skill, ghData);
   }
 
   const updatedIds = await applySkillRefreshUpdates(env, updates, Array.from(repoMetricSyncs.values()));
@@ -716,7 +743,7 @@ async function updateSkillsByTier(
 
   console.log(`Processing ${selectedSkills.length} skills from tiers: ${tiers.join(', ')}`);
 
-  const reposToFetch = selectedSkills.map(s => ({
+  const reposToFetch = selectedSkills.filter(s => s.source_type === 'github' && s.repo_owner && s.repo_name).map(s => ({
     owner: s.repo_owner,
     name: s.repo_name,
     id: s.id,
@@ -738,7 +765,7 @@ async function updateSkillsByTier(
     }
 
     updates.push(update);
-    rememberRepoMetricSync(repoMetricSyncs, skill, update, ghData);
+    rememberRepoMetricSync(repoMetricSyncs, skill, ghData);
   }
 
   const allUpdatedIds = await applySkillRefreshUpdates(env, updates, Array.from(repoMetricSyncs.values()));
@@ -1281,7 +1308,8 @@ export default {
     const qualityUpdates = await backfillSkillQuality(env);
 
     // 7. Regenerate list caches
-    if (qualityUpdates > 0 || shouldRegenerateTrendingListCaches({
+    const repoRepair = await repairStoredRepoMetrics(env);
+    if (qualityUpdates > 0 || repoRepair.repaired > 0 || shouldRegenerateTrendingListCaches({
       markedUpdates: markedResult.count,
       hotUpdates: hotResult.count,
       warmUpdates: warmResult.count,
@@ -1303,7 +1331,7 @@ export default {
     const totalBatches = markedResult.githubApiCalls
       + hotResult.githubApiCalls
       + warmResult.githubApiCalls
-      + coolResult.githubApiCalls;
+      + coolResult.githubApiCalls + repoRepair.githubApiCalls;
     await recordMetrics(env, {
       markedUpdates: markedResult.count,
       hotUpdates: hotResult.count,

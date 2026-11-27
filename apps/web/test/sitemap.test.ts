@@ -88,11 +88,11 @@ function createDbMock(rows: {
 describe('dynamic sitemap snapshot keys', () => {
   it('parses the versioned R2 object shape used by snapshot persistence', () => {
     expect(parseDynamicSitemapSnapshotPage(
-      'cache/sitemaps/v3/sitemap:v3:skills:6:xml.xml',
+      'cache/sitemaps/v5/sitemap:v5:skills:6:xml.xml',
       'skills'
     )).toBe(6);
     expect(parseDynamicSitemapSnapshotPage(
-      'cache/sitemaps/v3/sitemap:v3:profiles:2:xml.xml',
+      'cache/sitemaps/v5/sitemap:v5:profiles:2:xml.xml',
       'skills'
     )).toBeNull();
     expect(parseDynamicSitemapSnapshotPage(
@@ -328,7 +328,9 @@ describe('profile and org sitemap freshness', () => {
         expect(normalized).toContain('SELECT a.username AS entity_label');
         expect(normalized).toContain('WITH skill_freshness AS (');
         expect(normalized).toContain('INDEXED BY skills_public_repo_owner_sitemap_freshness_idx');
-        expect(normalized).toContain("WHERE s.visibility = 'public' AND COALESCE(s.tier, 'cold') <> 'archived'");
+        expect(normalized).toContain("WHERE s.visibility = 'public'");
+        expect(normalized).toContain("s.quality_status <> 'low_quality'");
+        expect(normalized).toContain("COALESCE(s.tier, 'cold') <> 'archived'");
         expect(normalized).toContain("TRIM(COALESCE(s.description, '')) <> '' OR TRIM(COALESCE(s.readme, '')) <> ''");
         expect(normalized).toContain('s.repo_owner IS NOT NULL');
         expect(normalized).toContain('JOIN skill_freshness sf ON sf.entity_key = a.username');
@@ -417,7 +419,9 @@ describe('profile and org sitemap freshness', () => {
         expect(normalized).toContain('SELECT o.slug AS entity_label');
         expect(normalized).toContain('WITH skill_freshness AS (');
         expect(normalized).toContain('INDEXED BY skills_public_org_sitemap_freshness_idx');
-        expect(normalized).toContain("WHERE s.visibility = 'public' AND COALESCE(s.tier, 'cold') <> 'archived'");
+        expect(normalized).toContain("WHERE s.visibility = 'public'");
+        expect(normalized).toContain("s.quality_status <> 'low_quality'");
+        expect(normalized).toContain("COALESCE(s.tier, 'cold') <> 'archived'");
         expect(normalized).toContain("TRIM(COALESCE(s.description, '')) <> '' OR TRIM(COALESCE(s.readme, '')) <> ''");
         expect(normalized).toContain('s.org_id IS NOT NULL');
         expect(normalized).toContain('JOIN skill_freshness sf ON sf.entity_key = o.id');

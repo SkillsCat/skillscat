@@ -113,7 +113,7 @@ describe('discovery HTML cache', () => {
     const { createPublicHtmlCacheResponse } = await import('$lib/server/cache/public-ssr');
     const now = vi.spyOn(Date, 'now').mockReturnValue(100_000);
     mocks.peekCachedResponse.mockResolvedValue(createPublicHtmlCacheResponse(
-      new Response('<html>existing</html>', { headers: { 'content-type': 'text/html' } }), 'test-build', 300
+      new Response('<html>existing</html>', { headers: { 'content-type': 'text/html', Link: '</_app/immutable/start.js>; rel=modulepreload' } }), 'test-build', 300
     ));
     now.mockReturnValue(370_000);
     try {
@@ -126,6 +126,7 @@ describe('discovery HTML cache', () => {
       expect(await response.text()).toContain('existing');
       expect(response.headers.get('X-Cache')).toBe('STALE');
       expect(response.headers.get('Server-Timing')).toContain('ssr_cache');
+      expect(response.headers.get('Link')).toContain('</_app/immutable/start.js>; rel=modulepreload');
       expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
       expect(resolve).not.toHaveBeenCalled();
       expect(mocks.refreshCachedResponse).toHaveBeenCalledWith(
@@ -142,6 +143,57 @@ describe('discovery HTML cache', () => {
       now.mockRestore();
     }
   });
+
+  it('reuses anonymous docs after session resolution and isolates locale and build', async () => {
+    const { handle } = await import('../src/hooks.server');
+    const event = () => discoveryEvent({ pathname: '/zh-CN/docs', routeId: '/docs', waitUntil: () => {} });
+    const resolve = htmlResolve('<html>公共文档</html>');
+    const miss = await handle({ event: event(), resolve } as never);
+    expect(miss.headers.get('X-Cache')).toBe('MISS');
+    const [key, stored] = mocks.putCachedResponse.mock.calls[0];
+    expect(key).toContain('/zh-CN/docs:zh-CN:path');
+    mocks.peekCachedResponse.mockResolvedValue(stored);
+    const hit = await handle({ event: event(), resolve } as never);
+    expect(await hit.text()).toContain('公共文档');
+    expect(hit.headers.get('X-Cache')).toBe('HIT');
+    expect(hit.headers.get('Cache-Control')).toBe('no-store');
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(mocks.createAuth).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders the resolved user even when anonymous docs are cached', async () => {
+    const { handle } = await import('../src/hooks.server');
+    const user = { id: 'test-reader' };
+    const session = { id: 'test-session' };
+    mocks.createAuth.mockReturnValue({ api: { getSession: vi.fn(async () => ({ user, session })) } });
+    mocks.peekCachedResponse.mockResolvedValue(new Response('anonymous'));
+    const event = discoveryEvent({ pathname: '/docs', routeId: '/docs', waitUntil: () => {} });
+    event.cookies.get.mockImplementation((name) => name === 'sc-author-linked' ? 'u:test-reader' : undefined);
+    const resolve = htmlResolve('signed-in document');
+    const response = await handle({ event, resolve } as never);
+    expect(await response.text()).toBe('signed-in document');
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
+    expect(resolve).toHaveBeenCalledWith(expect.objectContaining({
+      locals: expect.objectContaining({ user, session }),
+    }), expect.anything());
+    expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+    expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+  });
+
+  it.each(['better-auth.session_token=fixture', 'sc_locale=en; other=value', 'Authorization'])(
+    'keeps docs with credentials outside the shared render cache (%s)', async (credential) => {
+      const { handle } = await import('../src/hooks.server');
+      const event = discoveryEvent({ pathname: '/docs', routeId: '/docs', waitUntil: () => {} });
+      event.request.headers.set(credential === 'Authorization' ? 'Authorization' : 'Cookie', credential);
+      const response = await handle({ event, resolve: htmlResolve() } as never);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(mocks.createAuth).toHaveBeenCalledOnce();
+      expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+      expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+    }
+  );
 
   it('keeps navigation data outside the HTML cache and preserves its existing session resolution', async () => {
     const { handle } = await import('../src/hooks.server');

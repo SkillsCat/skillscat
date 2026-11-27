@@ -47,6 +47,7 @@ import { buildGithubSkillR2Keys, buildUploadSkillR2Key } from '../src/lib/skill-
 import { invalidateCache } from '../src/lib/server/cache';
 import { invalidateCategoryCaches } from '../src/lib/server/cache/categories';
 import {
+  getSitemapXmlCacheKey,
   getSkillPageCacheInvalidationKeys,
   getSkillSourceCacheKey,
 } from '../src/lib/server/cache/keys';
@@ -619,7 +620,7 @@ export async function ensureSkillSummary(
     if (!summaries['zh-CN']) await recordLocalizationFailure(env.DB, params.skillId, row.sourceHash);
     if (changed) {
       await invalidateSkillCaches(params.skillId, env, params.skillSlug);
-      await Promise.all([invalidateCache('sitemap:v3:recent:skills:xml'), invalidateCache('sitemap:v3:core:xml')]);
+      await Promise.all([invalidateCache(getSitemapXmlCacheKey('recent:skills')), invalidateCache(getSitemapXmlCacheKey('core'))]);
     }
     return summaries.en ?? null;
   } catch (error) {

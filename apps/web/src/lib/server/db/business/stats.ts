@@ -1,4 +1,4 @@
-import { LIST_CACHE_MAX_AGE_MS, PREDEFINED_CATEGORY_SLUGS } from '$lib/server/db/shared/constants';
+import { GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS, PREDEFINED_CATEGORY_SLUGS } from '$lib/server/db/shared/constants';
 import { buildListCacheKeys } from '$lib/server/db/shared/cache';
 import type { DbEnv } from '$lib/server/db/shared/types';
 import { MIN_INDEXABLE_DYNAMIC_CATEGORY_SKILLS } from '$lib/seo/constants';
@@ -51,11 +51,9 @@ interface PublicStatsCachePayload {
 
 let pendingPredefinedCategoryStatsSync: Promise<void> | null = null;
 const CATEGORY_PUBLIC_TOP_SKILL_IDS_LIMIT = 96;
-// For broad categories, walking an ordered public index can stop at 96 matches.
-// Smaller categories are cheaper to read from the category-first covering index.
-const GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS = 4096;
 const PUBLIC_STATS_CACHE_KEY = 'stats/public';
-const PUBLIC_STATS_CACHE_MAX_AGE_MS = LIST_CACHE_MAX_AGE_MS;
+// This is the homepage's display count. The trending cron refreshes it hourly.
+const PUBLIC_STATS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
 const categoryPublicStatsColumnSupportCache = new WeakMap<object, CategoryPublicStatsColumnSupport>();
 
 function normalizeCategorySlugs(categorySlugs: Iterable<string>): string[] {
@@ -304,10 +302,8 @@ export async function readCachedPublicStats(
       if (!Number.isFinite(totalSkills) || totalSkills < 0) continue;
       if (!Number.isFinite(generatedAt) || generatedAt <= 0) continue;
 
-      if (maxAgeMs > 0 && Date.now() - generatedAt > maxAgeMs) {
-        void r2.delete(cacheKey);
-        continue;
-      }
+      const ageMs = Date.now() - generatedAt;
+      if (ageMs < 0 || (maxAgeMs > 0 && ageMs > maxAgeMs)) continue;
 
       if (cacheKey !== primaryKey) {
         void r2.put(primaryKey, text, {
@@ -378,17 +374,19 @@ async function ensurePredefinedCategoryStats(db: D1Database): Promise<void> {
 /**
  * 获取统计数据
  */
-export async function getStats(env: DbEnv): Promise<{ totalSkills: number }> {
+export async function getStats(env: DbEnv, waitUntil?: (task: Promise<unknown>) => void): Promise<PublicStats> {
   const cached = await readCachedPublicStats(env.R2, env.CACHE_VERSION);
   if (cached) return cached;
 
   if (!env.DB) return { totalSkills: 0 };
 
   const stats = await loadPublicStatsLive(env.DB);
-  void writeCachedPublicStats(env.R2, stats, env.CACHE_VERSION)
+  const write = writeCachedPublicStats(env.R2, stats, env.CACHE_VERSION)
     .catch((error) => {
       console.error('Failed to write cached public stats:', error);
     });
+  if (waitUntil) waitUntil(write);
+  else await write;
   return stats;
 }
 

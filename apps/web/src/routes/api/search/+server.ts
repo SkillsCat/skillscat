@@ -393,6 +393,8 @@ async function fetchTermCandidates(
 
   const tokenPlaceholders = queryTokens.map(() => '?').join(',');
 
+  // Drive hydration from matching IDs. SQLite otherwise walks the public skills index
+  // even for a term or prefix with no candidates.
   const exactRows = await db.prepare(`
     WITH matched_terms AS (
       SELECT
@@ -424,7 +426,7 @@ async function fetchTermCandidates(
       matched.matchedTermCount as matchedTermCount,
       matched.matchedTermWeight as matchedTermWeight
     FROM matched_terms matched
-    JOIN skills s ON s.id = matched.skillId
+    CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public'
@@ -495,7 +497,7 @@ async function fetchTermCandidates(
       matched.matchedTermCount as matchedTermCount,
       matched.matchedTermWeight as matchedTermWeight
     FROM matched_terms matched
-    JOIN skills s ON s.id = matched.skillId
+    CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public'
@@ -597,7 +599,7 @@ async function fetchPrefixCandidates(
       matched.matchedTermCount as matchedTermCount,
       matched.matchedTermWeight as matchedTermWeight
     FROM matched_prefixes matched
-    JOIN skills s ON s.id = matched.skillId
+    CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public'
@@ -1007,7 +1009,7 @@ async function fetchCategoryCandidates(
       s.tier,
       matched.matchedCategoryCount as matchedCategoryCount
     FROM matched_categories matched
-    JOIN skills s ON s.id = matched.skillId
+    CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public'

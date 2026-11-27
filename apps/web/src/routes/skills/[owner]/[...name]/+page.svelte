@@ -32,6 +32,7 @@
       skill: SkillDetail | null;
       install?: SkillInstallData;
       recommendSkills: SkillCardData[];
+      streamedRecommendations?: Promise<SkillCardData[]>;
       error?: string;
       errorKind?: SkillPageErrorKind;
       isOwner?: boolean;
@@ -858,8 +859,6 @@
     toIsoTimestamp(data.skill?.lastCommitAt ?? data.skill?.updatedAt)
   );
   const skillSeoKeywords = $derived(data.seo?.keywords ?? ['ai agent skill', 'skillscat']);
-  const displayRecommendSkills = $derived(data.recommendSkills ?? []);
-  const showRecommendSkillsCard = $derived(displayRecommendSkills.length > 0);
   const skillStructuredData = $derived(
     data.skill && data.skill.visibility === 'public'
       ? [
@@ -1392,7 +1391,7 @@
         {/if}
 
         <!-- AI summary (shown above SKILL.md when available) -->
-        {#if data.skill.summary}
+        {#if data.skill.summary && data.skill.summary.trim() !== data.skill.description?.trim()}
           <div class="card skill-summary-card">
             <div class="skill-content-header">
               <svg class="w-5 h-5 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1500,12 +1499,12 @@
         {/if}
 
         <!-- Recommend Skills -->
-        {#if showRecommendSkillsCard}
-          <div class="card recommend-skills-card">
-            <h3 class="font-semibold text-fg mb-4">{copy.recommendSkills}</h3>
-            {#if displayRecommendSkills.length > 0}
+        {#snippet recommendations(items: SkillCardData[])}
+          {#if items.length}
+            <div class="card recommend-skills-card">
+              <h3 class="font-semibold text-fg mb-4">{copy.recommendSkills}</h3>
               <div class="space-y-3">
-                {#each displayRecommendSkills as recommendSkill (recommendSkill.id)}
+                {#each items as recommendSkill (recommendSkill.id)}
                   {@const recommendAuthor = formatRecommendAuthor(recommendSkill.repoOwner)}
                   <a
                     href={i18n.href(getRecommendSkillHref(recommendSkill.slug))}
@@ -1539,8 +1538,15 @@
                   </a>
                 {/each}
               </div>
-            {/if}
-          </div>
+            </div>
+          {/if}
+        {/snippet}
+        {#if data.streamedRecommendations}
+          {#await data.streamedRecommendations then items}
+            {@render recommendations(items)}
+          {/await}
+        {:else}
+          {@render recommendations(data.recommendSkills ?? [])}
         {/if}
       </div>
     </div>

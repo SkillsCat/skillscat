@@ -229,7 +229,9 @@ describe('resolveRegistrySearch', () => {
     expect(resolved.data.skills.map((skill) => skill.id)).toEqual(['skill-1', 'skill-2']);
     expect(db.queries.some((sql) => sql.includes('COUNT(*) as total'))).toBe(false);
     const candidateQuery = db.queries.find((sql) => sql.includes('WITH raw_candidates AS'));
-    expect(candidateQuery?.match(/UNION ALL/g) ?? []).toHaveLength(1);
+    // D1 allows five compound SELECT terms, including the search-term branch.
+    expect(candidateQuery).toBeDefined();
+    expect((candidateQuery!.match(/UNION ALL/g) ?? []).length).toBeLessThanOrEqual(4);
   });
 
   it('derives an exact total for a non-empty final page without an extra count query', async () => {

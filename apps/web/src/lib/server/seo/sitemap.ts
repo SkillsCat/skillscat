@@ -1,3 +1,4 @@
+import { getSitemapXmlCacheKey, SITEMAP_CACHE_PREFIX, SITEMAP_CACHE_VERSION } from '$lib/server/cache/keys';
 import { catalanArticles } from '$lib/content/catalan-blog';
 import { seoFreshnessSql } from './freshness';
 import { localizeHref, isLocalizedPublicPath, getPathLocale } from '$lib/seo/locale-path';
@@ -26,7 +27,7 @@ export const SITEMAP_INDEX_CACHE_TTL = 86400;
 export const SITEMAP_DYNAMIC_CACHE_TTL = 86400;
 export const SITEMAP_RECENT_CACHE_TTL = 900;
 export const SITEMAP_CORE_CACHE_TTL = 86400;
-export const SITEMAP_CORE_CACHE_KEY = 'sitemap:v4:core:xml';
+export const SITEMAP_CORE_CACHE_KEY = getSitemapXmlCacheKey('core');
 export const DEFAULT_SITEMAP_REFRESH_MIN_INTERVAL_SECONDS = 3600;
 export const SITEMAP_HOT_CACHE_TTL_BUFFER_SECONDS = 300;
 export const SITEMAP_FULL_SNAPSHOT_MAX_AGE_SECONDS = 26 * 60 * 60;
@@ -38,7 +39,7 @@ export const RECENT_SITEMAP_WINDOW_DAYS = 14;
 export const RECENT_SITEMAP_URL_LIMIT = 1000;
 
 const inflightSitemapBuilds = new Map<string, Promise<string>>();
-const SITEMAP_SNAPSHOT_PREFIX = 'cache/sitemaps/v3';
+const SITEMAP_SNAPSHOT_PREFIX = `cache/sitemaps/${SITEMAP_CACHE_VERSION}`;
 const SITEMAP_FULL_REFRESH_MARKER_KEY = `${SITEMAP_SNAPSHOT_PREFIX}/full-refresh-complete`;
 type WaitUntilFn = (promise: Promise<unknown>) => void;
 
@@ -524,38 +525,6 @@ function buildEntitySkillFreshnessCte(config: EntitySitemapQueryConfig): string 
   )`;
 }
 
-async function getDynamicEntitySitemapStats(
-  db: SitemapDb,
-  config: EntitySitemapQueryConfig
-): Promise<DynamicSitemapStats> {
-  const entityUpdatedExpr = getEntityUpdatedExpr(config.alias);
-  const entityMatchExpr = getEntityMatchExpr(config);
-  const skillFreshnessExpr = 'skill_freshness_ts';
-
-  const row = await db.prepare(`
-    WITH ${buildEntitySkillFreshnessCte(config)},
-    entity_skill_freshness AS (
-      SELECT
-        ${entityUpdatedExpr} AS updated_at,
-        sf.${skillFreshnessExpr} AS ${skillFreshnessExpr}
-      FROM ${config.table} ${config.alias}
-      JOIN skill_freshness sf ON sf.entity_key = ${entityMatchExpr}
-      WHERE ${config.baseWhere}
-    )
-    SELECT
-      COUNT(*) AS count,
-      MAX(${buildSkillFreshnessCase('updated_at', skillFreshnessExpr)}) AS max_ts
-    FROM entity_skill_freshness
-  `).bind().first<CountAndMaxRow>();
-
-  const count = Math.max(0, toNumber(row?.count));
-  return {
-    count,
-    pages: Math.ceil(count / SITEMAP_URL_LIMIT),
-    lastmod: toIsoDate(row?.max_ts),
-  };
-}
-
 async function loadEntitySitemapPage(
   db: SitemapDb,
   config: EntitySitemapQueryConfig,
@@ -639,70 +608,6 @@ async function loadRecentEntitySitemapPages(
     changefreq: config.recentChangefreq,
     lastmod: toIsoDate(row.freshness_ts),
   }));
-}
-
-export async function getSitemapIndexStats(
-  db: SitemapDb | undefined,
-  now = Date.now()
-): Promise<SitemapIndexStats> {
-  if (!db) {
-    return {
-      dynamic: {
-        skills: { count: 0, pages: 0 },
-        profiles: { count: 0, pages: 0 },
-        orgs: { count: 0, pages: 0 },
-      },
-      recent: {
-        skills: { count: 0 },
-        profiles: { count: 0 },
-        orgs: { count: 0 },
-      },
-    };
-  }
-
-  const recentCutoffTimestamp = getRecentCutoffTimestamp(now);
-  const [skillsRow, profilesStats, orgsStats, recentSkillsRow] = await Promise.all([
-    db.prepare(`
-      SELECT COUNT(*) AS count, MAX(${buildSkillFreshnessExpr()}) AS max_ts
-      FROM skills s
-      WHERE ${buildSeoIndexableSkillWhere('s')}
-    `).bind().first<CountAndMaxRow>(),
-    getDynamicEntitySitemapStats(db, PROFILE_SITEMAP_QUERY_CONFIG),
-    getDynamicEntitySitemapStats(db, ORG_SITEMAP_QUERY_CONFIG),
-    db.prepare(`
-      SELECT COUNT(*) AS count, MAX(${buildSkillFreshnessExpr()}) AS max_ts
-      FROM skills s
-      WHERE ${buildSeoIndexableSkillWhere('s')}
-        AND ${buildSkillFreshnessExpr('s')} >= ?
-    `).bind(recentCutoffTimestamp).first<CountAndMaxRow>(),
-  ]);
-
-  const toDynamicStats = (row: CountAndMaxRow | null): DynamicSitemapStats => {
-    const count = Math.max(0, toNumber(row?.count));
-    return {
-      count,
-      pages: Math.ceil(count / SKILL_SITEMAP_PAGE_SIZE),
-      lastmod: toIsoDate(row?.max_ts),
-    };
-  };
-
-  const toRecentStats = (row: CountAndMaxRow | null): RecentSitemapStats => ({
-    count: Math.max(0, toNumber(row?.count)),
-    lastmod: toIsoDate(row?.max_ts),
-  });
-
-  return {
-    dynamic: {
-      skills: toDynamicStats(skillsRow),
-      profiles: profilesStats,
-      orgs: orgsStats,
-    },
-    recent: {
-      skills: toRecentStats(recentSkillsRow),
-      profiles: { count: 0 },
-      orgs: { count: 0 },
-    },
-  };
 }
 
 export function buildSitemapIndexEntries(stats: SitemapIndexStats): SitemapIndexEntry[] {
@@ -791,7 +696,7 @@ export async function loadRecentSkillsSitemapPages(db: SitemapDb | undefined, no
       ORDER BY ${buildSkillFreshnessExpr()} DESC, s.slug LIMIT ?
     )
     SELECT s.slug, ${buildSkillFreshnessExpr()} AS freshness, l.summary AS zh_summary, l.updated_at AS zh_updated_at
-    FROM candidates c JOIN skills s ON s.id = c.id
+    FROM candidates c CROSS JOIN skills s ON s.id = c.id
     LEFT JOIN skill_localizations l ON l.skill_id = s.id AND l.locale = 'zh-CN'
       AND l.source_hash = COALESCE(s.content_hash, s.commit_sha, CAST(s.indexed_at AS TEXT))
       AND l.generation_version = ?
@@ -930,7 +835,7 @@ async function deleteSitemapSnapshot(
 }
 
 function buildDynamicSitemapSnapshotPrefix(kind: DynamicSitemapKind): string {
-  return `${SITEMAP_SNAPSHOT_PREFIX}/sitemap:v3:${kind}:`;
+  return `${SITEMAP_SNAPSHOT_PREFIX}/${SITEMAP_CACHE_PREFIX}:${kind}:`;
 }
 
 export function parseDynamicSitemapSnapshotPage(
@@ -974,7 +879,7 @@ async function cleanupStaleDynamicSitemapSnapshots(
         continue;
       }
 
-      const cacheKey = `sitemap:v3:${kind}:${page}:xml`;
+      const cacheKey = getSitemapXmlCacheKey(`${kind}:${page}`);
       await Promise.all([
         r2.delete(object.key),
         invalidateCache(cacheKey),
@@ -1004,7 +909,7 @@ async function buildFreshSitemapXml(options: {
 
   const promise = (async () => {
     const xml = await fetcher();
-    await Promise.all([
+    const [persisted] = await Promise.all([
       persistSitemapSnapshot(r2, cacheKey, xml),
       putCachedText(cacheKey, xml, ttl, {
         waitUntil,
@@ -1012,6 +917,7 @@ async function buildFreshSitemapXml(options: {
         awaitWrite: awaitCacheWrite,
       }),
     ]);
+    if (r2 && awaitCacheWrite && !persisted) throw new Error(`Sitemap snapshot write failed for ${cacheKey}`);
     return xml;
   })().finally(() => {
     inflightSitemapBuilds.delete(cacheKey);
@@ -1103,7 +1009,7 @@ export async function refreshPrioritySitemapSnapshots(options: {
   ];
 
   inputs.push({
-    cacheKey: 'sitemap:v3:recent:skills:xml',
+    cacheKey: getSitemapXmlCacheKey('recent:skills'),
     ttl: recentTtl,
     debugTag: 'recent-skills',
     fetcher: async () => buildUrlSetXml(await loadRecentSkillsSitemapPages(db)),
@@ -1117,6 +1023,115 @@ export async function refreshPrioritySitemapSnapshots(options: {
   };
 }
 
+const SITEMAP_SCAN_BATCH_SIZE = 512;
+
+interface ScannedSkill extends SkillSitemapRow {
+  eligible: number;
+  repo_owner: string | null;
+  org_id: string | null;
+}
+
+type PublishShard = (kind: DynamicSitemapKind, page: number, pages: SitemapPage[]) => Promise<void>;
+
+async function scanSkillSitemapShards(db: SitemapDb, publish: PublishShard, cutoff: number) {
+  const owners = new Map<string, number>();
+  const organizations = new Map<string, number>();
+  let cursor = '';
+  let count = 0;
+  let maxFreshness = 0;
+  let recentCount = 0;
+  let shard = 0;
+  let buffer: ScannedSkill[] = [];
+  while (true) {
+    // Apply eligibility in the projection so even a completely excluded range
+    // advances the cursor without making a single D1 request scan the catalog.
+    const { results = [] } = await db.prepare(`
+      SELECT s.slug, s.repo_owner, s.org_id, ${buildSkillFreshnessExpr()} AS freshness,
+        CASE WHEN ${buildSeoIndexableSkillWhere('s')} THEN 1 ELSE 0 END AS eligible,
+        l.summary AS zh_summary, l.updated_at AS zh_updated_at
+      FROM skills s INDEXED BY skills_visibility_slug_idx
+      LEFT JOIN skill_localizations l ON l.skill_id = s.id AND l.locale = 'zh-CN'
+        AND l.source_hash = COALESCE(s.content_hash, s.commit_sha, CAST(s.indexed_at AS TEXT))
+        AND l.generation_version = ?
+      WHERE s.visibility = 'public' AND s.slug > ?
+      ORDER BY s.slug LIMIT ?
+    `).bind(SUMMARY_GENERATION_VERSION, cursor, SITEMAP_SCAN_BATCH_SIZE).all<ScannedSkill>();
+    for (const row of results) {
+      if (!row.eligible) continue;
+      count++;
+      maxFreshness = Math.max(maxFreshness, row.freshness);
+      if (row.freshness >= cutoff) recentCount++;
+      if (row.repo_owner) owners.set(row.repo_owner, Math.max(owners.get(row.repo_owner) ?? 0, row.freshness));
+      if (row.org_id) organizations.set(row.org_id, Math.max(organizations.get(row.org_id) ?? 0, row.freshness));
+      buffer.push(row);
+      if (buffer.length === SKILL_SITEMAP_PAGE_SIZE) {
+        await publish('skills', ++shard, skillRowsToSitemapPages(buffer));
+        buffer = [];
+      }
+    }
+    if (results.length < SITEMAP_SCAN_BATCH_SIZE) break;
+    cursor = results[results.length - 1].slug;
+  }
+  if (buffer.length) await publish('skills', ++shard, skillRowsToSitemapPages(buffer));
+  return {
+    owners, organizations,
+    dynamic: { count, pages: shard, lastmod: toIsoDate(maxFreshness) },
+    recent: { count: recentCount, lastmod: recentCount ? toIsoDate(maxFreshness) : undefined },
+  };
+}
+
+async function scanEntitySitemapShards(
+  db: SitemapDb, kind: 'profiles' | 'orgs', skillFreshness: Map<string, number>,
+  publish: PublishShard, cutoff: number
+) {
+  const config = kind === 'profiles' ? PROFILE_SITEMAP_QUERY_CONFIG : ORG_SITEMAP_QUERY_CONFIG;
+  let cursor = '';
+  let count = 0;
+  let maxFreshness = 0;
+  let shard = 0;
+  let buffer: SitemapPage[] = [];
+  // Keep only the newest entries for the existing recent-entity endpoints.
+  let recent: { label: string; freshness: number }[] = [];
+  while (skillFreshness.size) {
+    const { results = [] } = await db.prepare(`
+      SELECT ${config.labelColumn} AS label, ${config.entityMatchColumn} AS entity_key,
+        ${kind === 'profiles' ? 'MAX(updated_at)' : 'updated_at'} AS updated_at
+      FROM ${config.table}
+      WHERE ${config.labelColumn} > ?
+      ${kind === 'profiles' ? 'GROUP BY username' : ''}
+      ORDER BY ${config.labelColumn} LIMIT ?
+    `).bind(cursor, SITEMAP_SCAN_BATCH_SIZE).all<{ label: string; entity_key: string; updated_at: number }>();
+    for (const row of results) {
+      const matched = skillFreshness.get(row.entity_key);
+      if (matched === undefined) continue;
+      const freshness = Math.max(row.updated_at, matched);
+      count++;
+      maxFreshness = Math.max(maxFreshness, freshness);
+      if (freshness >= cutoff) recent.push({ label: row.label, freshness });
+      buffer.push({
+        url: config.pathPrefix + encodeURIComponent(row.label), priority: config.pagePriority,
+        changefreq: config.pageChangefreq, lastmod: toIsoDate(freshness),
+      });
+      if (buffer.length === SITEMAP_URL_LIMIT) {
+        await publish(kind, ++shard, buffer);
+        buffer = [];
+      }
+    }
+    // The input is already ordered by label. Stable sort preserves that order on ties.
+    recent = recent.sort((a, b) => b.freshness - a.freshness).slice(0, RECENT_SITEMAP_URL_LIMIT);
+    if (results.length < SITEMAP_SCAN_BATCH_SIZE) break;
+    cursor = results[results.length - 1].label;
+  }
+  if (buffer.length) await publish(kind, ++shard, buffer);
+  return {
+    dynamic: { count, pages: shard, lastmod: toIsoDate(maxFreshness) },
+    recent: recent.map(({ label, freshness }) => ({
+      url: config.pathPrefix + encodeURIComponent(label), priority: config.recentPriority,
+      changefreq: config.recentChangefreq, lastmod: toIsoDate(freshness),
+    })),
+  };
+}
+
 export async function refreshAllSitemapSnapshots(options: {
   db: SitemapDb | undefined;
   r2?: R2Bucket;
@@ -1127,7 +1142,7 @@ export async function refreshAllSitemapSnapshots(options: {
   const refreshMinIntervalSeconds = normalizeSitemapRefreshMinIntervalSeconds(
     options.refreshMinIntervalSeconds
   );
-  const stats = await getSitemapIndexStats(db);
+  if (!db) throw new Error('Sitemap refresh requires D1');
   const refreshed: string[] = [];
   const removed: string[] = [];
 
@@ -1143,58 +1158,36 @@ export async function refreshAllSitemapSnapshots(options: {
   });
 
   await refresh({
-    cacheKey: 'sitemap:v3:recent:skills:xml',
+    cacheKey: getSitemapXmlCacheKey('recent:skills'),
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_RECENT_CACHE_TTL, refreshMinIntervalSeconds),
     debugTag: 'recent-skills',
     fetcher: async () => buildUrlSetXml(await loadRecentSkillsSitemapPages(db)),
   });
 
-  for (const kind of ['skills', 'profiles', 'orgs'] as const) {
-    const shardInputs: SitemapRefreshInput[] = [];
-    let afterSlug = '';
-    for (let page = 1; page <= stats.dynamic[kind].pages; page += 1) {
-      const cacheKey = `sitemap:v3:${kind}:${page}:xml`;
-      shardInputs.push({
-        cacheKey,
-        ttl: getSitemapHotCacheTtlSeconds(SITEMAP_DYNAMIC_CACHE_TTL, refreshMinIntervalSeconds),
-        debugTag: `${kind}-${page}`,
-        fetcher: async () => {
-          let pages: SitemapPage[];
-
-          switch (kind) {
-            case 'skills':
-              pages = await loadSkillsSitemapPage(db, page, afterSlug);
-              const lastEnglish = pages.filter((entry) => entry.url.startsWith('/skills/')).at(-1);
-              if (lastEnglish) afterSlug = decodeURIComponent(lastEnglish.url.slice('/skills/'.length));
-              break;
-            case 'profiles':
-              pages = await loadProfilesSitemapPage(db, page);
-              break;
-            case 'orgs':
-              pages = await loadOrgsSitemapPage(db, page);
-              break;
-          }
-
-          if (pages.length === 0) {
-            throw new SitemapNotFoundError();
-          }
-
-          return buildUrlSetXml(pages);
-        },
-      });
-      if (kind === 'skills') {
-        refreshed.push(...await refreshSitemapInputs(shardInputs.splice(0), { r2, waitUntil, concurrency: 1 }));
-      }
-    }
-
-    refreshed.push(...await refreshSitemapInputs(shardInputs, { r2, waitUntil, concurrency: 4 }));
-
+  const shardTtl = getSitemapHotCacheTtlSeconds(SITEMAP_DYNAMIC_CACHE_TTL, refreshMinIntervalSeconds);
+  const publish: PublishShard = async (kind, page, pages) => refresh({
+    cacheKey: getSitemapXmlCacheKey(`${kind}:${page}`), ttl: shardTtl,
+    debugTag: `${kind}-${page}`, fetcher: async () => buildUrlSetXml(pages),
+  });
+  const cutoff = getRecentCutoffTimestamp();
+  const skills = await scanSkillSitemapShards(db, publish, cutoff);
+  const profiles = await scanEntitySitemapShards(db, 'profiles', skills.owners, publish, cutoff);
+  const orgs = await scanEntitySitemapShards(db, 'orgs', skills.organizations, publish, cutoff);
+  for (const [kind, data] of [['profiles', profiles], ['orgs', orgs]] as const) {
+    await refresh({
+      cacheKey: getSitemapXmlCacheKey(`recent:${kind}`), ttl: shardTtl,
+      debugTag: `recent-${kind}`, fetcher: async () => buildUrlSetXml(data.recent),
+    });
   }
+  const stats: SitemapIndexStats = {
+    dynamic: { skills: skills.dynamic, profiles: profiles.dynamic, orgs: orgs.dynamic },
+    recent: { skills: skills.recent, profiles: { count: 0 }, orgs: { count: 0 } },
+  };
 
   // Publish the index only after every referenced shard exists. The independent
   // R2 marker below is written last so interrupted builds are retried.
   await refresh({
-    cacheKey: 'sitemap:v3:index:xml',
+    cacheKey: getSitemapXmlCacheKey('index'),
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_INDEX_CACHE_TTL, refreshMinIntervalSeconds),
     debugTag: 'index',
     fetcher: async () => buildSitemapIndexXml(buildSitemapIndexEntries(stats)),
@@ -1241,18 +1234,42 @@ export function buildUnavailableSitemapResponse(debugTag: string): Response {
   });
 }
 
+/** During initial generation, serve only the independently available priority routes. */
+export async function bootstrapSitemapIndex(): Promise<Response> {
+  return new Response(buildSitemapIndexXml(buildSitemapPriorityPaths().map((url) => ({ url }))), {
+    headers: {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=60, s-maxage=60',
+      'X-Cache': 'BOOTSTRAP',
+      'X-Sitemap': 'index',
+    },
+  });
+}
+
+/** Missing published shards should retry; unknown page numbers never trigger catalog scans. */
+export async function missingScheduledSitemap(r2: R2Bucket, slug: string): Promise<Response> {
+  const index = await readSitemapSnapshot(r2, getSitemapXmlCacheKey('index'));
+  if (!index || index.xml.includes(`<loc>${SITE_URL}/sitemaps/${slug}.xml</loc>`) ||
+      slug === 'recent-profiles' || slug === 'recent-orgs') {
+    return buildUnavailableSitemapResponse(slug);
+  }
+  return buildMissingSitemapResponse();
+}
+
 export async function createCachedSitemapResponse(options: {
   cacheKey: string;
   ttl: number;
   cacheControl: string;
-  fetcher: () => Promise<string>;
   debugTag: string;
   waitUntil?: WaitUntilFn;
   r2?: R2Bucket;
   snapshotMaxAgeSeconds?: number;
   refreshStaleSnapshot?: boolean;
-}): Promise<Response> {
-  const { cacheKey, ttl, cacheControl, fetcher, debugTag, waitUntil, r2 } = options;
+} & (
+  | { fetcher: () => Promise<string> }
+  | { onSnapshotMiss: () => Promise<Response> }
+)): Promise<Response> {
+  const { cacheKey, ttl, cacheControl, debugTag, waitUntil, r2 } = options;
   const snapshotMaxAgeSeconds = options.snapshotMaxAgeSeconds ?? ttl;
   const refreshStaleSnapshot = options.refreshStaleSnapshot ?? true;
 
@@ -1282,10 +1299,10 @@ export async function createCachedSitemapResponse(options: {
         contentType: 'application/xml; charset=utf-8',
       });
 
-      if (!isFresh && refreshStaleSnapshot) {
+      if (!isFresh && refreshStaleSnapshot && 'fetcher' in options) {
         const refreshPromise = buildFreshSitemapXml({
           cacheKey,
-          fetcher,
+          fetcher: options.fetcher,
           ttl,
           waitUntil,
           r2,
@@ -1317,9 +1334,10 @@ export async function createCachedSitemapResponse(options: {
       });
     }
 
+    if ('onSnapshotMiss' in options) return await options.onSnapshotMiss();
     const xml = await buildFreshSitemapXml({
       cacheKey,
-      fetcher,
+      fetcher: options.fetcher,
       ttl,
       waitUntil,
       r2,

@@ -43,7 +43,7 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
     const [stats, trending] = await Promise.all([
       getCached(
         PUBLIC_SKILLS_STATS_CACHE_KEY,
-        () => getStats(env),
+        () => getStats(env, waitUntil),
         PUBLIC_SKILLS_STATS_TTL_SECONDS,
         cacheOptions
       ).then(({ data }) => data),

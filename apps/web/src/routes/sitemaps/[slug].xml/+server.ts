@@ -1,8 +1,10 @@
+import { getSitemapXmlCacheKey } from '$lib/server/cache/keys';
 import type { RequestHandler } from './$types';
 import {
-  type SitemapPage,
+  type DynamicSitemapKind,
   SitemapNotFoundError,
   buildMissingSitemapResponse,
+  missingScheduledSitemap,
   buildSitemapCacheControl,
   getExpandedCoreSitemapPages,
   buildUrlSetXml,
@@ -70,8 +72,13 @@ export const GET: RequestHandler = async ({ params, platform }) => {
     const [, kind] = recentMatch;
     const isHourlyRecent = kind === 'skills';
 
+    const loadRecent = {
+      skills: loadRecentSkillsSitemapPages, profiles: loadRecentProfilesSitemapPages, orgs: loadRecentOrgsSitemapPages,
+    }[kind as DynamicSitemapKind];
+    const fetcher = async () => buildUrlSetXml(await loadRecent(db));
+
     return createCachedSitemapResponse({
-      cacheKey: `sitemap:v3:recent:${kind}:xml`,
+      cacheKey: getSitemapXmlCacheKey(`recent:${kind}`),
       ttl: getSitemapHotCacheTtlSeconds(
         isHourlyRecent ? SITEMAP_RECENT_CACHE_TTL : SITEMAP_DYNAMIC_CACHE_TTL,
         refreshMinIntervalSeconds
@@ -91,25 +98,7 @@ export const GET: RequestHandler = async ({ params, platform }) => {
         ? snapshotMaxAgeSeconds
         : SITEMAP_FULL_SNAPSHOT_MAX_AGE_SECONDS,
       waitUntil,
-      fetcher: async () => {
-        let pages: SitemapPage[];
-
-        switch (kind) {
-          case 'skills':
-            pages = await loadRecentSkillsSitemapPages(db);
-            break;
-          case 'profiles':
-            pages = await loadRecentProfilesSitemapPages(db);
-            break;
-          case 'orgs':
-            pages = await loadRecentOrgsSitemapPages(db);
-            break;
-          default:
-            pages = [];
-        }
-
-        return buildUrlSetXml(pages);
-      },
+      ...(r2 && !isHourlyRecent ? { onSnapshotMiss: () => missingScheduledSitemap(r2, slug) } : { fetcher }),
     });
   }
 
@@ -120,8 +109,17 @@ export const GET: RequestHandler = async ({ params, platform }) => {
   const [, kind, pagePart] = match;
   const page = Number(pagePart);
 
+  const loadShard = {
+    skills: loadSkillsSitemapPage, profiles: loadProfilesSitemapPage, orgs: loadOrgsSitemapPage,
+  }[kind as DynamicSitemapKind];
+  const fetcher = async () => {
+    const pages = await loadShard(db, page);
+    if (pages.length === 0) throw new SitemapNotFoundError();
+    return buildUrlSetXml(pages);
+  };
+
   return createCachedSitemapResponse({
-    cacheKey: `sitemap:v3:${kind}:${page}:xml`,
+    cacheKey: getSitemapXmlCacheKey(`${kind}:${page}`),
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_DYNAMIC_CACHE_TTL, refreshMinIntervalSeconds),
     cacheControl: buildSitemapCacheControl({
       browserMaxAgeSeconds: SITEMAP_DYNAMIC_BROWSER_MAX_AGE_SECONDS,
@@ -136,29 +134,7 @@ export const GET: RequestHandler = async ({ params, platform }) => {
     refreshStaleSnapshot: false,
     snapshotMaxAgeSeconds: SITEMAP_FULL_SNAPSHOT_MAX_AGE_SECONDS,
     waitUntil,
-    fetcher: async () => {
-      let pages: SitemapPage[];
-
-      switch (kind) {
-        case 'skills':
-          pages = await loadSkillsSitemapPage(db, page);
-          break;
-        case 'profiles':
-          pages = await loadProfilesSitemapPage(db, page);
-          break;
-        case 'orgs':
-          pages = await loadOrgsSitemapPage(db, page);
-          break;
-        default:
-          pages = [];
-      }
-
-      if (pages.length === 0) {
-        throw new SitemapNotFoundError();
-      }
-
-      return buildUrlSetXml(pages);
-    },
+    ...(r2 ? { onSnapshotMiss: () => missingScheduledSitemap(r2, slug) } : { fetcher }),
   });
 };
 

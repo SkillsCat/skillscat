@@ -1,3 +1,4 @@
+import { buildSeoIndexableSkillWhere } from '$lib/server/seo/indexability';
 import { error } from '@sveltejs/kit';
 import { PUBLIC_LIST_MAX_PAGE } from '$lib/server/db/shared/constants';
 import type { PageServerLoad } from './$types';
@@ -30,6 +31,7 @@ interface UserSkillRow {
   description: string | null;
   stars: number;
   updatedAt: number;
+  seoIndexable: number;
   tier: string | null;
   indexedAt: number;
   downloadCount90d: number;
@@ -107,6 +109,7 @@ async function loadProfileSkills(
     const result = await db.prepare(`
       SELECT s.id, s.name, s.slug, s.description, s.stars,
         COALESCE(s.last_commit_at, s.updated_at) AS updatedAt,
+        (${buildSeoIndexableSkillWhere('s')}) AS seoIndexable,
         s.tier, s.indexed_at AS indexedAt,
         s.download_count_90d AS downloadCount90d, s.access_count_30d AS accessCount30d
       FROM skills s
@@ -154,7 +157,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
   }
 
   // Try to get from cache first
-  const cacheKey = `user-profile:v3:${encodeURIComponent(username)}:${page}`;
+  const cacheKey = `user-profile:v4:${encodeURIComponent(username)}:${page}`;
   if (cache) {
     try {
       const cached = await cache.match(new Request(`https://cache/${cacheKey}`));
@@ -235,6 +238,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
         description: s.description || '',
         visibility: 'public' as const,
         stars: s.stars || 0,
+        seoIndexable: Boolean(s.seoIndexable),
         tier: s.tier,
         indexedAt: s.indexedAt,
         downloadCount90d: s.downloadCount90d,
@@ -324,6 +328,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
       description: s.description || '',
       visibility: 'public' as const,
       stars: s.stars || 0,
+      seoIndexable: Boolean(s.seoIndexable),
       tier: s.tier,
       indexedAt: s.indexedAt,
       downloadCount90d: s.downloadCount90d,

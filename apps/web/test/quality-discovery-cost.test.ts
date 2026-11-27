@@ -62,4 +62,12 @@ describe('recommendation quality lookup read cost', () => {
     expect(await filterQualityEligibleSkills(undefined, [{ id: 'skill-1' }])).toEqual([]);
     expect(queries).toEqual([]);
   });
+
+  it('refreshes stale repository counts on cached recommendation cards in the eligibility query', async () => {
+    const { sqlite, db, queries } = fixture(2);
+    sqlite.exec("UPDATE skills SET stars = 0, forks = 8, repo_owner = 'a', repo_name = 'r', skill_path = id");
+    const cards = [{ id: 'skill-2', stars: 99, forks: 2 }, { id: 'skill-1', stars: 10, forks: 0 }];
+    expect(await filterQualityEligibleSkills(db, cards)).toEqual(cards.map(card => ({ ...card, stars: 0, forks: 8 })));
+    expect(queries).toHaveLength(1);
+  });
 });

@@ -1,3 +1,4 @@
+import { CURRENT_REPO_METRICS_CTE, prepareGithubRepoMetricSync } from '../src/lib/server/skill/repo-metrics';
 import { TRENDING_SNAPSHOT_KEY } from '../src/lib/server/ranking/trending-snapshot';
 import { recordDiscoveryStats, reserveDiscoveryAllowance, releaseDiscoveryAllowance, DiscoveryBudgetExhausted } from './shared/discovery-budget';
 /**
@@ -311,6 +312,7 @@ interface ResolvedSkillMetadata {
 
 interface IndexingBatchContext {
   repoInfoByRepo: Map<string, Promise<GitHubRepo | null>>;
+  syncedRepoMetrics: Map<string, Promise<void>>;
   latestCommitByRepoRef: Map<string, Promise<{ sha: string; branch: string } | null>>;
   repositoryTreeByRepoRef: Map<string, Promise<RepositoryTreeData>>;
   skillCommitDatesByPath: Map<string, Promise<{ lastCommitAt: number | null; firstCommitAt: number | null }>>;
@@ -522,6 +524,7 @@ interface RepositoryTreeData extends GitHubTreeResponse {
 function createIndexingBatchContext(): IndexingBatchContext {
   return {
     repoInfoByRepo: new Map(),
+    syncedRepoMetrics: new Map(),
     latestCommitByRepoRef: new Map(),
     repositoryTreeByRepoRef: new Map(),
     skillCommitDatesByPath: new Map(),
@@ -2618,7 +2621,7 @@ async function upsertAuthor(
   return authorId;
 }
 
-async function createSkill(
+export async function createSkill(
   repo: GitHubRepo,
   skillMetadata: ResolvedSkillMetadata,
   env: IndexingEnv,
@@ -2657,13 +2660,17 @@ async function createSkill(
 
     try {
       await env.DB.prepare(`
+        WITH ${CURRENT_REPO_METRICS_CTE}
         INSERT INTO skills (
           id, name, slug, description, repo_owner, repo_name, skill_path, github_url,
           stars, forks, trending_score, content_hash, commit_sha, file_structure,
           last_commit_at, skill_md_first_commit_at, repo_created_at, created_at, updated_at, indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+          COALESCE((SELECT stars FROM repo_metrics), ?), COALESCE((SELECT forks FROM repo_metrics), ?),
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
         .bind(
+          repo.owner.login, repo.name,
           skillId,
           name,
           candidateSlug,
@@ -2726,7 +2733,6 @@ async function createSkill(
 
 async function updateSkill(
   skillId: string,
-  repo: GitHubRepo,
   skillMetadata: ResolvedSkillMetadata,
   persistenceMetadata: SkillPersistenceMetadata,
   commitSha: string,
@@ -2742,8 +2748,6 @@ async function updateSkill(
       name = ?,
       description = ?,
       quality_status = 'pending',
-      stars = ?,
-      forks = ?,
       summary = CASE WHEN content_hash IS NOT ? THEN NULL ELSE summary END,
       content_updated_at = CASE WHEN content_hash IS NOT ? THEN ? ELSE content_updated_at END,
       content_hash = ?,
@@ -2760,8 +2764,6 @@ async function updateSkill(
     .bind(
       skillMetadata.name,
       skillMetadata.description,
-      repo.stargazers_count,
-      repo.forks_count,
       persistenceMetadata.contentHash,
       persistenceMetadata.contentHash,
       now,
@@ -2780,32 +2782,6 @@ async function updateSkill(
   return result?.id || null;
 }
 
-async function updateSkillMetricsOnly(
-  skillId: string,
-  repo: GitHubRepo,
-  env: IndexingEnv
-): Promise<string | null> {
-  const now = Date.now();
-
-  const result = await env.DB.prepare(`
-    UPDATE skills SET
-      stars = ?,
-      forks = ?,
-      indexed_at = COALESCE(indexed_at, ?)
-    WHERE id = ?
-    RETURNING id
-  `)
-    .bind(
-      repo.stargazers_count,
-      repo.forks_count,
-      now,
-      skillId,
-    )
-    .first<{ id: string }>();
-
-  return result?.id || null;
-}
-
 export async function syncRepoMetricsForGithubSkills(
   db: IndexingEnv['DB'],
   owner: string,
@@ -2813,20 +2789,7 @@ export async function syncRepoMetricsForGithubSkills(
   stars: number,
   forks: number
 ): Promise<void> {
-  await db.prepare(`
-    UPDATE skills
-    SET stars = ?,
-        forks = ?
-    WHERE source_type = 'github'
-      AND repo_owner = ?
-      AND repo_name = ?
-      AND (
-        COALESCE(stars, -1) != ?
-        OR COALESCE(forks, -1) != ?
-      )
-  `)
-    .bind(stars, forks, owner, name, stars, forks)
-    .run();
+  await prepareGithubRepoMetricSync(db, owner, name, stars, forks).run();
 }
 
 /**
@@ -2949,16 +2912,6 @@ function buildPendingCandidateKey(
   return `indexing:pending:${owner.toLowerCase()}/${repo.toLowerCase()}:${(skillPath || '').toLowerCase()}:${headSha.toLowerCase()}${submissionScope}`;
 }
 
-function buildRepoMetricsSyncedKey(
-  owner: string,
-  repo: string,
-  headSha: string,
-  stars: number,
-  forks: number
-): string {
-  return `indexing:repo-metrics:${owner.toLowerCase()}/${repo.toLowerCase()}:${headSha.toLowerCase()}:${stars}:${forks}`;
-}
-
 async function wasCandidateProcessed(env: IndexingEnv, key: string): Promise<boolean> {
   return (await getIndexingStateStore(env).get(key)) !== null;
 }
@@ -2981,16 +2934,6 @@ async function markCandidatePending(env: IndexingEnv, key: string): Promise<void
 
 async function clearCandidatePending(env: IndexingEnv, key: string): Promise<void> {
   await getIndexingStateStore(env).delete(key);
-}
-
-async function wasRepoMetricsSynced(env: IndexingEnv, key: string): Promise<boolean> {
-  return (await getIndexingStateStore(env).get(key)) !== null;
-}
-
-async function markRepoMetricsSynced(env: IndexingEnv, key: string): Promise<void> {
-  await getIndexingStateStore(env).put(key, '1', {
-    expirationTtl: INDEXING_PROCESSED_TTL_SECONDS,
-  });
 }
 
 export async function queueDiscoveredSkillPaths(
@@ -3268,39 +3211,15 @@ async function processMessage(
       log.log(`Commit SHA unchanged: ${latestCommit.sha}, skipping content fetch`);
     }
 
-    const repoMetricsSyncKey = buildRepoMetricsSyncedKey(
-      canonicalRepoOwner,
-      canonicalRepoName,
-      latestCommit.sha,
-      repo.stargazers_count,
-      repo.forks_count
+    await getOrCreateBatchPromise(
+      batchContext.syncedRepoMetrics,
+      getRepoCacheKey(canonicalRepoOwner, canonicalRepoName),
+      () => syncRepoMetricsForGithubSkills(env.DB, canonicalRepoOwner, canonicalRepoName,
+        repo.stargazers_count, repo.forks_count)
     );
 
-    // If content is unchanged, we only need the cheap repo-metric sync path.
     if (!shouldFetchContent) {
-      if (existingSkill) {
-        const updatedId = await updateSkillMetricsOnly(
-          existingSkill.id,
-          repo,
-          env
-        );
-        if (updatedId) {
-          log.log(`Updated stars/forks only for skill: ${updatedId}`);
-          await recordPersistedUserSubmission(env.DB, message, updatedId);
-        }
-      }
-
-      if (!await wasRepoMetricsSynced(env, repoMetricsSyncKey)) {
-        await syncRepoMetricsForGithubSkills(
-          env.DB,
-          canonicalRepoOwner,
-          canonicalRepoName,
-          repo.stargazers_count,
-          repo.forks_count
-        );
-        await markRepoMetricsSynced(env, repoMetricsSyncKey);
-      }
-
+      if (existingSkill) await recordPersistedUserSubmission(env.DB, message, existingSkill.id);
       shouldMarkProcessed = true;
       return;
     }
@@ -3571,17 +3490,6 @@ async function processMessage(
       relationType: versionRelationType,
     });
 
-    if (!await wasRepoMetricsSynced(env, repoMetricsSyncKey)) {
-      await syncRepoMetricsForGithubSkills(
-        env.DB,
-        canonicalRepoOwner,
-        canonicalRepoName,
-        repo.stargazers_count,
-        repo.forks_count
-      );
-      await markRepoMetricsSynced(env, repoMetricsSyncKey);
-    }
-
     if (!currentOwnsSnapshot) {
       await updateSkillSourceState(env.DB, {
         sourceId: source.id,
@@ -3623,7 +3531,6 @@ async function processMessage(
     if (existingSkill) {
       const updatedId = await updateSkill(
         existingSkill.id,
-        repo,
         skillMetadata,
         mergedPersistenceMetadata,
         latestCommit.sha,
@@ -3683,7 +3590,6 @@ async function processMessage(
           );
           const updatedId = await updateSkill(
             createResult.id,
-            repo,
             skillMetadata,
             createMergedPersistenceMetadata,
             latestCommit.sha,

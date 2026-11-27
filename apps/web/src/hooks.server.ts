@@ -68,6 +68,10 @@ function withHtmlLangTransform(lang: string, options?: ResolveOptions): ResolveO
 
   return {
     ...options,
+    // Eagerly fetching every transitive JS chunk competes with the CSS and
+    // fonts for first paint. The entry modules discover their own imports.
+    preload: options?.preload ?? (({ type, path }) =>
+      type === 'css' || (type === 'js' && path.includes('/immutable/entry/'))),
     transformPageChunk: async ({ html, done }) => {
       const transformed = existingTransform ? await existingTransform({ html, done }) ?? html : html;
       return applyHtmlLang(transformed, lang);
@@ -447,6 +451,55 @@ function resolveSkillPageVisibility(
   return resolution;
 }
 
+function publicHtmlCacheHitResponse(cached: Response, startedAt: number, status: PublicHtmlCacheStatus): Response {
+  const headers = new Headers({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Server-Timing': `ssr_cache;dur=${(performance.now() - startedAt).toFixed(1)};desc="${status}"`,
+  });
+  const link = cached.headers.get('Link');
+  if (link) headers.set('Link', link);
+  return new Response(cached.body, { headers });
+}
+
+const STATIC_PUBLIC_PAGES = new Set(['/docs', '/docs/cli', '/docs/openclaw', '/privacy', '/terms', '/ca/catala', '/ca/blog']);
+
+// Called inside Better Auth's resolve callback, after session resolution.
+// Only store the anonymous document; per-request auth headers are applied outside.
+async function resolveStaticPublicHtml(
+  event: Parameters<Handle>[0]['event'],
+  render: () => Response | Promise<Response>
+): Promise<Response> {
+  if (!STATIC_PUBLIC_PAGES.has(event.route.id ?? '') ||
+      !['GET', 'HEAD'].includes(event.request.method)) return render();
+  const cookie = event.request.headers.get('cookie');
+  if (event.locals.user || event.locals.session || event.locals.authPrincipal ||
+      event.request.headers.has('authorization') ||
+      (cookie && !/^sc_locale=(?:en|ca|zh-CN|ja|ko)$/.test(cookie.trim()))) {
+    return cloneResponseWithHeaders(await render(), {
+      'Cache-Control': 'private, no-store',
+      [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store',
+    });
+  }
+  if (event.request.method !== 'GET' || event.isDataRequest || event.url.search) return render();
+
+  const key = `page:static:html:v1:${event.url.pathname}:${event.locals.locale}:${event.locals.localeSource}`;
+  const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
+  const startedAt = performance.now();
+  const cached = await peekCachedResponse(key, { waitUntil, allowLegacyFallback: false });
+  if (cached && getPublicHtmlCacheStatus(cached, version) === 'HIT') {
+    return cloneResponseWithHeaders(publicHtmlCacheHitResponse(cached, startedAt, 'HIT'), {
+      'Cache-Control': 'no-store', 'X-Cache': 'HIT',
+    });
+  }
+  void cached?.body?.cancel().catch(() => undefined);
+  const response = await render();
+  const ttl = 3600;
+  const snapshot = createPublicHtmlCacheResponse(response.clone(), version, ttl);
+  if (!snapshot) return response;
+  void putCachedResponse(key, snapshot, ttl, { waitUntil });
+  return cloneResponseWithHeaders(response, { 'Cache-Control': 'no-store', 'X-Cache': 'MISS' });
+}
+
 async function maybeRespondWithCachedSkillHtml(
   event: Parameters<Handle>[0]['event'],
   render: () => Promise<Response>
@@ -486,12 +539,7 @@ async function maybeRespondWithCachedSkillHtml(
   }
 
   return applySkillHtmlCacheHeaders(
-    new Response(cachedHtml.body, {
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Server-Timing': `ssr_cache;dur=${(performance.now() - startedAt).toFixed(1)};desc="${status}"`,
-      },
-    }),
+    publicHtmlCacheHitResponse(cachedHtml, startedAt, status),
     event.locals.locale,
     status,
     Boolean(event.request.headers.get('cookie'))
@@ -543,12 +591,7 @@ async function maybeRespondWithCachedDiscoveryHtml(
   }
 
   return applySharedPublicHtmlCacheHeaders(
-    new Response(cachedHtml.body, {
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Server-Timing': `ssr_cache;dur=${(performance.now() - startedAt).toFixed(1)};desc="${status}"`,
-      },
-    }),
+    publicHtmlCacheHitResponse(cachedHtml, startedAt, status),
     event.locals.locale,
     status,
     getPublicDiscoveryHtmlCacheTtl(event),
@@ -1115,7 +1158,8 @@ const baseHandle: Handle = async ({ event, resolve }) => {
 
   const response = await svelteKitHandler({
     event,
-    resolve: (currentEvent) => resolve(currentEvent, withHtmlLangTransform(event.locals.htmlLang)),
+    resolve: (currentEvent) => resolveStaticPublicHtml(currentEvent,
+      () => resolve(currentEvent, withHtmlLangTransform(event.locals.htmlLang))),
     auth,
     building,
   });

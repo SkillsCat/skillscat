@@ -60,6 +60,7 @@ export interface SkillDetail extends SkillCardData {
   visibility: 'public' | 'private' | 'unlisted';
   sourceType: 'github' | 'upload';
   tier?: string | null;
+  qualityStatus?: string | null;
   sourceId?: string | null;
   currentSnapshotId?: string | null;
   currentVersionId?: string | null;

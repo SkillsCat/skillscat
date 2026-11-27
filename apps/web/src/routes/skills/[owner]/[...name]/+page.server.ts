@@ -1,5 +1,4 @@
 import { filterQualityEligibleSkills } from '$lib/server/skill/quality-discovery';
-import { readSkillLocalizations } from '$lib/server/seo/localizations';
 import { sanitizeSummary } from '$lib/seo/summary';
 import { localizeHref } from '$lib/seo/locale-path';
 import type { PageServerLoad } from './$types';
@@ -95,7 +94,7 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
   };
 
   const createNotFoundResult = () => ({
-      skill: null,
+    skill: null,
     recommendSkills: [] as SkillCardData[],
     error: 'Skill not found or you do not have permission to view it.',
     errorKind: 'not_found' as SkillPageErrorKind,
@@ -150,7 +149,7 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
   const slug = buildSkillSlug(normalizedOwner, normalizedName);
 
   try {
-    const skill = await timed(
+    const detail = await timed(
       'skill_detail',
       () => getSkillBySlug(
         env,
@@ -166,12 +165,14 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       'db+r2'
     );
 
-    if (!skill) {
+    if (!detail) {
       setHeaders({
         'X-Skillscat-Status-Override': '404',
       });
       return finish(createNotFoundResult());
     }
+
+    const { introductions = {}, ...skill } = detail;
 
     // Indexability falls back to raw README content when the description is
     // absent. Preserve that decision (including frontmatter-only documents).
@@ -183,13 +184,7 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       }
     }
 
-    const introductionsPromise: ReturnType<typeof readSkillLocalizations> = env.DB && skill.visibility === 'public'
-      ? readSkillLocalizations(env.DB, skill.id, skill.contentHash ?? String(skill.indexedAt)) : Promise.resolve({});
-    // Attach a rejection handler immediately while independent work is in flight.
-    void introductionsPromise.catch(() => undefined);
-    // A missing translation redirects before doing secondary work, as before.
     if (locals.locale === 'zh-CN') {
-      const introductions = await introductionsPromise;
       if (!introductions['zh-CN'] || !isSeoIndexableSkill(skill)) {
         throw redirect(307, buildSkillPathFromOwnerAndName(normalizedOwner, normalizedName));
       }
@@ -252,125 +247,130 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
         'secondary'
       );
 
-    const cachedRecommendSkillsResult = skill.visibility === 'public'
-      ? await timed(
-        'recommend_cached',
-        async () => {
-          try {
-            return await readCachedRecommendSkills({
-              db: env.DB,
-              skillId: skill.id,
-              r2: env.R2,
-              algoVersion: recommendAlgoVersion,
-              waitUntil,
-              limit: 10,
+    let readyRecommendations: SkillCardData[] | undefined;
+    const recommendSkillsPromise = (async () => {
+      const cachedRecommendSkillsResult = skill.visibility === 'public'
+        ? await timed(
+          'recommend_cached',
+          async () => {
+            try {
+              return await readCachedRecommendSkills({
+                db: env.DB,
+                skillId: skill.id,
+                r2: env.R2,
+                algoVersion: recommendAlgoVersion,
+                waitUntil,
+                limit: 10,
+              });
+            } catch (cachedRecommendError) {
+              console.warn('Failed to read cached recommend skills:', cachedRecommendError);
+              return {
+                recommendSkills: null,
+                hit: false,
+                algoVersion: recommendAlgoVersion,
+              };
+            }
+          },
+          'cache+r2'
+        )
+        : null;
+      const cachedRecommendSkills = cachedRecommendSkillsResult?.recommendSkills ?? null;
+      const usableCachedRecommendSkills = hasNonEmptyRecommendSkills(cachedRecommendSkills)
+        ? cachedRecommendSkills
+        : null;
+      const encodedSlug = skill.visibility === 'public'
+        ? encodeSkillSlugForPath(skill.slug)
+        : null;
+
+      if (skill.visibility === 'public' && cachedRecommendSkills !== null && waitUntil && encodedSlug) {
+        serverTimings.push({ name: 'recommend_state', dur: 0, desc: 'deferred' });
+        waitUntil(
+          (async () => {
+            const recommendRefreshState = await readRecommendRefreshState(env.DB, skill.id);
+
+            if (
+              hasNonEmptyRecommendSkills(cachedRecommendSkills)
+              && !shouldRefreshPrecomputedRecommend(recommendRefreshState, recommendAlgoVersion)
+            ) {
+              return;
+            }
+
+            await fetch(`/api/skills/${encodedSlug}/recommend`, {
+              headers: { accept: 'application/json' },
             });
-          } catch (cachedRecommendError) {
-            console.warn('Failed to read cached recommend skills:', cachedRecommendError);
-            return {
-              recommendSkills: null,
-              hit: false,
-              algoVersion: recommendAlgoVersion,
-            };
-          }
-        },
-        'cache+r2'
-      )
-      : null;
-    const cachedRecommendSkills = cachedRecommendSkillsResult?.recommendSkills ?? null;
-    const usableCachedRecommendSkills = hasNonEmptyRecommendSkills(cachedRecommendSkills)
-      ? cachedRecommendSkills
-      : null;
-    const encodedSlug = skill.visibility === 'public'
-      ? encodeSkillSlugForPath(skill.slug)
-      : null;
+          })()
+            .catch((recommendRefreshError) => {
+              console.warn('Failed background refresh trigger for recommend skills:', recommendRefreshError);
+            })
+        );
+      }
 
-    if (skill.visibility === 'public' && cachedRecommendSkills !== null && waitUntil && encodedSlug) {
-      serverTimings.push({ name: 'recommend_state', dur: 0, desc: 'deferred' });
-      waitUntil(
-        (async () => {
-          const recommendRefreshState = await readRecommendRefreshState(env.DB, skill.id);
-
-          if (
-            hasNonEmptyRecommendSkills(cachedRecommendSkills)
-            && !shouldRefreshPrecomputedRecommend(recommendRefreshState, recommendAlgoVersion)
-          ) {
-            return;
+      return timed(
+        'recommend',
+        async () => {
+          if (usableCachedRecommendSkills !== null) {
+            return usableCachedRecommendSkills;
           }
 
-          await fetch(`/api/skills/${encodedSlug}/recommend`, {
-            headers: { accept: 'application/json' },
-          });
-        })()
-          .catch((recommendRefreshError) => {
-            console.warn('Failed background refresh trigger for recommend skills:', recommendRefreshError);
-          })
-      );
-    }
+          const realtimeRecommendMode = getRealtimeRecommendMode(skill.visibility, skill.tier, false);
+          const publicCache = skill.visibility === 'public' ? { waitUntil } : undefined;
+          if (realtimeRecommendMode === 'lightweight') {
+            const { data } = await getCached(
+              buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
+              () => getLightweightRecommendedSkills(
+                env,
+                skill.id,
+                skill.categories || [],
+                skill.repoOwner || '',
+                10,
+                (name, dur, desc) => {
+                  serverTimings.push({ name, dur, desc });
+                },
+                false,
+                publicCache
+              ),
+              RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
+              { waitUntil, staleWhileRevalidate: 120 }
+            );
+            return filterQualityEligibleSkills(env.DB, data);
+          }
 
-    // Recommendations always resolve server-side so they are part of the SSR
-    // HTML (unique content + internal links for crawlers). On a precomputed
-    // cache miss we fall back to the realtime query inline instead of
-    // deferring to a client-side fetch of /api/skills/<slug>/recommend.
-    const recommendSkillsPromise = timed(
-      'recommend',
-      async () => {
-        if (usableCachedRecommendSkills !== null) {
-          return usableCachedRecommendSkills;
-        }
-
-        const realtimeRecommendMode = getRealtimeRecommendMode(skill.visibility, skill.tier, false);
-        if (realtimeRecommendMode === 'lightweight') {
+          const shouldUseRecommendSignals = shouldLoadRecommendSignals(realtimeRecommendMode);
           const { data } = await getCached(
             buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
-            () => getLightweightRecommendedSkills(
+            () => getRecommendedSkills(
               env,
               skill.id,
-              skill.categories || [],
+              shouldUseRecommendSignals ? (skill.categories || []) : [],
               skill.repoOwner || '',
               10,
               (name, dur, desc) => {
                 serverTimings.push({ name, dur, desc });
               },
-              false
+              false,
+              shouldUseRecommendSignals ? null : [],
+              publicCache
             ),
-            RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
-            { waitUntil, staleWhileRevalidate: 120 }
+            RECOMMEND_ONLINE_CACHE_TTL_SECONDS
           );
           return filterQualityEligibleSkills(env.DB, data);
-        }
+        },
+        'secondary'
+      );
+    })().catch((error: unknown) => {
+      console.error('Failed to load recommend skills:', error);
+      return [];
+    }).then((items) => {
+      readyRecommendations = items;
+      return items;
+    });
 
-        const shouldUseRecommendSignals = shouldLoadRecommendSignals(realtimeRecommendMode);
-        const { data } = await getCached(
-          buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
-          () => getRecommendedSkills(
-            env,
-            skill.id,
-            shouldUseRecommendSignals ? (skill.categories || []) : [],
-            skill.repoOwner || '',
-            10,
-            (name, dur, desc) => {
-              serverTimings.push({ name, dur, desc });
-            },
-            false,
-            shouldUseRecommendSignals ? null : []
-          ),
-          RECOMMEND_ONLINE_CACHE_TTL_SECONDS
-        );
-        return filterQualityEligibleSkills(env.DB, data);
-      },
-      'secondary'
-    );
-
-    const [recommendSkillsResult, renderedReadmeResult, isBookmarkedResult] = await Promise.allSettled([
-      recommendSkillsPromise,
+    // Keep links in direct SSR. During a public client navigation the sidebar
+    // can arrive on the same data stream after the skill and README are visible.
+    const [renderedReadmeResult, isBookmarkedResult] = await Promise.allSettled([
       renderedReadmePromise,
       isBookmarkedPromise,
     ]);
-
-    const recommendSkills = recommendSkillsResult.status === 'fulfilled'
-      ? recommendSkillsResult.value
-      : (console.error('Failed to load recommend skills:', recommendSkillsResult.reason), []);
 
     const renderedReadme = renderedReadmeResult.status === 'fulfilled'
       ? renderedReadmeResult.value
@@ -380,11 +380,10 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       ? isBookmarkedResult.value
       : (console.error('Failed to load bookmark state:', isBookmarkedResult.reason), false);
 
-    const introductions = await introductionsPromise;
     const hasChineseIntroduction = Boolean(introductions['zh-CN']) && isSeoIndexableSkill(skill);
     const localizedSkill: SkillDetail = { ...skill,
       summary: locals.locale === 'zh-CN' ? introductions['zh-CN'] : introductions.en ?? sanitizeSummary(skill.summary),
-      description: locals.locale === 'zh-CN' ? introductions['zh-CN'] ?? skill.description : introductions.en ?? skill.description,
+      description: locals.locale === 'zh-CN' ? introductions['zh-CN'] ?? skill.description : skill.description?.trim() || introductions.en || null,
     };
 
     // Determine if this is a dot-folder skill (e.g., .claude/SKILL.md)
@@ -409,11 +408,13 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       setHeaders({ [PUBLIC_SKILL_HTML_CACHE_HEADER]: '1' });
     }
 
+    const streamRecommendations = isDataRequest && skill.visibility === 'public' && !readyRecommendations;
     return finish({
       skill: skillForClient,
       install,
       renderedReadme,
-      recommendSkills,
+      recommendSkills: streamRecommendations ? [] : await recommendSkillsPromise,
+      streamedRecommendations: streamRecommendations ? recommendSkillsPromise : undefined,
       isBookmarked: shouldDeferUserState ? false : isBookmarked,
       isAuthenticated: shouldDeferUserState ? false : Boolean(readPrincipal),
       deferUserState: shouldDeferUserState,

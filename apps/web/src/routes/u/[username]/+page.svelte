@@ -16,7 +16,6 @@
   import { buildSkillPath } from '$lib/skill-path';
   import { buildOgImageUrl } from '$lib/seo/og';
   import { MAX_INDEXABLE_COLLECTION_PAGE, SITE_URL } from '$lib/seo/constants';
-  import { isSeoIndexableSkill } from '$lib/seo/indexability';
 
   interface UserProfile {
     id: string;
@@ -40,6 +39,7 @@
     stars: number;
     categories: string[];
     updatedAt: number;
+    seoIndexable?: boolean;
     tier?: string | null;
     indexedAt?: number | null;
     downloadCount90d?: number | null;
@@ -246,7 +246,7 @@
       : null
   );
   const profileShouldNoindex = $derived(
-    currentPage > MAX_INDEXABLE_COLLECTION_PAGE || skills.length === 0 || !skills.some((skill) => isSeoIndexableSkill(skill))
+    currentPage > MAX_INDEXABLE_COLLECTION_PAGE || skills.length === 0 || !skills.some((skill) => skill.seoIndexable)
   );
 
   function formatDate(timestamp: number): string {

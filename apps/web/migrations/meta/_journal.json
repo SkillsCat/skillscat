@@ -260,6 +260,13 @@
       "when": 1791995060655,
       "tag": "0036_dashing_purifiers",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1795515115843,
+      "tag": "0037_safe_blue_shield",
+      "breakpoints": true
     }
   ]
 }

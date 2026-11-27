@@ -301,13 +301,9 @@ export function getNextSearchUpdateAt(
   }
 }
 
-export async function markSearchDirty(
-  db: D1Database | undefined,
-  skillId: string,
-  now: number = Date.now()
-): Promise<void> {
-  if (!db) return;
-  await db.prepare(`
+// An already due marker is sufficient. Repeated refreshes must not rewrite its indexes
+// or move it behind newer work, and a future retry keeps its failure backoff.
+const MARK_SEARCH_DIRTY_SQL = `
     INSERT INTO skill_search_state (
       skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
       fail_count, last_error_at, created_at, updated_at
@@ -318,7 +314,18 @@ export async function markSearchDirty(
       next_update_at = CASE WHEN skill_search_state.fail_count > 0 AND skill_search_state.next_update_at > excluded.next_update_at
         THEN skill_search_state.next_update_at ELSE excluded.next_update_at END,
       updated_at = excluded.updated_at
-  `)
+    WHERE skill_search_state.dirty = 0
+       OR skill_search_state.next_update_at IS NULL
+       OR (skill_search_state.fail_count = 0 AND skill_search_state.next_update_at > excluded.next_update_at)
+`;
+
+export async function markSearchDirty(
+  db: D1Database | undefined,
+  skillId: string,
+  now: number = Date.now()
+): Promise<void> {
+  if (!db) return;
+  await db.prepare(MARK_SEARCH_DIRTY_SQL)
     .bind(skillId, now, now, now)
     .run();
 }
@@ -333,18 +340,7 @@ export async function markSearchDirtyBatch(
   const uniqueIds = Array.from(new Set(skillIds.filter(Boolean)));
   if (uniqueIds.length === 0) return;
 
-  const statement = db.prepare(`
-    INSERT INTO skill_search_state (
-      skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
-      fail_count, last_error_at, created_at, updated_at
-    )
-    VALUES (?, 1, ?, NULL, NULL, NULL, 0, NULL, ?, ?)
-    ON CONFLICT(skill_id) DO UPDATE SET
-      dirty = 1,
-      next_update_at = CASE WHEN skill_search_state.fail_count > 0 AND skill_search_state.next_update_at > excluded.next_update_at
-        THEN skill_search_state.next_update_at ELSE excluded.next_update_at END,
-      updated_at = excluded.updated_at
-  `);
+  const statement = db.prepare(MARK_SEARCH_DIRTY_SQL);
 
   for (let i = 0; i < uniqueIds.length; i += SEARCH_STATE_BATCH_SIZE) {
     const chunk = uniqueIds.slice(i, i + SEARCH_STATE_BATCH_SIZE);

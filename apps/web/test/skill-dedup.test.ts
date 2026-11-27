@@ -372,6 +372,9 @@ describe('skill dedup helpers', () => {
       );
     `);
 
+    // The indexer fetched 42 stars before a newer repository refresh completed.
+    sqlite.exec(`INSERT INTO skills(id, slug, source_type, visibility, repo_owner, repo_name, skill_path, stars, forks, created_at, indexed_at)
+      VALUES ('sibling', 'upstream/sibling', 'github', 'public', 'UPSTREAM', 'TOOLBOX', 'sibling', 38, 5, 1710000000000, 1710000000000)`);
     await convertPrivateSkillToPublicGithub(db, {
       skillId: 'private-upload',
       name: 'Original Skill',
@@ -415,8 +418,8 @@ describe('skill dedup helpers', () => {
       github_url: 'https://github.com/upstream/toolbox',
       source_type: 'github',
       visibility: 'public',
-      stars: 42,
-      forks: 7,
+      stars: 38,
+      forks: 5,
       content_hash: 'content-hash',
       readme: null,
     });

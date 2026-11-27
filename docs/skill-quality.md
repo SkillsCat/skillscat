@@ -4,6 +4,8 @@
 
 状态为 `pending`、`eligible`、`low_quality`，原因与规则版本保存在 skills 中。`eligible` 表示通过当前基础检查，不代表经过全面语义审核。v1 识别空正文、纯占位内容，以及“声称有代码单元和测试、执行说明为空泛模板、安装包缺少所引用实现”的组合特征。名称、语言、长度、star、仓库数量均不能单独触发低质判定。文件清单缺失、正文读取失败或超预算保留 pending，不当作低质。
 
+公开详情页、sitemap 和 IndexNow 使用相同的质量排除规则。已判定为 `low_quality` 的公开详情页保留原地址并输出 `noindex, follow, noarchive`。待评估的 `pending` 沿用现有正文、可见性、归档和历史副本规则。修改索引条件时，需同步更新 Web 和生成 sitemap 快照的 Worker，确保 Cache API 与 R2 使用同一版缓存键。
+
 ## 固定成本
 
 - 新收录：复用已下载的 SKILL.md 和文件清单，评估合并到 indexing 现有 lineage 写入；上传合并到现有 INSERT。无新增模型调用、GitHub 请求、相似度全库查询或 queue。
