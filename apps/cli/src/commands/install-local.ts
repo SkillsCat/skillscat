@@ -1,21 +1,18 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { AGENTS, detectPreferredAgents, getAgentById, getAgentsByIds, getInvalidAgentIds, getSkillPath } from '../utils/agents/agents';
+import { assertNotAgentBase, getAgentById, getAgentsByIds, getInvalidAgentIds, getSkillPath } from '../utils/agents/agents';
+import { chooseInstallAgents } from '../utils/agents/select';
 import { getValidToken, isAuthenticated } from '../utils/auth/auth';
-import { cancelled, dataTable, error, hint, info, success, terminalText, warn, PromptCancelledError } from '../utils/core/ui';
+import { cancelled, dataTable, error, hint, info, quoteShellArgument, success, terminalText, warn, PromptCancelledError, PromptInputClosedError } from '../utils/core/ui';
 import { confirm, selectMany } from '../utils/core/prompts';
 import { discoverLocalSkills, loadLocalSkill, type LocalSkill } from '../utils/source/local';
 import { getInstalledSkills, recordInstallation } from '../utils/storage/db';
-import { assertSkillFilesSafe, companionFilesAreUpToDate, writeLocalSkillBundle } from '../utils/storage/skill-files';
+import { assertSkillFilesSafe, companionFilesAreUpToDate, hasInstallationFiles, writeLocalSkillBundle } from '../utils/storage/skill-files';
 import type { AddOptions } from './add';
 import { publish } from './publish';
 
 function displayText(value: string): string {
   return terminalText(value).replace(/\s+/g, ' ').trim();
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
 function directoryIdentity(path: string): string | null {
@@ -25,6 +22,10 @@ function directoryIdentity(path: string): string | null {
 
 export async function installLocal(source: string, options: AddOptions): Promise<void> {
   if (options.repo) throw new Error('--repo cannot be used with a local directory.');
+  const global = options.global === true || Boolean(options.globalAgent?.length);
+  const ids = [...(options.agent ?? []), ...(options.globalAgent ?? [])];
+  const invalid = getInvalidAgentIds(ids);
+  if (invalid.length) throw new Error(`Invalid agent(s): ${invalid.join(', ')}`);
   const requestedRoot = resolve(source);
   const excludeDirectories = getInstalledSkills({ reconcile: false }).flatMap((skill) => skill.agents.flatMap((id) => {
     const agent = getAgentById(id);
@@ -35,11 +36,6 @@ export async function installLocal(source: string, options: AddOptions): Promise
   const { root, skills, warnings } = discoverLocalSkills(requestedRoot, { excludeDirectories });
   for (const message of warnings) warn(displayText(message));
   if (!skills.length) throw new Error('No installable skills found. Each SKILL.md needs name and description frontmatter.');
-
-  dataTable(`Found ${skills.length} local skill(s):`, ['#', 'Skill', 'Path', 'Description'], skills.map((skill, i) => [
-    String(i + 1), displayText(skill.name), displayText(relative(root, skill.directory) || '.'), displayText(skill.description),
-  ]));
-  if (options.list) return;
 
   let selected = skills;
   if (options.skill?.length) {
@@ -57,28 +53,23 @@ export async function installLocal(source: string, options: AddOptions): Promise
     }
     if (missing.length) throw new Error(`No local skills found matching: ${missing.join(', ')}`);
     selected = skills.filter((skill) => chosen.has(skill.directory));
-  } else if (!options.yes) {
+  }
+
+  dataTable(`Found ${selected.length} local skill(s):`, ['#', 'Skill', 'Path', 'Description'], selected.map((skill, i) => [
+    String(i + 1), displayText(skill.name), displayText(relative(root, skill.directory) || '.'), displayText(skill.description),
+  ]));
+  if (options.list) return;
+
+  if (!options.skill?.length && !options.yes) {
     const answer = await selectMany({
       name: 'skills', message: 'Choose skills to install',
-      choices: skills.map((skill, i) => ({ name: `${i + 1}. ${displayText(skill.name)} (${displayText(relative(root, skill.directory) || '.')})`, value: skill.directory })),
+      choices: skills.map((skill, i) => ({ name: `${i + 1}. ${displayText(skill.name)} (${displayText(relative(root, skill.directory) || '.')})`, value: skill.directory, checked: skills.length === 1 })),
     });
     selected = skills.filter((skill) => answer.includes(skill.directory));
   }
   if (!selected.length) { cancelled('Installation cancelled.'); return; }
 
-  const global = options.global === true || Boolean(options.globalAgent?.length);
-  const ids = [...(options.agent ?? []), ...(options.globalAgent ?? [])];
-  const invalid = getInvalidAgentIds(ids);
-  if (invalid.length) throw new Error(`Invalid agent(s): ${invalid.join(', ')}`);
-  let agents = ids.length ? getAgentsByIds(ids) : detectPreferredAgents(global);
-  if (!ids.length && !options.yes) {
-    const preferred = new Set(agents.map((agent) => agent.id));
-    const answer = await selectMany({
-      name: 'agents', message: 'Choose agents to install to',
-      choices: AGENTS.map((agent) => ({ name: `${agent.name} (${agent.id})`, value: agent.id, checked: preferred.has(agent.id) })),
-    });
-    agents = getAgentsByIds(answer);
-  }
+  const agents = ids.length ? getAgentsByIds(ids) : await chooseInstallAgents(global, !options.yes);
   if (!agents.length) { cancelled('Installation cancelled.'); return; }
 
   // Read every selected bundle and validate collisions before changing any target.
@@ -109,6 +100,7 @@ export async function installLocal(source: string, options: AddOptions): Promise
   for (const skill of bundles) {
     for (const agent of agents) {
       const directory = getSkillPath(agent, skill.name, global);
+      assertNotAgentBase(directory, global);
       const identity = directoryIdentity(directory);
       const isSource = directory === skill.directory || (identity !== null && identity === sourceIdentities.get(skill.directory));
       const key = directory.toLowerCase();
@@ -158,7 +150,7 @@ export async function installLocal(source: string, options: AddOptions): Promise
             activeAgents.push(agent.id);
             continue;
           }
-          if (existsSync(file) && !options.force) {
+          if (!options.force && hasInstallationFiles(directory)) {
             if (options.yes) { warn(`${displayText(skill.name)} exists for ${agent.name}; use --force to overwrite.`); skipped++; continue; }
             if (!await confirm(`Overwrite ${displayText(skill.name)} for ${agent.name}?`)) { skipped++; continue; }
           }
@@ -166,7 +158,7 @@ export async function installLocal(source: string, options: AddOptions): Promise
           activeAgents.push(agent.id);
           installed++;
         } catch (err) {
-          if (err instanceof PromptCancelledError) throw err;
+          if (err instanceof PromptCancelledError || err instanceof PromptInputClosedError) throw err;
           error(`Failed to install ${displayText(skill.name)} for ${agent.name}: ${err instanceof Error ? err.message : 'Unknown error'}`);
           failures++;
         }
@@ -185,14 +177,14 @@ export async function installLocal(source: string, options: AddOptions): Promise
   if (failures) { process.exitCode = 1; warn(`${failures} agent installation(s) failed.`); }
   if (available.length) {
     info('Restart your agent or start a new session to use these skills.');
-    await guidePublishing(available, options.yes === true);
+    await guidePublishing(available, options.yes === true || !process.stdin.isTTY || !process.stdout.isTTY);
   }
 }
 
 async function guidePublishing(skills: LocalSkill[], nonInteractive: boolean): Promise<void> {
   if (!isAuthenticated()) return;
   if (nonInteractive) {
-    for (const skill of skills) hint('Submit a local skill to SkillsCat:', `npx skillscat publish ${shellQuote(skill.directory)}`);
+    for (const skill of skills) hint('Submit a local skill to SkillsCat:', `npx skillscat publish ${quoteShellArgument(skill.directory, true)}`);
     return;
   }
   if (!await confirm('Submit installed skills to SkillsCat? This opens a publishing preview.')) return;
@@ -206,7 +198,7 @@ async function guidePublishing(skills: LocalSkill[], nonInteractive: boolean): P
     try {
       await publish(skill.directory, { throwOnError: true, bundle: skill });
     } catch (err) {
-      if (err instanceof PromptCancelledError) throw err;
+      if (err instanceof PromptCancelledError || err instanceof PromptInputClosedError) throw err;
       warn(`${displayText(skill.name)} could not be published: ${err instanceof Error ? err.message : 'Unknown error'}`);
       process.exitCode = 1;
     }

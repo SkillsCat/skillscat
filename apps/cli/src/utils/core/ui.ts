@@ -3,6 +3,11 @@ import stringWidth from 'fast-string-width';
 import * as readline from 'node:readline';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+let pipedInput: { reader: readline.Interface; lines: AsyncIterator<string> } | undefined;
+
+export class PromptInputClosedError extends Error {
+  constructor() { super('Input closed before confirmation. Use --yes for non-interactive commands that support it.'); }
+}
 
 export class PromptCancelledError extends Error {
   constructor() { super('Cancelled.'); this.name = 'PromptCancelledError'; }
@@ -38,6 +43,12 @@ export function hint(message: string, command?: string): void {
   if (command) console.log(`  ${pc.cyan(terminalText(command))}`);
 }
 
+export function quoteShellArgument(value: string, alwaysQuote = false): string {
+  if (!alwaysQuote && /^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
+  const escaped = value.replaceAll("'", process.platform === 'win32' ? "''" : `'"'"'`);
+  return `'${escaped}'`;
+}
+
 export function cancelled(message = 'Cancelled.'): void {
   info(message);
 }
@@ -45,7 +56,7 @@ export function cancelled(message = 'Cancelled.'): void {
 export function dataTable(title: string, headers: string[], rows: string[][]): void {
   heading(title);
   table(headers, rows, { preserveColumns: headers.flatMap((header, i) =>
-    ['Skill', 'Slug', 'Path', 'Source', 'Destination'].includes(header) ? [i] : []) });
+    ['Skill', 'Slug', 'Repository', 'Path', 'Source', 'Destination'].includes(header) ? [i] : []) });
 }
 
 export function details(title: string, fields: Array<[string, string]>): void {
@@ -97,7 +108,30 @@ export function spinner(message: string): { stop: (success?: boolean | 'cancelle
   };
 }
 
-export function prompt(question: string): Promise<string> {
+export function closePromptInput(): void {
+  pipedInput?.reader.close();
+  pipedInput = undefined;
+}
+
+export async function prompt(question: string): Promise<string> {
+  const label = `${pc.cyan('?')} ${question}`;
+  if (!process.stdin.isTTY) {
+    // Keep the same reader so several answers delivered in one pipe write survive successive prompts.
+    if (!pipedInput) {
+      const reader = readline.createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
+      pipedInput = { reader, lines: reader[Symbol.asyncIterator]() };
+    }
+    const { lines } = pipedInput;
+    process.stdout.write(label);
+    process.stdin.resume();
+    try {
+      const answer = await lines.next();
+      if (answer.done) throw new PromptInputClosedError();
+      return answer.value;
+    } finally {
+      process.stdin.pause();
+    }
+  }
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -105,8 +139,8 @@ export function prompt(question: string): Promise<string> {
 
   return new Promise((resolve, reject) => {
     rl.once('SIGINT', () => { reject(new PromptCancelledError()); rl.close(); });
-    rl.once('close', () => reject(new Error('Input closed before confirmation. Use --yes for non-interactive commands that support it.')));
-    rl.question(`${pc.cyan('?')} ${question}`, (answer) => {
+    rl.once('close', () => reject(new PromptInputClosedError()));
+    rl.question(label, (answer) => {
       resolve(answer);
       rl.close();
     });

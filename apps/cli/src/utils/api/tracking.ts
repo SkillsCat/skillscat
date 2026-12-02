@@ -1,3 +1,4 @@
+import { CLI_USER_AGENT } from '../../version';
 import { getValidToken, getBaseUrl } from '../auth/auth';
 import { fetchWithTimeout, getBackgroundRequestTimeoutMs } from '../core/fetch';
 
@@ -12,7 +13,7 @@ export async function trackInstallation(slug: string): Promise<void> {
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'User-Agent': 'skillscat-cli/0.1.0',
+      'User-Agent': CLI_USER_AGENT,
     };
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;

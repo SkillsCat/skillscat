@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 
 export interface Agent {
@@ -174,6 +174,13 @@ function getGlobalDetectionPath(agent: Agent): string {
 
 export function getAgentBasePath(agent: Agent, global: boolean, cwd = process.cwd()): string {
   return global ? agent.globalPath : join(cwd, agent.projectPath);
+}
+
+export function assertNotAgentBase(directory: string, global: boolean, cwd = process.cwd()): void {
+  // The shared .agents layout also contains Amp's .agents/skills directory.
+  const path = resolve(directory).toLowerCase();
+  const owner = AGENTS.find((agent) => resolve(getAgentBasePath(agent, global, cwd)).toLowerCase() === path);
+  if (owner) throw new Error(`Installation would overlap the ${owner.name} agent directory: ${directory}`);
 }
 
 /**

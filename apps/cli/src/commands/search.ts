@@ -1,7 +1,8 @@
+import { CLI_USER_AGENT } from '../version';
 import pc from 'picocolors';
 import { getRegistryUrl } from '../utils/config/config';
 import { getValidToken } from '../utils/auth/auth';
-import { dataTable, error, hint, spinner, warn, info } from '../utils/core/ui';
+import { dataTable, error, hint, quoteShellArgument, spinner, warn } from '../utils/core/ui';
 import { verboseRequest, verboseResponse, verboseConfig, isVerbose } from '../utils/core/verbose';
 import { parseNetworkError, parseHttpError } from '../utils/core/errors';
 import { fetchWithTimeout } from '../utils/core/fetch';
@@ -30,7 +31,7 @@ interface SearchResult {
 }
 
 export async function search(query?: string, options: SearchOptions = {}): Promise<void> {
-  const rawLimit = options.limit || '20';
+  const rawLimit = options.limit ?? '20';
   if (!/^\d+$/.test(rawLimit)) {
     error('Invalid limit. Use an integer from 1 to 50.');
     process.exit(1);
@@ -60,7 +61,7 @@ export async function search(query?: string, options: SearchOptions = {}): Promi
 
     // Include private skills when authenticated
     const token = await getValidToken();
-    const headers: Record<string, string> = { 'User-Agent': 'skillscat-cli/1.0' };
+    const headers: Record<string, string> = { 'User-Agent': CLI_USER_AGENT };
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
       params.set('include_private', 'true');
@@ -102,21 +103,11 @@ export async function search(query?: string, options: SearchOptions = {}): Promi
     // Check for network errors
     const networkError = parseNetworkError(err);
     if (networkError.message.includes('connect') || networkError.message.includes('resolve') || networkError.message.includes('network')) {
-      // Fallback: show help for direct GitHub/GitLab usage
-      console.log();
-      info(networkError.message);
+      error(networkError.message);
       if (networkError.suggestion) {
-        console.log(pc.dim(networkError.suggestion));
+        console.error(pc.dim(networkError.suggestion));
       }
-      console.log();
-      console.log(pc.dim('You can still install skills directly from GitHub/GitLab:'));
-      console.log();
-      console.log(`  ${pc.cyan('npx skillscat add https://github.com/vercel-labs/agent-skills')}`);
-      console.log(`  ${pc.cyan('npx skillscat add https://github.com/owner/repo')}`);
-      console.log();
-      console.log(pc.dim('Popular skill repositories:'));
-      console.log(`  ${pc.dim('•')} vercel-labs/agent-skills - React, Next.js best practices`);
-      console.log(`  ${pc.dim('•')} anthropics/claude-code-skills - Official Claude Code skills`);
+      hint('If you know the repository, inspect it directly:', 'npx skillscat info <owner>/<repo>');
       process.exit(1);
     }
 
@@ -128,19 +119,18 @@ export async function search(query?: string, options: SearchOptions = {}): Promi
 
   if (result.skills.length === 0) {
     warn('No skills found.');
-    if (query) {
-      console.log(pc.dim('Try a different search term or browse categories.'));
-    }
-    console.log();
-    console.log(pc.dim('You can also install skills directly from GitHub/GitLab:'));
-    console.log(`  ${pc.cyan('npx skillscat add https://github.com/owner/repo')}`);
+    if (query || options.category) hint('Try another search term or browse trending skills:', 'npx skillscat search');
+    hint('Inspect a known repository:', 'npx skillscat info <owner>/<repo>');
     return;
   }
 
-  dataTable(`Found ${result.total} skill(s):`, ['#', 'Slug', 'Stars', 'Categories', 'Visibility', 'Description'],
-    result.skills.map((skill, i) => [String(i + 1), skill.slug || `${skill.owner}/${skill.repo}`, String(skill.stars),
+  const showRepository = result.skills.some((skill) => !skill.slug);
+  const title = result.total > result.skills.length ? `Showing ${result.skills.length} of ${result.total} skills` : `Found ${result.skills.length} skill(s):`;
+  dataTable(title, ['Skill', 'Slug', ...(showRepository ? ['Repository'] : []), 'Stars', 'Categories', 'Visibility', 'Description'],
+    result.skills.map((skill) => [skill.name, skill.slug || '—', ...(showRepository ? [`${skill.owner}/${skill.repo}`] : []), String(skill.stars),
       skill.categories.length ? skill.categories.join(', ') : 'uncategorized',
       `${skill.visibility || 'public'}${skill.platform === 'gitlab' ? ' (GitLab)' : ''}`, skill.description || '(none)']));
-  hint('Install a skill:', 'npx skillscat add <slug>');
+  const firstSlug = result.skills.find((skill) => skill.slug)?.slug;
+  if (firstSlug) hint('Install a skill:', `npx skillscat add ${quoteShellArgument(firstSlug)}`);
   hint('Inspect a repository first:', 'npx skillscat info <owner>/<repo>');
 }

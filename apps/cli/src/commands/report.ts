@@ -1,3 +1,4 @@
+import { CLI_USER_AGENT } from '../version';
 import pc from 'picocolors';
 
 import { getBaseUrl, getValidToken } from '../utils/auth/auth';
@@ -5,9 +6,10 @@ import { parseHttpError, parseNetworkError } from '../utils/core/errors';
 import { fetchWithTimeout } from '../utils/core/fetch';
 import { details, error, info, success } from '../utils/core/ui';
 import { selectOne } from '../utils/core/prompts';
+import { parseSlug } from '../utils/core/slug';
 
 interface ReportOptions {
-  reason?: 'security' | 'copyright';
+  reason?: string;
   details?: string;
 }
 
@@ -32,6 +34,12 @@ function normalizeReason(value: string | undefined): 'security' | 'copyright' | 
 }
 
 export async function report(slug: string, options: ReportOptions = {}): Promise<void> {
+  parseSlug(slug);
+  let reason = normalizeReason(options.reason);
+  if (options.reason !== undefined && !reason) {
+    error('Invalid report reason. Use `security` or `copyright`.');
+    process.exit(1);
+  }
   const token = await getValidToken();
   if (!token) {
     error('Authentication required.');
@@ -39,9 +47,8 @@ export async function report(slug: string, options: ReportOptions = {}): Promise
     process.exit(1);
   }
 
-  let reason = normalizeReason(options.reason);
   if (!reason) {
-    const answer = await selectOne({ name: 'reason', message: 'Choose a report reason', choices: [
+    const answer = await selectOne({ name: 'reason', message: 'Choose a report reason', nonInteractiveHint: 'Pass --reason security or --reason copyright.', choices: [
       { name: 'Security concern', value: 'security' }, { name: 'Copyright concern', value: 'copyright' },
     ] });
     reason = normalizeReason(answer);
@@ -61,7 +68,7 @@ export async function report(slug: string, options: ReportOptions = {}): Promise
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         Origin: baseUrl,
-        'User-Agent': 'skillscat-cli/0.1.0',
+        'User-Agent': CLI_USER_AGENT,
       },
       body: JSON.stringify({
         reason,

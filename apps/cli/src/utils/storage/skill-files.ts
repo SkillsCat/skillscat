@@ -6,6 +6,10 @@ import type { SkillCompanionFile, SkillInfo } from '../source/source';
 const COMPANION_MANIFEST_FILE = '.skillscat-companion-files.json';
 const COMPANION_MANIFEST_VERSION = 1;
 
+export function hasInstallationFiles(directory: string): boolean {
+  return existsSync(directory) && readdirSync(directory).length > 0;
+}
+
 export function companionFilesAreUpToDate(
   skillDir: string,
   skill: SkillInfo,
@@ -54,7 +58,7 @@ export function companionFilesAreUpToDate(
   return true;
 }
 
-export function syncCompanionFiles(skillDir: string, skill: SkillInfo, options: { strict?: boolean } = {}): void {
+export function syncCompanionFiles(skillDir: string, skill: SkillInfo, options: { strict?: boolean; replaceReadOnly?: boolean } = {}): void {
   assertSkillFilesSafe(skillDir, skill);
   const expectedFiles = getExpectedCompanionFiles(skill);
   const expectedPaths = expectedFiles.map((file) => file.path);
@@ -77,7 +81,7 @@ export function syncCompanionFiles(skillDir: string, skill: SkillInfo, options: 
   for (const file of expectedFiles) {
     const destination = join(skillDir, file.path);
     mkdirSync(dirname(destination), { recursive: true });
-    if (options.strict) rmSync(destination, { force: true });
+    if (options.replaceReadOnly) rmSync(destination, { force: true });
     writeFileSync(destination, Buffer.from(file.content));
     if (file.mode !== undefined && process.platform !== 'win32') chmodSync(destination, file.mode);
   }
@@ -85,9 +89,33 @@ export function syncCompanionFiles(skillDir: string, skill: SkillInfo, options: 
   writeCompanionManifest(skillDir, expectedPaths, options.strict);
 }
 
-/** Prepare a complete local bundle before replacing its destination. Roll back a failed swap. */
 export function writeLocalSkillBundle(skillDir: string, skill: SkillInfo): void {
+  writeSkillBundle(skillDir, skill, { replaceReadOnly: true });
+}
+
+/** Prepare the bundle alongside its destination so a failed write leaves the installed copy intact. */
+export function writeSkillBundle(
+  skillDir: string,
+  skill: SkillInfo,
+  options: { keepCompanions?: boolean; replaceReadOnly?: boolean } = {}
+): void {
   assertSkillFilesSafe(skillDir, skill);
+  replaceSkillDirectory(skillDir, (next) => {
+    if (existsSync(skillDir)) {
+      cpSync(skillDir, next, { recursive: true, dereference: false, verbatimSymlinks: true });
+    } else {
+      mkdirSync(next);
+    }
+    assertSkillFilesSafe(next, skill);
+    if (options.replaceReadOnly) rmSync(join(next, 'SKILL.md'), { force: true });
+    writeFileSync(join(next, 'SKILL.md'), skill.content, 'utf-8');
+    if (!options.keepCompanions) syncCompanionFiles(next, skill, { strict: true, replaceReadOnly: options.replaceReadOnly });
+    assertSkillFilesSafe(skillDir, skill);
+  });
+}
+
+export function replaceSkillDirectory(skillDir: string, prepare: (next: string) => void): void {
+  assertSafeInstallationDirectory(skillDir);
   mkdirSync(dirname(skillDir), { recursive: true });
   const transaction = mkdtempSync(join(dirname(skillDir), '.skillscat-txn-'));
   const next = join(transaction, 'next');
@@ -95,16 +123,8 @@ export function writeLocalSkillBundle(skillDir: string, skill: SkillInfo): void 
   let backedUp = false;
   let preserveBackup = false;
   try {
-    if (existsSync(skillDir)) {
-      cpSync(skillDir, next, { recursive: true, dereference: false, verbatimSymlinks: true });
-    } else {
-      mkdirSync(next);
-    }
-    assertSkillFilesSafe(next, skill);
-    rmSync(join(next, 'SKILL.md'), { force: true });
-    writeFileSync(join(next, 'SKILL.md'), skill.content, 'utf-8');
-    syncCompanionFiles(next, skill, { strict: true });
-    assertSkillFilesSafe(skillDir, skill);
+    prepare(next);
+    assertSafeInstallationDirectory(skillDir);
     if (existsSync(skillDir)) {
       renameSync(skillDir, previous);
       backedUp = true;
@@ -223,8 +243,7 @@ function pruneEmptyParentDirs(skillDir: string, filePath: string): void {
   }
 }
 
-/** Refuse to follow local symlinks when replacing managed installation files. */
-export function assertSkillFilesSafe(skillDir: string, skill: SkillInfo): void {
+export function assertSafeInstallationDirectory(skillDir: string): void {
   // Include agent directory ancestors, such as a symlinked .claude/skills.
   const absoluteDir = resolve(skillDir);
   const cwd = process.cwd();
@@ -238,6 +257,11 @@ export function assertSkillFilesSafe(skillDir: string, skill: SkillInfo): void {
     if (parent === ancestor) break;
     ancestor = parent;
   }
+}
+
+/** Refuse to follow local symlinks when replacing managed installation files. */
+export function assertSkillFilesSafe(skillDir: string, skill: SkillInfo): void {
+  assertSafeInstallationDirectory(skillDir);
   const checkPath = (path: string) => {
     let current = skillDir;
     for (const segment of ['', ...relative(skillDir, path).split(/[\\/]/).filter(Boolean)]) {

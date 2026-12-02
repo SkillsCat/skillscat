@@ -65,7 +65,7 @@ function resolvePackageRoot(): string | null {
   const scriptPath = process.argv[1]
     ? resolve(process.argv[1])
     : fileURLToPath(import.meta.url);
-  let dir = dirname(scriptPath);
+  let dir = dirname(safeRealpath(scriptPath));
 
   for (let i = 0; i < 10; i++) {
     if (existsSync(join(dir, 'package.json'))) {
@@ -124,10 +124,15 @@ function formatManagerList(managers: ManagerInfo[]): string {
 }
 
 export async function selfUpgrade(options: SelfUpgradeOptions): Promise<void> {
+  const requestedManager = options.manager?.toLowerCase();
+  if (requestedManager !== undefined && !['npm', 'pnpm', 'bun'].includes(requestedManager)) {
+    error(`Unknown package manager: ${options.manager}. Use npm, pnpm, or bun.`);
+    process.exit(1);
+  }
   const managers = getManagerInfos();
   const installedManagers = managers.filter(isGloballyInstalled);
 
-  if (installedManagers.length === 0) {
+  if (!requestedManager && installedManagers.length === 0) {
     warn('Global installation not detected.');
     info('Install skillscat globally first, then run `skillscat self-upgrade`.');
     console.log(pc.dim('  npm install -g skillscat'));
@@ -138,18 +143,11 @@ export async function selfUpgrade(options: SelfUpgradeOptions): Promise<void> {
 
   let selected: ManagerInfo | undefined;
 
-  if (options.manager) {
-    const normalized = options.manager.toLowerCase() as Manager;
-    if (!['npm', 'pnpm', 'bun'].includes(normalized)) {
-      error(`Unknown package manager: ${options.manager}`);
-      info('Use one of: npm, pnpm, bun');
-      process.exit(1);
-    }
-
-    selected = installedManagers.find((m) => m.manager === normalized);
+  if (requestedManager) {
+    selected = installedManagers.find((m) => m.manager === requestedManager);
     if (!selected) {
-      error(`No global ${normalized} installation found for ${PACKAGE_NAME}.`);
-      const managerInfo = managers.find((m) => m.manager === normalized);
+      error(`No global ${requestedManager} installation found for ${PACKAGE_NAME}.`);
+      const managerInfo = managers.find((m) => m.manager === requestedManager);
       if (managerInfo) {
         info(`Install globally first with: ${managerInfo.installCommand}`);
       }

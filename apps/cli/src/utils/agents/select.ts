@@ -1,0 +1,25 @@
+import { AGENTS, detectPreferredAgents, getAgentsByIds, getInvalidAgentIds, type Agent } from './agents';
+import { selectMany } from '../core/prompts';
+import { dataTable, error } from '../core/ui';
+
+export function resolveAgentIds(ids: string[]): Agent[] {
+  const invalid = getInvalidAgentIds(ids);
+  if (invalid.length) {
+    error(`Invalid agent(s): ${invalid.join(', ')}`);
+    dataTable('Available agents:', ['ID', 'Agent', 'Aliases'],
+      AGENTS.map((agent) => [agent.id, agent.name, agent.aliases?.join(', ') || '(none)']));
+    process.exit(1);
+  }
+  return getAgentsByIds(ids);
+}
+
+export async function chooseInstallAgents(global: boolean, interactive: boolean): Promise<Agent[]> {
+  const preferred = detectPreferredAgents(global);
+  if (!interactive) return preferred;
+  const ids = new Set(preferred.map((agent) => agent.id));
+  const answer = await selectMany({
+    name: 'agents', message: 'Choose agents to install to',
+    choices: AGENTS.map((agent) => ({ name: `${agent.name} (${agent.id})`, value: agent.id, checked: ids.has(agent.id) })),
+  });
+  return getAgentsByIds(answer);
+}

@@ -1,7 +1,8 @@
-import { error as showError, info as showInfo, success as showSuccess, warn as showWarning, hint } from '../utils/core/ui';
+import { error as showError, info as showInfo, success as showSuccess, warn as showWarning, hint, quoteShellArgument, terminalText } from '../utils/core/ui';
 import pc from 'picocolors';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative, dirname } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs';
+import { join, relative, dirname, sep } from 'node:path';
 import { isAuthenticated, getValidToken, getBaseUrl } from '../utils/auth/auth';
 import { fetchWithTimeout } from '../utils/core/fetch';
 
@@ -25,55 +26,37 @@ interface SubmitResponse {
 
 function printSubmitMessage(message: string): void {
   for (const line of message.split('\n')) {
-    console.log(pc.dim(line));
+    console.log(pc.dim(terminalText(line)));
   }
 }
 
-const IGNORED_DISCOVERY_DIRS = new Set([
-  '.git',
-]);
+const IGNORED_DISCOVERY_DIRS = new Set(['.git', 'node_modules', 'build', 'dist', '.svelte-kit', '.wrangler', '.cache']);
 
-/**
- * Check if a URL is a valid GitHub URL
- */
-function isValidGitHubUrl(url: string): boolean {
-  // Support HTTPS format
-  if (/^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+/.test(url)) {
-    return true;
+function normalizeGitHubUrl(value: string): string | null {
+  const url = value.trim().replace(/^git\+/, '').replace(/^github:/, '')
+    .replace(/^(?:ssh:\/\/git@github\.com\/|git@github\.com:|git:\/\/github\.com\/)/i, 'https://github.com/');
+  const shorthand = /^[\w.-]+\/[\w.-]+$/.test(url);
+  try {
+    const parsed = new URL(shorthand ? 'https://github.com/' + url : url);
+    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.hostname !== 'github.com'
+      || parsed.username || parsed.password || parsed.port) return null;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length < 2 || !parts.slice(0, 2).every((part) => /^[\w.-]+$/.test(part))) return null;
+    parts[1] = parts[1].replace(/\.git$/, '');
+    return 'https://github.com/' + parts.join('/');
+  } catch {
+    return null;
   }
-  // Support SSH format
-  if (/^git@github\.com:[\w.-]+\/[\w.-]+/.test(url)) {
-    return true;
-  }
-  // Support shorthand format (owner/repo)
-  if (/^[\w.-]+\/[\w.-]+$/.test(url)) {
-    return true;
-  }
-  return false;
 }
 
-/**
- * Normalize GitHub URL to HTTPS format
- */
-function normalizeGitHubUrl(url: string): string {
-  // Already HTTPS
-  if (url.startsWith('https://github.com/')) {
-    return url.replace(/\.git$/, '');
+function getOriginUrl(root: string): string | null {
+  try {
+    return execFileSync('git', ['config', '--local', '--get', 'remote.origin.url'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return null;
   }
-  // HTTP to HTTPS
-  if (url.startsWith('http://github.com/')) {
-    return url.replace('http://', 'https://').replace(/\.git$/, '');
-  }
-  // SSH format: git@github.com:owner/repo.git
-  const sshMatch = url.match(/^git@github\.com:(.+)$/);
-  if (sshMatch) {
-    return `https://github.com/${sshMatch[1].replace(/\.git$/, '')}`;
-  }
-  // Shorthand format: owner/repo
-  if (/^[\w.-]+\/[\w.-]+$/.test(url)) {
-    return `https://github.com/${url}`;
-  }
-  return url;
 }
 
 /**
@@ -99,7 +82,7 @@ function getRepoUrlFromPackageJson(cwd: string): string | null {
         // Could be shorthand "owner/repo" or full URL
         return pkg.repository;
       }
-      if (typeof pkg.repository === 'object' && pkg.repository.url) {
+      if (typeof pkg.repository === 'object' && typeof pkg.repository.url === 'string') {
         return pkg.repository.url;
       }
     }
@@ -115,61 +98,33 @@ function getRepoUrlFromPackageJson(cwd: string): string | null {
   }
 }
 
-/**
- * Find SKILL.md file in the current directory or its subdirectories
- * Returns the path relative to the repo root where SKILL.md is located
- */
-function findSkillMd(cwd: string, maxDepth: number = 3): string | null {
-  // First check if SKILL.md exists in current directory
-  const skillMdPath = join(cwd, 'SKILL.md');
-  const skillMdPathLower = join(cwd, 'skill.md');
+function hasSkillMd(directory: string): boolean {
+  return ['SKILL.md', 'skill.md'].some((name) => lstatSync(join(directory, name), { throwIfNoEntry: false })?.isFile());
+}
 
-  if (existsSync(skillMdPath) || existsSync(skillMdPathLower)) {
-    return ''; // Root directory
-  }
-
-  // Search in subdirectories (up to maxDepth)
-  function searchDir(dir: string, depth: number): string | null {
-    if (depth > maxDepth) return null;
-
-    try {
-      const entries = readdirSync(dir);
-
-      for (const entry of entries) {
-        if (IGNORED_DISCOVERY_DIRS.has(entry)) continue;
-
-        const fullPath = join(dir, entry);
-
-        try {
-          const stat = statSync(fullPath);
-
-          if (stat.isDirectory()) {
-            // Check for SKILL.md in this directory
-            const skillPath = join(fullPath, 'SKILL.md');
-            const skillPathLower = join(fullPath, 'skill.md');
-
-            if (existsSync(skillPath) || existsSync(skillPathLower)) {
-              return relative(cwd, fullPath);
-            }
-
-            // Recurse into subdirectory
-            const found = searchDir(fullPath, depth + 1);
-            if (found !== null) {
-              return found;
-            }
-          }
-        } catch {
-          // Skip inaccessible entries
-        }
-      }
-    } catch {
-      // Skip inaccessible directories
+function findSubmissionPath(root: string, cwd: string): string | undefined {
+  if (hasSkillMd(cwd)) return relative(root, cwd).split(sep).join('/');
+  // At the repository root a single nested skill can be submitted directly.
+  // Let the registry discover all skills when there is more than one match.
+  const matches: string[] = [];
+  function visit(directory: string, depth: number): void {
+    if (depth > 3 || matches.length > 1) return;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory() || IGNORED_DISCOVERY_DIRS.has(entry.name)) continue;
+      const child = join(directory, entry.name);
+      if (hasSkillMd(child)) matches.push(relative(root, child).split(sep).join('/'));
+      visit(child, depth + 1);
+      if (matches.length > 1) return;
     }
-
-    return null;
   }
-
-  return searchDir(cwd, 1);
+  if (hasSkillMd(root)) return '';
+  try {
+    visit(root, 1);
+  } catch {
+    // An incomplete local scan cannot identify a unique skill. Submit the repository for discovery.
+    return undefined;
+  }
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
@@ -201,92 +156,30 @@ export async function submit(urlArg?: string, _options?: SubmitOptions): Promise
   }
 
   // Step 2: Determine the URL and skill path to submit
-  let repoUrl: string;
+  let normalizedUrl: string | null;
   let skillPath: string | undefined;
-  const cwd = process.cwd();
-
-  if (urlArg) {
-    // URL provided as argument
-    repoUrl = urlArg;
+  if (urlArg !== undefined) {
+    normalizedUrl = normalizeGitHubUrl(urlArg);
   } else {
-    // Try to find SKILL.md in current workspace first
-    const gitRoot = findGitRoot(cwd);
-
-    if (gitRoot) {
-      // Find SKILL.md relative to git root
-      const foundPath = findSkillMd(gitRoot);
-
-      if (foundPath !== null) {
-        // Found SKILL.md - get repo URL from package.json or git remote
-        const extractedUrl = getRepoUrlFromPackageJson(gitRoot);
-
-        if (extractedUrl) {
-          repoUrl = extractedUrl;
-          skillPath = foundPath;
-          if (foundPath) {
-            console.log(pc.dim(`Found SKILL.md at: ${foundPath}/SKILL.md`));
-          } else {
-            console.log(pc.dim('Found SKILL.md at repository root'));
-          }
-        } else {
-          showError('Found SKILL.md but could not determine repository URL.');
-          console.log(pc.dim('Add a "repository" field to package.json or provide the URL as argument.'));
-          process.exit(1);
-        }
-      } else {
-        // No SKILL.md found - fall back to package.json
-        const extractedUrl = getRepoUrlFromPackageJson(cwd);
-
-        if (!extractedUrl) {
-          showError('No SKILL.md found and no repository URL provided.');
-          console.log();
-          console.log('Usage:');
-          console.log(pc.dim('  skillscat submit <github-url>'));
-          console.log(pc.dim('  skillscat submit                  # auto-detect from workspace'));
-          console.log();
-          console.log('Make sure your project has:');
-          console.log(pc.dim('  - A SKILL.md file in the repository'));
-          console.log(pc.dim('  - A "repository" field in package.json'));
-          process.exit(1);
-        }
-
-        repoUrl = extractedUrl;
-        console.log(pc.dim(`Using repository from package.json: ${repoUrl}`));
-      }
-    } else {
-      // Not in a git repository - try package.json
-      const extractedUrl = getRepoUrlFromPackageJson(cwd);
-
-      if (!extractedUrl) {
-        showError('No repository URL provided.');
-        console.log();
-        console.log('Usage:');
-        console.log(pc.dim('  skillscat submit <github-url>'));
-        console.log(pc.dim('  skillscat submit                  # reads from package.json'));
-        console.log();
-        console.log('Examples:');
-        console.log(pc.dim('  skillscat submit https://github.com/owner/repo'));
-        console.log(pc.dim('  skillscat submit owner/repo'));
-        process.exit(1);
-      }
-
-      repoUrl = extractedUrl;
-      console.log(pc.dim(`Using repository from package.json: ${repoUrl}`));
+    const cwd = process.cwd();
+    const root = findGitRoot(cwd);
+    normalizedUrl = normalizeGitHubUrl(getRepoUrlFromPackageJson(root || cwd) || '');
+    if (!normalizedUrl && root) normalizedUrl = normalizeGitHubUrl(getOriginUrl(root) || '');
+    if (!normalizedUrl) {
+      showError('Could not determine the GitHub repository from package.json or the origin remote.');
+      hint('Provide the repository explicitly:', 'skillscat submit <github-url>');
+      process.exit(1);
+    }
+    if (root) {
+      skillPath = findSubmissionPath(root, cwd);
+      if (skillPath) showInfo(`Found SKILL.md at: ${skillPath}/SKILL.md`);
     }
   }
 
-  // Step 3: Validate and normalize URL
-  if (!isValidGitHubUrl(repoUrl)) {
-    showError('Invalid GitHub URL.');
-    console.log();
-    console.log('Supported formats:');
-    console.log(pc.dim('  https://github.com/owner/repo'));
-    console.log(pc.dim('  git@github.com:owner/repo.git'));
-    console.log(pc.dim('  owner/repo'));
+  if (!normalizedUrl) {
+    showError('Invalid GitHub URL. Use owner/repo or a GitHub repository URL.');
     process.exit(1);
   }
-
-  const normalizedUrl = normalizeGitHubUrl(repoUrl);
 
   // Step 4: Get valid token (with auto-refresh)
   const token = await getValidToken();
@@ -315,7 +208,7 @@ export async function submit(urlArg?: string, _options?: SubmitOptions): Promise
       }),
     });
 
-    const result = await response.json() as SubmitResponse;
+    const result = await response.json().catch(() => ({})) as SubmitResponse;
 
     // Handle different response statuses
     if (response.status === 401) {
@@ -328,7 +221,7 @@ export async function submit(urlArg?: string, _options?: SubmitOptions): Promise
       showWarning('This skill already exists in the registry.');
       console.log();
       hint('View it at:', `${baseUrl}/skills/${result.existingSlug}`);
-      hint('Install with:', `npx skillscat add ${result.existingSlug}`);
+      hint('Install with:', `npx skillscat add ${quoteShellArgument(result.existingSlug)}`);
       process.exit(1);
     }
 
@@ -358,7 +251,7 @@ export async function submit(urlArg?: string, _options?: SubmitOptions): Promise
     }
 
     if (!response.ok || !result.success) {
-      showError(`Submission failed: ${result.error || result.message || 'Unknown error'}`);
+      showError(`Submission failed: ${result.error || result.message || `Unexpected response (HTTP ${response.status})`}`);
       if (result.code === 'github_rate_limited' && result.retryAfterSeconds) {
         console.log(pc.dim(`Try again in about ${result.retryAfterSeconds} seconds.`));
       }
@@ -380,7 +273,7 @@ export async function submit(urlArg?: string, _options?: SubmitOptions): Promise
     if (result.existingSlug) {
       console.log();
       hint('View it at:', `${baseUrl}/skills/${result.existingSlug}`);
-      hint('Install with:', `npx skillscat add ${result.existingSlug}`);
+      hint('Install with:', `npx skillscat add ${quoteShellArgument(result.existingSlug)}`);
     }
   } catch (error) {
     showError('Failed to connect to SkillsCat.');

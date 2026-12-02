@@ -1,9 +1,10 @@
-import { basename, dirname, join } from 'node:path';
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { basename, join, resolve, sep } from 'node:path';
+import { cpSync, existsSync, readdirSync, realpathSync } from 'node:fs';
 import pc from 'picocolors';
+import { assertSafeInstallationDirectory, replaceSkillDirectory } from '../utils/storage/skill-files';
 import { copyInstallationAgent } from '../utils/storage/db';
 import { error, info, success, warn } from '../utils/core/ui';
-import { FALLBACK_AGENT_ID, getAgentBasePath, getAgentById } from '../utils/agents/agents';
+import { assertNotAgentBase, FALLBACK_AGENT_ID, getAgentBasePath, getAgentById } from '../utils/agents/agents';
 
 interface ConvertOptions {
   from?: string;
@@ -62,16 +63,20 @@ export async function convert(targetAgentId: string, options: ConvertOptions): P
     const targetSkillDir = join(targetBase, skillName);
 
     try {
-      if (existsSync(targetSkillDir)) {
-        if (!options.force) {
-          skipped += 1;
-          continue;
-        }
-        rmSync(targetSkillDir, { recursive: true, force: true });
+      if (existsSync(targetSkillDir) && !options.force) {
+        skipped++;
+        continue;
       }
-
-      mkdirSync(dirname(targetSkillDir), { recursive: true });
-      cpSync(sourceSkillDir, targetSkillDir, { recursive: true });
+      assertNotAgentBase(targetSkillDir, isGlobal);
+      assertSafeInstallationDirectory(targetSkillDir);
+      const source = realpathSync(sourceSkillDir);
+      const target = resolve(targetSkillDir);
+      if (source === target || target.startsWith(source + sep) || source.startsWith(target + sep)) {
+        throw new Error('Source and target skill directories overlap.');
+      }
+      replaceSkillDirectory(targetSkillDir, (next) => {
+        cpSync(sourceSkillDir, next, { recursive: true, verbatimSymlinks: true });
+      });
       copied += 1;
       copiedSkillDirs.push(sourceSkillDir);
     } catch (copyError) {

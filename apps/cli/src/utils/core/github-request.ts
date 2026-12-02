@@ -1,7 +1,7 @@
+import { CLI_USER_AGENT } from '../../version';
 import { fetchWithTimeout } from './fetch';
 
 const DEFAULT_API_VERSION = '2022-11-28';
-const DEFAULT_USER_AGENT = 'skillscat-cli/1.0';
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
@@ -83,7 +83,7 @@ export async function githubRequest(
     token,
     headers: extraHeaders,
     apiVersion = DEFAULT_API_VERSION,
-    userAgent = DEFAULT_USER_AGENT,
+    userAgent = CLI_USER_AGENT,
     maxRetries = DEFAULT_MAX_RETRIES,
     retryableStatuses,
     maxDelayMs = 30_000,

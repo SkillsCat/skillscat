@@ -235,6 +235,7 @@ describe('local installation', () => {
   });
 
   it('allows logged-in users to decline publication after successful installation', async () => {
+    mockInteractiveTerminal();
     await configureAuth('local-test-token');
     const source = makeSkill('source');
     const prompts = vi.spyOn(ui, 'prompt').mockResolvedValueOnce('y').mockResolvedValueOnce('n');

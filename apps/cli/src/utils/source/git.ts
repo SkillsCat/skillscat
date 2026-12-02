@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix as pathPosix } from 'node:path';
+import { CLI_USER_AGENT } from '../../version';
 import type { RepoSource, SkillCompanionFile, SkillInfo } from './source';
 import { SKILL_DISCOVERY_PATHS, parseSkillFrontmatter } from './source';
 import { calculateContentHash } from '../storage/cache';
@@ -209,9 +210,7 @@ async function getGitHubDefaultBranch(owner: string, repo: string): Promise<stri
 }
 
 async function fetchGitHubRepoInfo(owner: string, repo: string): Promise<GitHubRepoInfo> {
-  const response = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}`, {
-    userAgent: 'skillscat-cli/1.0',
-  });
+  const response = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}`);
 
   if (!response.ok) {
     throw new Error(`Repository not found: ${owner}/${repo}`);
@@ -226,7 +225,7 @@ async function fetchGitHubRepoInfo(owner: string, repo: string): Promise<GitHubR
 async function getGitLabDefaultBranch(owner: string, repo: string): Promise<string> {
   const projectPath = encodeURIComponent(`${owner}/${repo}`);
   const response = await fetchWithTimeout(`${GITLAB_API}/projects/${projectPath}`, {
-    headers: { 'User-Agent': 'skillscat-cli/1.0' }
+    headers: { 'User-Agent': CLI_USER_AGENT }
   });
 
   if (!response.ok) {
@@ -247,10 +246,7 @@ async function fetchGitHubTree(owner: string, repo: string, branch: string): Pro
   }
 
   const response = await githubRequest(
-    `${GITHUB_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-    {
-      userAgent: 'skillscat-cli/1.0',
-    }
+    `${GITHUB_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`
   );
 
   if (!response.ok) {
@@ -274,9 +270,7 @@ async function fetchGitHubBlobBytesBySha(owner: string, repo: string, sha: strin
     return cachedBlob;
   }
 
-  const response = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}/git/blobs/${sha}`, {
-    userAgent: 'skillscat-cli/1.0',
-  });
+  const response = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}/git/blobs/${sha}`);
 
   if (!response.ok) {
     throw new Error(`Failed to fetch blob: ${sha}`);
@@ -310,9 +304,7 @@ async function fetchGitHubFileBytes(
     ? `${GITHUB_API}/repos/${owner}/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`
     : `${GITHUB_API}/repos/${owner}/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
 
-  const response = await githubRequest(url, {
-    userAgent: 'skillscat-cli/1.0',
-  });
+  const response = await githubRequest(url);
 
   if (!response.ok) {
     if (response.status === 404) {
@@ -369,7 +361,6 @@ async function tryFetchGitHubRawFileBytes(
 
   try {
     const response = await githubRequest(buildGitHubRawUrl(owner, repo, ref, path), {
-      userAgent: 'skillscat-cli/1.0',
       headers: { Accept: '*/*' },
       maxRetries: 1,
       retryableStatuses: [408, 429, 500, 502, 503, 504],
@@ -406,7 +397,7 @@ async function fetchGitLabFileBytes(owner: string, repo: string, path: string, r
   const projectPath = encodeURIComponent(`${owner}/${repo}`);
   const response = await fetchWithTimeout(
     `${GITLAB_API}/projects/${projectPath}/repository/files/${encodeURIComponent(path)}?ref=${encodeURIComponent(ref)}`,
-    { headers: { 'User-Agent': 'skillscat-cli/1.0' } }
+    { headers: { 'User-Agent': CLI_USER_AGENT } }
   );
   if (!response.ok) {
     if (response.status === 404) throw new Error(`File not found: ${path}`);
@@ -435,7 +426,7 @@ async function fetchGitLabTree(owner: string, repo: string, branch: string): Pro
     const response = await fetchWithTimeout(
       `${GITLAB_API}/projects/${projectPath}/repository/tree?ref=${encodeURIComponent(branch)}&recursive=true&per_page=100&page=${page}`,
       {
-        headers: { 'User-Agent': 'skillscat-cli/1.0' }
+        headers: { 'User-Agent': CLI_USER_AGENT }
       }
     );
 

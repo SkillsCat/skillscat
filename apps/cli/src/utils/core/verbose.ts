@@ -22,7 +22,7 @@ export function isVerbose(): boolean {
  */
 export function verboseLog(message: string, ...args: unknown[]): void {
   if (!verboseEnabled) return;
-  console.log(pc.dim(`[verbose] ${message}`), ...args);
+  console.error(pc.dim(`[verbose] ${message}`), ...args);
 }
 
 /**
@@ -30,12 +30,12 @@ export function verboseLog(message: string, ...args: unknown[]): void {
  */
 export function verboseRequest(method: string, url: string, headers?: Record<string, string>): void {
   if (!verboseEnabled) return;
-  console.log(pc.dim(`[verbose] ${pc.cyan(method)} ${url}`));
+  console.error(pc.dim(`[verbose] ${pc.cyan(method)} ${url}`));
   if (headers) {
     for (const [key, value] of Object.entries(headers)) {
       // Mask authorization header
       const displayValue = key.toLowerCase() === 'authorization' ? '***' : value;
-      console.log(pc.dim(`[verbose]   ${key}: ${displayValue}`));
+      console.error(pc.dim(`[verbose]   ${key}: ${displayValue}`));
     }
   }
 }
@@ -50,7 +50,7 @@ export function verboseResponse(status: number, statusText: string, timing?: num
   if (timing !== undefined) {
     message += pc.dim(` (${timing}ms)`);
   }
-  console.log(pc.dim(message));
+  console.error(pc.dim(message));
 }
 
 /**
@@ -58,12 +58,12 @@ export function verboseResponse(status: number, statusText: string, timing?: num
  */
 export function verboseConfig(): void {
   if (!verboseEnabled) return;
-  console.log(pc.dim('[verbose] Configuration:'));
-  console.log(pc.dim(`[verbose]   Config dir: ${getConfigDir()}`));
-  console.log(pc.dim(`[verbose]   Auth file: ${getAuthPath()}`));
-  console.log(pc.dim(`[verbose]   Settings file: ${getSettingsPath()}`));
-  console.log(pc.dim(`[verbose]   Installed DB: ${getInstalledDbPath()}`));
-  console.log(pc.dim(`[verbose]   Registry URL: ${getRegistryUrl()}`));
+  console.error(pc.dim('[verbose] Configuration:'));
+  console.error(pc.dim(`[verbose]   Config dir: ${getConfigDir()}`));
+  console.error(pc.dim(`[verbose]   Auth file: ${getAuthPath()}`));
+  console.error(pc.dim(`[verbose]   Settings file: ${getSettingsPath()}`));
+  console.error(pc.dim(`[verbose]   Installed DB: ${getInstalledDbPath()}`));
+  console.error(pc.dim(`[verbose]   Registry URL: ${getRegistryUrl()}`));
 }
 
 /**
@@ -72,5 +72,5 @@ export function verboseConfig(): void {
 export function verboseTiming(label: string, startTime: number): void {
   if (!verboseEnabled) return;
   const elapsed = Date.now() - startTime;
-  console.log(pc.dim(`[verbose] ${label}: ${elapsed}ms`));
+  console.error(pc.dim(`[verbose] ${label}: ${elapsed}ms`));
 }

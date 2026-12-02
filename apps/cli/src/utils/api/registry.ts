@@ -1,8 +1,11 @@
+import { CLI_USER_AGENT } from '../../version';
 import { getRegistryUrl } from '../config/config';
 import { getBaseUrl, getValidToken } from '../auth/auth';
 import { verboseRequest, verboseResponse, verboseLog } from '../core/verbose';
 import { parseNetworkError, parseHttpError } from '../core/errors';
 import { cacheSkill } from '../storage/cache';
+import { normalizeCompanionRelativePath } from '../storage/skill-files';
+import type { SkillCompanionFile } from '../source/source';
 import { encodeSlugForSkillPath } from '../core/slug';
 import { fetchWithTimeout } from '../core/fetch';
 
@@ -69,7 +72,7 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   const token = await getValidToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': 'skillscat-cli/0.1.0',
+    'User-Agent': CLI_USER_AGENT,
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -209,20 +212,30 @@ export async function fetchSkillFiles(slug: string): Promise<RegistrySkillFilesR
     }
 
     const payload = await response.json() as RegistrySkillFilesResult;
-    if (!Array.isArray(payload.files)) {
+    if (!Array.isArray(payload.files) || !payload.files.length || !payload.files.every((file) =>
+      typeof file?.path === 'string' && typeof file?.content === 'string')) {
       return null;
     }
 
-    return {
-      folderName: payload.folderName,
-      files: payload.files.filter((file) => (
-        typeof file?.path === 'string'
-        && typeof file?.content === 'string'
-      )),
-    };
+    return { folderName: payload.folderName, files: payload.files };
   } catch (error) {
     if (error instanceof RegistryRequestError) throw error;
     const networkError = parseNetworkError(error);
     throw new Error(networkError.message);
   }
+}
+
+/** The definition and its companions in this response come from the same bundle. */
+export async function fetchInstallBundle(slug: string): Promise<{ definition?: string; companions: SkillCompanionFile[] } | null> {
+  const bundle = await fetchSkillFiles(slug);
+  if (!bundle) return null;
+  const companions: SkillCompanionFile[] = [];
+  let definition: string | undefined;
+  for (const file of bundle.files) {
+    const path = normalizeCompanionRelativePath(file.path);
+    if (!path) continue;
+    if (path.toLowerCase() === 'skill.md') definition = file.content;
+    else companions.push({ path, content: Buffer.from(file.content, 'utf-8') });
+  }
+  return { definition, companions };
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { add } from './commands/add';
 import { list } from './commands/list';
 import { search } from './commands/search';
@@ -20,15 +20,18 @@ import { view } from './commands/view';
 import { configSet, configGet, configList, configDelete } from './commands/config';
 import { setVerbose } from './utils/core/verbose';
 import { CLI_VERSION } from './version';
-import { cancelled, error, PromptCancelledError } from './utils/core/ui';
+import { AGENTS } from './utils/agents/agents';
+import { cancelled, closePromptInput, error, PromptCancelledError } from './utils/core/ui';
 
 const program = new Command();
+const agentHelp = '\nSupported agents:\n  ' + AGENTS.map((agent) => agent.id).join(', ');
 program.configureOutput({ outputError: (message) => error(message.replace(/^error:\s*/, '').trim()) });
 
 program
   .name('skillscat')
-  .description('CLI for installing agent skills from GitHub repositories')
+  .description('Find, install, update, and publish AI agent skills with SkillsCat')
   .version(CLI_VERSION)
+  .addHelpText('after', '\nGetting started:\n  npx skillscat search "code review"\n  npx skillscat add <slug>\n  npx skillscat install . --list')
   .option('-v, --verbose', 'Enable verbose output')
   .hook('preAction', (thisCommand) => {
     const opts = thisCommand.opts();
@@ -40,18 +43,19 @@ program
 // Main add command
 program
   .command('add <source>')
-  .alias('a')
   .alias('install')
+  .alias('a')
   .alias('i')
   .description('Add a published skill, repository, or local directory (e.g., install .)')
   .option('-g, --global', 'Install to user directory instead of project')
   .option('-a, --agent <agents...>', 'Target specific agents (e.g., claude-code, cursor, agents)')
   .option('--global-agent <agents...>', 'Shortcut for --global --agent <agents...> (e.g., codex, claude, opencode)')
   .option('-r, --repo', 'Treat <source> as a repository instead of an exact published skill slug')
-  .option('-s, --skill <skills...>', 'Install specific skills by name (or relative path for local sources)')
+  .option('-s, --skill <skills...>', 'Install specific skills by name or relative path')
   .option('-l, --list', 'List available skills without installing')
-  .option('-y, --yes', 'Skip installation prompts (local skills are never published automatically)')
+  .option('-y, --yes', 'Skip prompts and keep different existing copies unless --force is set')
   .option('-f, --force', 'Overwrite existing skills')
+  .addHelpText('after', agentHelp)
   .action(add);
 
 // Remove command
@@ -59,7 +63,7 @@ program
   .command('remove <skill>')
   .alias('rm')
   .alias('uninstall')
-  .description('Remove an installed skill')
+  .description('Remove an installed skill by name or exact published slug')
   .option('-g, --global', 'Remove from user directory')
   .option('-a, --agent <agents...>', 'Remove from specific agents')
   .action(remove);
@@ -78,7 +82,9 @@ program
 program
   .command('update [skill]')
   .alias('upgrade')
-  .description('Update installed skills')
+  .description('Update tracked skills by name or slug (default: all known projects and global installs)')
+  .addOption(new Option('--project', 'Only update installations in the current project').conflicts('global'))
+  .option('-g, --global', 'Only update global installations')
   .option('-a, --agent <agents...>', 'Update for specific agents')
   .option('--check', 'Check for updates without installing')
   .action(update);
@@ -90,6 +96,7 @@ program
   .option('--from <agent>', 'Source agent directory to copy from', 'agents')
   .option('-g, --global', 'Copy from user directory instead of project')
   .option('-f, --force', 'Overwrite existing skills in the target directory')
+  .addHelpText('after', agentHelp)
   .action(convert);
 
 // Self-upgrade command
@@ -101,17 +108,17 @@ program
 
 // Search command (uses SkillsCat registry)
 program
-  .command('search [query]')
+  .command('search [query...]')
   .alias('find')
   .description('Search skills in the SkillsCat registry')
   .option('-c, --category <category>', 'Filter by category')
   .option('-l, --limit <number>', 'Limit results', '20')
-  .action(search);
+  .action((terms: string[], options) => search(terms.join(' ') || undefined, options));
 
 // Info command
 program
   .command('info <source>')
-  .description('Show detailed information about a skill or repository')
+  .description('Inspect a repository and show the published slugs of its skills')
   .action(info);
 
 // View command
@@ -203,8 +210,9 @@ program.exitOverride((err) => {
   process.exit(err.code === 'commander.help' ? 0 : err.exitCode);
 });
 
-program.parseAsync().catch((err: unknown) => {
+const args = process.argv.slice(2);
+program.parseAsync(args.length ? args : ['--help'], { from: 'user' }).catch((err: unknown) => {
   if (err instanceof PromptCancelledError) { cancelled(); return; }
   error(err instanceof Error ? err.message : 'Command failed');
   process.exitCode = 1;
-});
+}).finally(closePromptInput);

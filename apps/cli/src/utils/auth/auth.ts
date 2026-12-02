@@ -224,38 +224,37 @@ export async function getValidToken(): Promise<string | null> {
  * Validate an access token by calling token auth endpoint.
  */
 export async function validateAccessToken(token: string): Promise<AuthPrincipal | null> {
+  let response: Response;
   try {
-    const response = await fetchWithTimeout(`${getBaseUrl()}/api/tokens/validate`, {
+    response = await fetchWithTimeout(`${getBaseUrl()}/api/tokens/validate`, {
       headers: {
         'Authorization': `Bearer ${token}`,
         'Content-Type': 'application/json',
       },
     });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    const data = await response.json() as {
-      success?: boolean;
-      principal?: AuthPrincipal;
-      user?: AuthConfig['user'];
-    };
-
-    if (!data.success) {
-      return null;
-    }
-
-    if (data.principal) {
-      return data.principal;
-    }
-
-    return data.user
-      ? { type: 'user', ...data.user }
-      : null;
   } catch {
+    throw new Error('Could not reach the registry to validate the token.');
+  }
+  if (response.status === 401 || response.status === 403) return null;
+  if (!response.ok) throw new Error(`Token validation failed (HTTP ${response.status}).`);
+
+  const data = await response.json() as {
+    success?: boolean;
+    principal?: AuthPrincipal;
+    user?: AuthConfig['user'];
+  };
+
+  if (!data.success) {
     return null;
   }
+
+  if (data.principal) {
+    return data.principal;
+  }
+
+  return data.user
+    ? { type: 'user', ...data.user }
+    : null;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { CLI_USER_AGENT } from '../version';
 import { error as showError, info as showInfo, success as showSuccess, cancelled, details, warn } from '../utils/core/ui';
 import pc from 'picocolors';
 import { getValidToken, getBaseUrl } from '../utils/auth/auth';
@@ -67,7 +68,7 @@ export async function unpublishSkill(slug: string, options: UnpublishOptions): P
         method: 'DELETE',
         headers: {
           'Authorization': `Bearer ${latestToken}`,
-          'User-Agent': 'skillscat-cli/0.1.0',
+          'User-Agent': CLI_USER_AGENT,
           'Origin': baseUrl,
         },
       }

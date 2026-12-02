@@ -1,5 +1,6 @@
 import pc from 'picocolors';
 import { setToken, setTokens, isAuthenticated, getPrincipal, getValidToken, getRegistryAuthUrl, getClientInfo, generateRandomState, generateCodeVerifier, computeCodeChallenge, initAuthSession, exchangeCodeForTokens, validateAccessToken } from '../utils/auth/auth';
+import { openUrlInBrowser } from '../utils/core/browser';
 import { startCallbackServer } from '../utils/auth/callback-server';
 import { cancelled as showCancelled, hint, spinner, success, error, info, warn } from '../utils/core/ui';
 
@@ -11,25 +12,20 @@ export async function login(options: LoginOptions): Promise<void> {
   const registryUrl = getRegistryAuthUrl();
 
   // If token is provided directly, use it
-  if (options.token) {
+  if (options.token !== undefined) {
+    if (!options.token.trim()) throw new Error('Provide a non-empty API token.');
     const sp = spinner('Validating token...');
     try {
       const principal = await validateAccessToken(options.token);
-      if (!principal) {
-        sp.stop(false);
-        error('Invalid token. Please check your token and try again.');
-        process.exit(1);
-      }
-
+      if (!principal) throw new Error('Invalid token. Please check your token and try again.');
       setToken(options.token, principal);
-      sp.stop(true);
-      success('Successfully logged in with API token.');
-      return;
-    } catch {
+    } catch (err) {
       sp.stop(false);
-      error('Failed to validate token. Please check your internet connection.');
-      process.exit(1);
+      throw err;
     }
+    sp.stop(true);
+    success('Successfully logged in with API token.');
+    return;
   }
 
   // Check if already authenticated
@@ -44,7 +40,7 @@ export async function login(options: LoginOptions): Promise<void> {
   }
 
   // OAuth-style callback flow
-  let initSpinner = spinner('Starting authorization...');
+  const initSpinner = spinner('Starting authorization...');
 
   // Step 1: Generate state, PKCE verifier/challenge, and start local callback server
   const state = generateRandomState();
@@ -89,21 +85,8 @@ export async function login(options: LoginOptions): Promise<void> {
   hint('Authorize in Browser:', authUrl);
   console.log();
 
-  // Try to open browser without invoking a shell
-  const { execFile } = await import('child_process');
-  const platformName = process.platform;
-  const browserCommand = platformName === 'darwin'
-    ? { command: 'open', args: [authUrl] }
-    : platformName === 'win32'
-      ? { command: 'rundll32', args: ['url.dll,FileProtocolHandler', authUrl] }
-      : { command: 'xdg-open', args: [authUrl] };
-
-  execFile(browserCommand.command, browserCommand.args, (err) => {
-    if (!err) {
-      info('Browser opened automatically');
-    }
-  });
-
+  // The URL also works in headless sessions and when a browser launcher is unavailable.
+  void openUrlInBrowser(authUrl);
   const waitSpinner = spinner('Waiting for authorization... (Press Ctrl+C to cancel)');
   let exchangeSpinner: ReturnType<typeof spinner> | undefined;
 

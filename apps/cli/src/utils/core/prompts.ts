@@ -11,6 +11,7 @@ interface Selection {
   name: string;
   message: string;
   choices: Choice[];
+  nonInteractiveHint?: string;
 }
 
 export async function confirm(message: string, defaultValue = false): Promise<boolean> {
@@ -24,7 +25,7 @@ export async function confirmText(message: string, expected: string): Promise<bo
 
 async function select(options: Selection, multiple: boolean): Promise<string | string[]> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error('Interactive selection requires a terminal. Provide explicit options such as --yes, --skill/--agent, or --reason.');
+    throw new Error(`Interactive selection requires a terminal. ${options.nonInteractiveHint ?? 'Use --yes to accept install defaults, or select skills and agents with --skill and --agent.'}`);
   }
   try {
     const answer = await inquirer.prompt<Record<string, string | string[]>>([{

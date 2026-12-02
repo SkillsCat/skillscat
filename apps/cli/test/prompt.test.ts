@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mockInteractiveTerminal } from './helpers/output';
 
 const state = vi.hoisted(() => ({ eof: false, cancel: false }));
 vi.mock('node:readline', () => ({
@@ -16,6 +17,7 @@ vi.mock('node:readline', () => ({
 import { prompt, PromptCancelledError } from '../src/utils/core/ui';
 
 describe('confirmation input', () => {
+  beforeEach(mockInteractiveTerminal);
   afterEach(() => { state.eof = false; state.cancel = false; });
   it('recognizes Ctrl+C as cancellation', async () => {
     state.cancel = true;

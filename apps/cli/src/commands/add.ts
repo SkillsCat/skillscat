@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import pc from 'picocolors';
 import { parseSource } from '../utils/source/source';
 import {
@@ -10,34 +10,31 @@ import {
 } from '../utils/source/git';
 import {
   fetchSkill,
-  fetchSkillFiles,
-  fetchSkillsByRepo,
+  fetchInstallBundle,
   RegistryRequestError,
   type RegistryRepoSkillSummary,
 } from '../utils/api/registry';
 import { submitRepoForIndexingInBackground } from '../utils/api/background-submit';
 import {
-  AGENTS,
-  detectPreferredAgents,
+  assertNotAgentBase,
   FALLBACK_AGENT_ID,
   getAgentBasePath,
-  getAgentById,
-  getAgentsByIds,
   getSkillPath,
-  type Agent,
 } from '../utils/agents/agents';
 import { recordInstallation } from '../utils/storage/db';
 import { trackInstallation } from '../utils/api/tracking';
-import { cancelled, dataTable, hint, success, error, warn, info, spinner } from '../utils/core/ui';
-import { confirm, selectOne } from '../utils/core/prompts';
-import { cacheSkill, calculateContentHash, getCachedSkill } from '../utils/storage/cache';
+import { cancelled, dataTable, hint, quoteShellArgument, success, error, warn, info, spinner } from '../utils/core/ui';
+import { confirm, selectMany } from '../utils/core/prompts';
+import { chooseInstallAgents, resolveAgentIds } from '../utils/agents/select';
+import { getPublishedRepoSkills, inspectRepository, normalizeSkillPath, skillNameOrPathMatches } from '../utils/source/inspection';
+import { cacheSkill, calculateContentHash } from '../utils/storage/cache';
 import { verboseLog } from '../utils/core/verbose';
 import { isDefaultRegistry } from '../utils/config/config';
 import type { SkillRegistryItem } from '../utils/api/registry';
 import type { SkillInfo, RepoSource } from '../utils/source/source';
 import { isLocalSource } from '../utils/source/local';
 import { installLocal } from './install-local';
-import { assertSkillFilesSafe, companionFilesAreUpToDate, normalizeCompanionRelativePath, syncCompanionFiles } from '../utils/storage/skill-files';
+import { assertSkillFilesSafe, companionFilesAreUpToDate, hasInstallationFiles, writeSkillBundle } from '../utils/storage/skill-files';
 
 export { assertSkillFilesSafe, companionFilesAreUpToDate, syncCompanionFiles } from '../utils/storage/skill-files';
 
@@ -80,7 +77,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     await installLocal(source, options);
     return;
   }
-  const explicitRepoInstall = options.repo === true || options.list === true;
+  const explicitRepoInstall = options.repo === true;
   const repoSource = parseSource(source);
   if (!repoSource) {
     error('Invalid source. Supported formats:');
@@ -101,14 +98,14 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     requestedSkillNames.push(repoSource.skillNameHint);
   }
 
-  const globalAgentIds = options.globalAgent?.filter((id) => id.trim()) ?? [];
+  const globalAgentIds = options.globalAgent ?? [];
   const requestedAgentIds = [
-    ...(options.agent?.filter((id) => id.trim()) ?? []),
+    ...(options.agent ?? []),
     ...globalAgentIds,
   ];
   const isGlobal = (options.global ?? false) || globalAgentIds.length > 0;
   const explicitTargetAgents = requestedAgentIds.length > 0
-    ? resolveAgentsOrExit(requestedAgentIds)
+    ? resolveAgentIds(requestedAgentIds)
     : null;
 
   const sourceLabel = `${repoSource.owner}/${repoSource.repo}`;
@@ -120,16 +117,26 @@ export async function add(source: string, options: AddOptions): Promise<void> {
 
   info(`Fetching skills from ${pc.cyan(sourceLabel)}...`);
 
-  const cached = getCachedSkill(repoSource.owner, repoSource.repo, repoSource.path);
-  if (cached && !options.force) {
-    verboseLog('Found cached skill content');
-  }
-
   const discoverSpinner = spinner('Discovering skills');
   let resolvedSkills: ResolvedInstallSkill[] = [];
   let selectionMode: ResolveSelectionMode = 'default';
 
   try {
+    if (options.list) {
+      const skills = await inspectRepository(repoSource, requestedSkillNames, 'install');
+      discoverSpinner.stop(true);
+      if (!skills.length) {
+        warn('No skills found in this repository.');
+        process.exitCode = 1;
+        return;
+      }
+      dataTable(`Found ${skills.length} skill(s):`, ['Skill', 'Slug', 'Path', 'Description'],
+        skills.map((skill) => [skill.name, skill.slug || '—', skill.path || '.', skill.description]));
+      const slug = skills.find((skill) => skill.slug)?.slug;
+      if (slug) hint('Install a published skill:', formatAddCommand(slug, options, false));
+      else hint('Install from this repository:', formatAddCommand(source, options, true));
+      return;
+    }
     const resolution = await resolveInstallSkills({
       sourceInput: source,
       repoSource,
@@ -163,27 +170,18 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     process.exit(1);
   }
 
-  // List mode - just show skills and exit
-  if (options.list) {
-    dataTable(`Found ${resolvedSkills.length} skill(s):`, ['#', 'Skill', 'Path', 'Description'],
-      resolvedSkills.map(({ skill }, i) => [String(i + 1), skill.name, skill.path || '.', skill.description]));
-    hint('Install with:', formatAddCommand(source, options));
-    return;
-  }
-
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (selectionMode === 'install-all' && !options.yes && requestedSkillNames.length === 0) {
-    console.log();
-    if (explicitRepoInstall) {
-      info(`Treating ${pc.cyan(sourceLabel)} as a repository install.`);
-    } else {
-      info(`No published skill slug matched ${pc.cyan(sourceLabel)}.`);
-    }
-    showAvailableSkills(resolvedSkills, `Found ${resolvedSkills.length} published skill(s) in repository ${sourceLabel}:`);
-    console.log();
-
-    if (!await confirm(`Install all ${resolvedSkills.length} skill(s) from ${sourceLabel}?`)) {
-      cancelled('Installation cancelled.');
-      process.exit(0);
+    info(explicitRepoInstall
+      ? `Treating ${sourceLabel} as a repository install.`
+      : `No published skill slug matched ${sourceLabel}. Showing repository skills.`);
+    // Retain line-based confirmation for callers that provide answers on stdin.
+    if (!interactive) {
+      showAvailableSkills(resolvedSkills);
+      if (!await confirm(`Install all ${resolvedSkills.length} skill(s) from ${sourceLabel}?`)) {
+        cancelled('Installation cancelled.');
+        return;
+      }
     }
   }
 
@@ -200,34 +198,36 @@ export async function add(source: string, options: AddOptions): Promise<void> {
       showAvailableSkills(resolvedSkills);
       process.exit(1);
     }
-  } else if (selectionMode !== 'install-all' && !options.yes && resolvedSkills.length > 1) {
-    selectedEntries = [await selectSingleSkillInteractive(resolvedSkills)];
+  } else if (!options.yes && resolvedSkills.length > 1 && (interactive || selectionMode !== 'install-all')) {
+    const answer = await selectMany({
+      name: 'skills', message: 'Choose skills to install',
+      choices: resolvedSkills.map(({ skill, registrySlug }, index) => ({
+        name: `${skill.name} (${registrySlug || skill.path})`, value: String(index),
+      })),
+    });
+    selectedEntries = resolvedSkills.filter((_, index) => answer.includes(String(index)));
+    if (!selectedEntries.length) { cancelled('Installation cancelled.'); return; }
   }
 
-  // Detect or select agents
-  let targetAgents: Agent[];
-  let usedFallbackAgent = false;
-
-  if (explicitTargetAgents) {
-    targetAgents = explicitTargetAgents;
-  } else {
-    targetAgents = detectPreferredAgents(isGlobal);
-    usedFallbackAgent = targetAgents.length === 1 && targetAgents[0]?.id === FALLBACK_AGENT_ID;
-
-    if (usedFallbackAgent) {
-      warn('No agent-specific directory detected. Installing to .agents.');
-    }
-  }
+  const targetAgents = explicitTargetAgents ?? await chooseInstallAgents(isGlobal, interactive && !options.yes);
+  if (!targetAgents.length) { cancelled('Installation cancelled.'); return; }
+  const usedFallbackAgent = !explicitTargetAgents && targetAgents.length === 1 && targetAgents[0].id === FALLBACK_AGENT_ID;
+  if (usedFallbackAgent) info('Using the shared .agents directory.');
 
   const locationLabel = isGlobal ? 'global' : 'project';
-  const destinationNames = new Set<string>();
+  const destinationNames = new Map<string, ResolvedInstallSkill>();
   for (const entry of selectedEntries) {
-    const destination = getSkillPath(targetAgents[0], entry.skill.name, isGlobal).toLowerCase();
-    if (destinationNames.has(destination)) {
-      error(`Multiple skills resolve to the same installation directory: ${entry.skill.name}. Install a specific slug or path.`);
-      process.exit(1);
+    for (const agent of targetAgents) {
+      const path = getSkillPath(agent, entry.skill.name, isGlobal);
+      assertNotAgentBase(path, isGlobal);
+      const key = path.toLowerCase();
+      const previous = destinationNames.get(key);
+      if (previous && previous !== entry) {
+        error(`Multiple skills resolve to the same installation directory: ${entry.skill.name}. Install a specific slug or path.`);
+        process.exit(1);
+      }
+      destinationNames.set(key, entry);
     }
-    destinationNames.add(destination);
   }
 
   dataTable(`Installing ${selectedEntries.length} skill(s) to ${targetAgents.length} agent(s) (${locationLabel}):`,
@@ -253,54 +253,54 @@ export async function add(source: string, options: AddOptions): Promise<void> {
   }
 
   let installed = 0;
-  let skipped = 0;
+  let unchanged = 0;
+  let kept = 0;
   let installFailures = 0;
   let wroteGitDiscoveredSkill = false;
 
   for (const entry of selectedEntries) {
     const { skill } = entry;
     const activeAgentIds = new Set<string>();
+    let wroteSkill = false;
+    if (entry.companionFilesHydrationFailed) {
+      warn(`${skill.name}: Companion files could not be retrieved. Existing companion files will be kept.`);
+    }
 
     try {
       for (const agent of targetAgents) {
         const skillDir = getSkillPath(agent, skill.name, isGlobal);
         const skillFile = join(skillDir, 'SKILL.md');
+        let needsOverwrite = false;
         try {
           assertSkillFilesSafe(skillDir, skill);
+          if (!options.force && existsSync(skillFile) && readFileSync(skillFile, 'utf-8') === skill.content
+            && companionFilesAreUpToDate(skillDir, skill, { skipValidation: entry.companionFilesHydrationFailed === true })) {
+            unchanged++;
+            activeAgentIds.add(agent.id);
+            continue;
+          }
+          needsOverwrite = !options.force && hasInstallationFiles(skillDir);
         } catch (err) {
           error(`Failed to install ${skill.name} to ${agent.name}: ${err instanceof Error ? err.message : 'Unknown error'}`);
           installFailures += 1;
           continue;
         }
-        const existedBefore = existsSync(skillFile);
-
-        if (existedBefore && !options.force) {
-          const existingContent = readFileSync(skillFile, 'utf-8');
-          if (
-            existingContent === skill.content
-            && companionFilesAreUpToDate(skillDir, skill, { skipValidation: entry.companionFilesHydrationFailed === true })
-          ) {
-            skipped++;
-            activeAgentIds.add(agent.id);
+        if (needsOverwrite) {
+          if (options.yes) {
+            warn(`${skill.name} already exists for ${agent.name}; use --force to overwrite.`);
+            kept++;
             continue;
           }
-
-          if (!options.yes) {
-            warn(`${skill.name} already exists for ${agent.name}`);
-            if (!await confirm('Overwrite?')) {
-              skipped++;
-              continue;
-            }
+          if (!await confirm(`Overwrite ${skill.name} for ${agent.name}?`)) {
+            kept++;
+            continue;
           }
         }
 
         try {
-          mkdirSync(dirname(skillFile), { recursive: true });
-          writeFileSync(skillFile, skill.content, 'utf-8');
-          if (!entry.companionFilesHydrationFailed) {
-            syncCompanionFiles(skillDir, skill);
-          }
+          writeSkillBundle(skillDir, skill, { keepCompanions: entry.companionFilesHydrationFailed });
           installed++;
+          wroteSkill = true;
           activeAgentIds.add(agent.id);
 
           if (entry.updateStrategy === 'git') {
@@ -342,7 +342,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
           installRoot: isGlobal ? undefined : process.cwd(),
         });
 
-        trackInstallation(entry.trackingSlug).catch(() => {});
+        if (wroteSkill) void trackInstallation(entry.trackingSlug);
       }
     }
   }
@@ -360,18 +360,17 @@ export async function add(source: string, options: AddOptions): Promise<void> {
   console.log();
 
   if (installed > 0) {
-    success(`Installed ${installed} skill(s) successfully!`);
+    success(`Installed ${installed} agent installation(s).`);
   }
 
-  if (skipped > 0) {
-    info(`Skipped ${skipped} skill(s) (already up to date)`);
-  }
+  if (unchanged) info(`Skipped ${unchanged} up-to-date agent installation(s).`);
+  if (kept) info(`Kept ${kept} existing agent installation(s).`);
 
   if (installFailures > 0) {
     warn(`${installFailures} agent installation(s) could not be written.`);
   }
 
-  if (installed > 0 || skipped > 0) {
+  if (installed > 0 || unchanged > 0) {
     console.log();
     info('Restart your agent or start a new session to use these skills.');
     if (usedFallbackAgent) {
@@ -415,53 +414,28 @@ async function resolveInstallSkills({
   if (canShortCircuitExactSlug) {
     const registrySlugSkill = await fetchSkill(sourceInput).catch((err) => {
       if (isRegistryAccessError(err)) throw err;
-      verboseLog(`Registry slug lookup failed: ${err instanceof Error ? err.message : 'unknown'}`);
-      return null;
+      throw new Error(`Could not check the published slug: ${err instanceof Error ? err.message : 'Registry unavailable'}. Retry, or use --repo if you meant a repository.`);
     });
 
     if (registrySlugSkill?.content) {
       return {
-        resolved: [toRegistryResolvedSkill(registrySlugSkill, sourceInput, repoSource)],
+        resolved: [toRegistryResolvedSkill(registrySlugSkill, sourceInput)],
         selectionMode,
       };
     }
   }
 
   if (needsRegistryFirst) {
-    try {
-      const registryRepo = await fetchSkillsByRepo(repoSource.owner, repoSource.repo, {
-        path: normalizeSkillPath(repoSource.path),
-      });
-
-      if (registryRepo.skills.length > 0) {
-        registryRepoMatchesFound = true;
-
-        let summaries = registryRepo.skills;
-        if (repoSource.path) {
-          const normalizedPath = normalizeSkillPath(repoSource.path);
-          summaries = summaries.filter((item) => normalizeSkillPath(item.skillPath) === normalizedPath);
-        }
-
-        let selectedSummaries = summaries;
-        if (requestedNamesLower.size > 0) {
-          selectedSummaries = summaries.filter((item) =>
-            skillMatchesRequestedName(item.name, item.skillPath, requestedNamesLower)
-          );
-        } else if (preferRepoSelection) {
-          selectionMode = 'install-all';
-        }
-
-        if (selectedSummaries.length > 0) {
-          const registryFetch = await fetchRegistryResolvedSkills(selectedSummaries, sourceInput, repoSource);
-          resolved.push(...registryFetch.resolved);
-          registrySummariesNeedingGitBackfill = registryFetch.missingSummaries;
-        }
-      }
-    } catch (err) {
-      if (!explicitRepoInstall && isRegistryAccessError(err)) {
-        throw err;
-      }
-      verboseLog(`Registry repo lookup failed: ${err instanceof Error ? err.message : 'unknown'}`);
+    const summaries = await getPublishedRepoSkills(repoSource);
+    if (summaries.length > 0) {
+      registryRepoMatchesFound = true;
+      const selectedSummaries = requestedNamesLower.size
+        ? summaries.filter((item) => skillMatchesRequestedName(item.name, item.skillPath, requestedNamesLower))
+        : summaries;
+      if (!requestedNamesLower.size && preferRepoSelection) selectionMode = 'install-all';
+      const registryFetch = await fetchRegistryResolvedSkills(selectedSummaries);
+      resolved.push(...registryFetch.resolved);
+      registrySummariesNeedingGitBackfill = registryFetch.missingSummaries;
     }
   }
 
@@ -484,7 +458,12 @@ async function resolveInstallSkills({
   if (shouldRunGitDiscovery) {
     try {
       const gitSkills = await discoverSkills(repoSource, { githubSnapshot });
-      let gitResolved = gitSkills.map((skill) => toGitResolvedSkill(skill, repoSource));
+      const backfillSlugs = new Map(registrySummariesNeedingGitBackfill.map((summary) => [getRegistrySummaryIdentityKey(summary), summary.slug]));
+      let gitResolved = gitSkills.map((skill) => {
+        const entry = toGitResolvedSkill(skill, repoSource);
+        const slug = backfillSlugs.get(getResolvedSkillIdentityKey(entry));
+        return slug ? { ...entry, registrySlug: slug, trackingSlug: slug } : entry;
+      });
 
       if (missingRequestedNames.length > 0) {
         const missingLower = new Set(missingRequestedNames.map((name) => name.toLowerCase()));
@@ -496,8 +475,7 @@ async function resolveInstallSkills({
           skillMatchesRequestedName(entry.skill.name, entry.skill.path, requestedNamesLower)
         );
       } else if (registrySummariesNeedingGitBackfill.length > 0) {
-        const backfillKeys = new Set(registrySummariesNeedingGitBackfill.map((summary) => getRegistrySummaryIdentityKey(summary)));
-        gitResolved = gitResolved.filter((entry) => backfillKeys.has(getResolvedSkillIdentityKey(entry)));
+        gitResolved = gitResolved.filter((entry) => backfillSlugs.has(getResolvedSkillIdentityKey(entry)));
       }
 
       resolved = mergeResolvedSkills(resolved, gitResolved);
@@ -507,13 +485,13 @@ async function resolveInstallSkills({
       }
 
       // Fallback: preserve existing behavior for registry slugs or private skills.
-      if (!explicitRepoInstall && resolved.length === 0 && !gitDiscoveryRanFailedDueToEmptyPath(err)) {
+      if (!explicitRepoInstall && !canShortCircuitExactSlug && resolved.length === 0 && isBareRegistrySlugInput(sourceInput, repoSource)) {
         const registrySkill = await fetchSkill(sourceInput).catch((registryError) => {
           if (isRegistryAccessError(registryError)) throw registryError;
           return null;
         });
         if (registrySkill?.content) {
-          resolved.push(toRegistryResolvedSkill(registrySkill, sourceInput, repoSource));
+          resolved.push(toRegistryResolvedSkill(registrySkill, sourceInput));
           return {
             resolved: mergeResolvedSkills([], resolved),
             selectionMode,
@@ -549,9 +527,7 @@ async function resolveInstallSkills({
 }
 
 async function fetchRegistryResolvedSkills(
-  summaries: RegistryRepoSkillSummary[],
-  sourceInput: string,
-  repoSource: RepoSource
+  summaries: RegistryRepoSkillSummary[]
 ): Promise<{
   resolved: ResolvedInstallSkill[];
   missingSummaries: RegistryRepoSkillSummary[];
@@ -563,23 +539,18 @@ async function fetchRegistryResolvedSkills(
     if (!summary.slug) continue;
     try {
       const full = await fetchSkill(summary.slug);
-      if (!full?.content) {
-        missingSummaries.push(summary);
-        continue;
-      }
+      if (!full?.content) throw new Error('Registry returned no skill document.');
       const exact = {
         ...full,
         slug: full.slug || summary.slug,
         skillPath: full.skillPath ?? summary.skillPath,
         repo: full.repo || summary.repo,
         githubUrl: full.githubUrl || summary.githubUrl || '',
+        visibility: full.visibility ?? summary.visibility,
       };
-      resolved.push(toRegistryResolvedSkill(exact, summary.slug, {
-        ...repoSource,
-        path: normalizeSkillPath(summary.skillPath) || repoSource.path,
-      }));
+      resolved.push(toRegistryResolvedSkill(exact, summary.slug));
     } catch (err) {
-      if (isRegistryAccessError(err)) throw err;
+      if (isRegistryAccessError(err) || summary.visibility === 'private' || summary.visibility === 'unlisted') throw err;
       verboseLog(`Failed to fetch registry skill ${summary.slug}: ${err instanceof Error ? err.message : 'unknown'}`);
       missingSummaries.push(summary);
     }
@@ -589,22 +560,6 @@ async function fetchRegistryResolvedSkills(
     resolved,
     missingSummaries,
   };
-}
-
-/**
- * Match a requested skill name (from `--skill` or an aggregator URL hint) against
- * a skill's frontmatter name or the last segment of its in-repo path. skills.sh
- * URLs identify skills by directory name, which may differ from the display name.
- */
-function skillNameOrPathMatches(name: string, skillPath: string | undefined, requestedNameLower: string): boolean {
-  if (name.toLowerCase() === requestedNameLower) {
-    return true;
-  }
-  const normalizedPath = normalizeSkillPath(skillPath);
-  if (!normalizedPath) {
-    return false;
-  }
-  return normalizedPath.split('/').pop()!.toLowerCase() === requestedNameLower;
 }
 
 function skillMatchesRequestedName(name: string, skillPath: string | undefined, requestedNamesLower: Set<string>): boolean {
@@ -656,8 +611,12 @@ function toGitResolvedSkill(skill: SkillInfo, repoSource: RepoSource): ResolvedI
   };
 }
 
-function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string, fallbackSource: RepoSource): ResolvedInstallSkill {
-  const parsedGitSource = getSourceFromRegistrySkill(skill) ?? fallbackSource;
+function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string): ResolvedInstallSkill {
+  // Uploaded skills can expose owner/repo display fields derived from the slug.
+  // Only a published repository URL identifies a source for a public fallback.
+  const parsedGitSource = skill.githubUrl && skill.visibility !== 'private' && skill.visibility !== 'unlisted'
+    ? parseSource(skill.githubUrl) ?? undefined
+    : undefined;
   const registrySlug = getRegistrySlug(skill, fallbackInput);
   const normalizedSkillPath = normalizeSkillPath(skill.skillPath);
   const skillPath = toSkillFilePath(normalizedSkillPath);
@@ -680,30 +639,6 @@ function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string
   };
 }
 
-async function selectSingleSkillInteractive(entries: ResolvedInstallSkill[]): Promise<ResolvedInstallSkill> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    error('Multiple skills found but no interactive terminal is available.');
-    console.log(pc.dim('Use `--yes` to install all skills, or `-s <name>` to choose a specific skill.'));
-    process.exit(1);
-  }
-
-  const answer = await selectOne({
-    name: 'skillKey',
-    message: 'Choose a skill to install',
-    choices: entries.map((entry, index) => ({
-      name: `${index + 1}. ${entry.skill.name} (${entry.skill.path || '.'})${entry.skill.description ? ` - ${entry.skill.description}` : ''}`,
-      value: String(index),
-    })),
-  });
-
-  const selected = answer === undefined ? undefined : entries[Number.parseInt(answer, 10)];
-  if (!selected) {
-    error('No skill selected.');
-    process.exit(1);
-  }
-  return selected;
-}
-
 function showAvailableSkills(entries: ResolvedInstallSkill[], title = 'Available skills:'): void {
   dataTable(title, ['#', 'Skill', 'Path', 'Description'],
     entries.map(({ skill }, i) => [String(i + 1), skill.name, skill.path || '.', skill.description]));
@@ -721,9 +656,7 @@ async function hydrateCompanionFilesForInstall(
     }
 
     const installSource = entry.installSource;
-    if (!installSource) {
-      continue;
-    }
+    if (!installSource) throw new Error(`Registry bundle unavailable for ${entry.registrySlug}. Retry the installation.`);
 
     try {
       entry.skill.companionFiles = await fetchSkillCompanionFilesWithOptions(
@@ -745,29 +678,13 @@ async function hydrateCompanionFilesFromRegistryBundle(entry: ResolvedInstallSki
   }
 
   try {
-    const bundle = await fetchSkillFiles(entry.registrySlug);
-    if (!bundle || bundle.files.length === 0) {
-      return false;
+    const bundle = await fetchInstallBundle(entry.registrySlug);
+    if (!bundle) return false;
+    if (bundle.definition !== undefined) {
+      entry.skill.content = bundle.definition;
+      entry.skill.contentHash = calculateContentHash(bundle.definition);
     }
-
-    const companionFiles: NonNullable<SkillInfo['companionFiles']> = [];
-    for (const file of bundle.files) {
-      const normalizedPath = normalizeCompanionRelativePath(file.path);
-      if (!normalizedPath) continue;
-
-      if (normalizedPath.toLowerCase() === 'skill.md') {
-        entry.skill.content = file.content;
-        entry.skill.contentHash = calculateContentHash(file.content);
-        continue;
-      }
-
-      companionFiles.push({
-        path: normalizedPath,
-        content: Buffer.from(file.content, 'utf-8'),
-      });
-    }
-
-    entry.skill.companionFiles = companionFiles;
+    entry.skill.companionFiles = bundle.companions;
     entry.companionFilesHydrationFailed = false;
     return true;
   } catch (err) {
@@ -779,22 +696,16 @@ async function hydrateCompanionFilesFromRegistryBundle(entry: ResolvedInstallSki
   }
 }
 
-function normalizeSkillPath(path?: string): string {
-  if (!path) return '';
-  const normalized = path.replace(/^\/+|\/+$/g, '');
-  if (!normalized) return '';
-  return normalized.replace(/(?:^|\/)SKILL\.md$/i, '');
-}
-
 function formatSkillPathHint(path?: string): string {
   const normalized = normalizeSkillPath(path);
   return normalized ? ` (${normalized})` : '';
 }
 
-function formatAddCommand(source: string, options: AddOptions): string {
-  const parts = ['npx skillscat add', source];
-  if (options.repo) {
+function formatAddCommand(source: string, options: AddOptions, repo: boolean): string {
+  const parts = ['npx', 'skillscat', 'add', source];
+  if (repo) {
     parts.push('--repo');
+    if (options.skill?.length) parts.push('--skill', ...options.skill);
   }
   if (options.globalAgent && options.globalAgent.length > 0) {
     parts.push('--global-agent', ...options.globalAgent);
@@ -804,29 +715,7 @@ function formatAddCommand(source: string, options: AddOptions): string {
   if (options.agent && options.agent.length > 0) {
     parts.push('--agent', ...options.agent);
   }
-  return parts.join(' ');
-}
-
-function resolveAgentsOrExit(ids: string[]): Agent[] {
-  const invalidIds = ids.filter((id) => !getAgentById(id));
-  if (invalidIds.length > 0) {
-    error(`Invalid agent(s): ${invalidIds.join(', ')}`);
-    dataTable('Available agents:', ['ID', 'Agent', 'Aliases'],
-      AGENTS.map((agent) => [agent.id, agent.name, agent.aliases?.join(', ') || '(none)']));
-    process.exit(1);
-  }
-
-  const agents = getAgentsByIds(ids);
-  const deduped: Agent[] = [];
-  const seen = new Set<string>();
-  for (const agent of agents) {
-    if (seen.has(agent.id)) {
-      continue;
-    }
-    seen.add(agent.id);
-    deduped.push(agent);
-  }
-  return deduped;
+  return parts.map((part) => quoteShellArgument(part)).join(' ');
 }
 
 function toSkillFilePath(path?: string): string {
@@ -853,31 +742,6 @@ function isBareRegistrySlugInput(sourceInput: string, repoSource: RepoSource): b
     && !normalized.startsWith('git@')
     && /^[^\s/]+\/[^\s/]+(?:\/[^\s/]+)*$/.test(normalized)
   );
-}
-
-function gitDiscoveryRanFailedDueToEmptyPath(_err: unknown): boolean {
-  // Placeholder for future error-specific handling; currently unused but keeps fallback intent explicit.
-  return false;
-}
-
-function getSourceFromRegistrySkill(skill: SkillRegistryItem): RepoSource | null {
-  if (skill.githubUrl) {
-    const source = parseSource(skill.githubUrl);
-    if (source) {
-      return source;
-    }
-  }
-
-  if (skill.owner && skill.repo) {
-    return {
-      platform: 'github',
-      owner: skill.owner,
-      repo: skill.repo,
-      path: normalizeSkillPath(skill.skillPath) || undefined,
-    };
-  }
-
-  return null;
 }
 
 function getRegistrySlug(skill: SkillRegistryItem, fallback: string): string {

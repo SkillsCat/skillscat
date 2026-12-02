@@ -1,4 +1,5 @@
-import { error as showError, info as showInfo, success as showSuccess, warn as showWarning, cancelled, details, hint, warn, PromptCancelledError } from '../utils/core/ui';
+import { CLI_USER_AGENT } from '../version';
+import { error as showError, info as showInfo, success as showSuccess, warn as showWarning, cancelled, details, hint, quoteShellArgument, warn, PromptCancelledError, PromptInputClosedError } from '../utils/core/ui';
 import pc from 'picocolors';
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
@@ -191,7 +192,7 @@ async function getPreview(files: PublishFile[], token: string, org?: string, nam
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${token}`,
-        'User-Agent': 'skillscat-cli/0.1.0',
+        'User-Agent': CLI_USER_AGENT,
         'Origin': baseUrl,
       },
       body: JSON.stringify({
@@ -209,7 +210,7 @@ async function getPreview(files: PublishFile[], token: string, org?: string, nam
     const failure = await response.json().catch(() => ({})) as PreviewResponse;
     return { success: false, error: failure.error || failure.message || `Preview request failed (HTTP ${response.status}).` };
   }
-  return response.json() as Promise<PreviewResponse>;
+  return response.json().catch(() => ({ success: false, error: 'Invalid response from the preview API.' })) as Promise<PreviewResponse>;
 }
 
 export async function publish(skillPath: string, options: PublishOptions): Promise<void> {
@@ -283,7 +284,7 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
 
     // Show preview box
     details('Skill Preview', [
-      ['Name', preview.name], ['Slug', preview.slug], ['Description', preview.description || '(none)'],
+      ['Name', preview.name], ['Slug', preview.slug], ['Description', options.description?.trim() || preview.description || '(none)'],
       ['Categories', preview.categories.length ? preview.categories.join(', ') : '(auto-classified)'],
       ['Visibility', visibility],
     ]);
@@ -341,16 +342,16 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${uploadToken}`,
-        'User-Agent': 'skillscat-cli/0.1.0',
+        'User-Agent': CLI_USER_AGENT,
         'Origin': baseUrl,
       },
       body: formData,
     });
 
-    const result = await response.json() as UploadResponse;
+    const result = await response.json().catch(() => ({})) as UploadResponse;
 
     if (!response.ok || !result.success) {
-      showError(`Failed to publish: ${result.error || result.message || 'Unknown error'}`);
+      showError(`Failed to publish: ${result.error || result.message || `Unexpected response (HTTP ${response.status})`}`);
       fail();
     }
 
@@ -358,9 +359,9 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
     const fields: Array<[string, string]> = [['Slug', result.slug || preview.slug], ['Visibility', visibility]];
     if (result.categories?.length) fields.push(['Categories', result.categories.join(', ')]);
     details('Published skill', fields);
-    hint('To install this skill:', `npx skillscat add ${result.slug || preview.slug}`);
+    hint('To install this skill:', `npx skillscat add ${quoteShellArgument(result.slug || preview.slug)}`);
   } catch (error) {
-    if (error instanceof PublishError || error instanceof PromptCancelledError) throw error;
+    if (error instanceof PublishError || error instanceof PromptCancelledError || error instanceof PromptInputClosedError) throw error;
     showError('Failed to connect to registry.');
     if (error instanceof Error) {
       console.error(pc.dim(error.message));

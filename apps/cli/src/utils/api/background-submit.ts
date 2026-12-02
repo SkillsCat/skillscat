@@ -1,8 +1,8 @@
+import { CLI_USER_AGENT } from '../../version';
 import { getBaseUrl } from '../auth/auth';
 import { fetchWithTimeout, getBackgroundRequestTimeoutMs } from '../core/fetch';
 import type { RepoSource } from '../source/source';
 
-const CLI_USER_AGENT = 'skillscat-cli/0.1.0';
 const BACKGROUND_SUBMIT_ENV = 'SKILLSCAT_BACKGROUND_SUBMIT';
 const BACKGROUND_SUBMIT_DISABLE_ENV = 'SKILLSCAT_DISABLE_BACKGROUND_SUBMIT';
 

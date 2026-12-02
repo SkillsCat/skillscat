@@ -31,11 +31,18 @@ describe('CLI review regressions', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const result = await runCommand(() => add('owner/repo', { list: true }));
+    expect(result.exitCode).toBeNull();
     expect(result.stdout).toContain('Found 2 skill(s)');
     expect(fetchMock.mock.calls.some(([url]) => String(url) === `${registry}/skill/owner/repo`)).toBe(false);
   });
 
-  it('keeps failed companion refreshes retryable and reports an incomplete update', async () => {
+  it.each([
+    ['server error', 503, {}],
+    ['missing bundle', 404, {}],
+    ['missing file list', 200, {}],
+    ['empty bundle', 200, { files: [] }],
+    ['incomplete file entry', 200, { files: [{ path: 'guide.md' }] }],
+  ] as const)('keeps updates retryable after a %s', async (_scenario, status, payload) => {
     const root = join(process.cwd(), '.agents', 'demo');
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, 'SKILL.md'), v1);
@@ -43,7 +50,7 @@ describe('CLI review regressions', () => {
     recordInstallation({ name: 'demo', description: '', agents: ['agents'], global: false,
       installedAt: 1, installRoot: process.cwd(), registrySlug: 'owner/demo', path: 'SKILL.md', contentHash: previousHash });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/files')) return Response.json({}, { status: 503 });
+      if (String(input).endsWith('/files')) return Response.json(payload, { status });
       return Response.json({ name: 'demo', owner: 'owner', content: v2 });
     }));
     const result = await runCommand(() => update('demo', {}));

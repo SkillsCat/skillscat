@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { getInstalledDbPath, ensureConfigDir } from '../config/config';
 import type { RepoSource } from '../source/source';
-import { getAgentById, getSkillPath } from '../agents/agents';
+import { getAgentBasePath, getAgentById, getSkillPath } from '../agents/agents';
 
 export type UpdateStrategy = 'git' | 'registry' | 'local';
+export type InstallationScope = 'project' | 'global';
 
 export interface InstalledSkill {
   name: string;
@@ -179,11 +180,19 @@ function saveDbIfChanged(db: InstalledSkillsDb, changed: boolean): InstalledSkil
   return db;
 }
 
-function reconcileInstallations(db: InstalledSkillsDb): InstalledSkillsDb {
+function matchesScope(skill: InstalledSkill, scope?: InstallationScope): boolean {
+  if (!scope) return true;
+  return scope === 'global' ? skill.global : !skill.global && skill.installRoot === process.cwd();
+}
+
+function reconcileInstallations(db: InstalledSkillsDb, scope?: InstallationScope): InstalledSkillsDb {
   let changed = false;
   const cwd = process.cwd();
 
   db.skills = db.skills.flatMap((skill) => {
+    if (!matchesScope(skill, scope) && !(scope === 'project' && !skill.global && !skill.installRoot)) {
+      return [skill];
+    }
     let reconciledSkill = skill;
 
     if (!reconciledSkill.global && !reconciledSkill.installRoot) {
@@ -241,12 +250,17 @@ function reconcileInstallations(db: InstalledSkillsDb): InstalledSkillsDb {
  * Record a skill installation
  */
 export function recordInstallation(skill: InstalledSkill): void {
-  const db = loadDb();
   const normalized = normalizeSkill(skill);
   if (!normalized) {
     return;
   }
 
+  const db = loadDb();
+  mergeInstallation(db, normalized);
+  saveDb(db);
+}
+
+function mergeInstallation(db: InstalledSkillsDb, normalized: InstalledSkill): void {
   const targetPaths = new Set(normalized.agents.flatMap((id) => {
     const agent = getAgentById(id);
     return agent ? [getSkillPath(agent, normalized.name, normalized.global, normalized.installRoot)] : [];
@@ -270,7 +284,6 @@ export function recordInstallation(skill: InstalledSkill): void {
   });
 
   db.skills.push(normalized);
-  saveDb(db);
 }
 
 /**
@@ -335,64 +348,53 @@ export function copyInstallationAgent(
   }
 
   const db = loadDb();
-  let updated = 0;
-  const sourceSkillDirs = options?.sourceSkillDirs ? new Set(options.sourceSkillDirs) : null;
   const sourceAgent = getAgentById(sourceAgentId);
+  const targetAgent = getAgentById(targetAgentId);
+  if (!sourceAgent || !targetAgent) return 0;
 
+  const unmatched = new Set(options?.sourceSkillDirs);
   const copies: InstalledSkill[] = [];
-  db.skills.forEach((skill) => {
-    if (options?.global !== undefined && skill.global !== options.global) {
-      return;
-    }
+  for (const skill of db.skills) {
+    if (options?.global !== undefined && skill.global !== options.global) continue;
+    const installRoot = skill.installRoot ?? options?.installRoot;
+    if (options?.installRoot && installRoot !== options.installRoot) continue;
 
-    if (!skill.agents.includes(sourceAgentId) || skill.agents.includes(targetAgentId)) {
-      return;
-    }
-
-    let installRoot = skill.installRoot;
-    if (options?.installRoot !== undefined) {
-      if (installRoot) {
-        if (installRoot !== options.installRoot) {
-          return;
-        }
-      } else if (
-        !skill.global &&
-        sourceAgent &&
-        existsSync(join(getSkillPath(sourceAgent, skill.name, false, options.installRoot), 'SKILL.md'))
-      ) {
-        installRoot = options.installRoot;
-      } else {
-        return;
-      }
-    }
-
-    if (sourceSkillDirs && sourceAgent) {
-      const sourceSkillDir = getSkillPath(sourceAgent, skill.name, skill.global, installRoot);
-      if (!sourceSkillDirs.has(sourceSkillDir)) {
-        return;
-      }
-    }
-
-    updated += 1;
-    copies.push({
-      ...skill,
-      installRoot,
-      agents: [targetAgentId],
+    const source = getSkillPath(sourceAgent, skill.name, skill.global, installRoot);
+    const isSource = skill.agents.some((id) => {
+      const agent = getAgentById(id);
+      return agent && getSkillPath(agent, skill.name, skill.global, installRoot) === source;
     });
-    return;
-  });
+    if (!isSource || (options?.sourceSkillDirs && !unmatched.has(source))) continue;
+    if (options?.installRoot && !skill.installRoot && !existsSync(join(source, 'SKILL.md'))) continue;
+    unmatched.delete(source);
+    if (!skill.agents.includes(targetAgent.id)) copies.push({ ...skill, installRoot, agents: [targetAgent.id] });
+  }
 
-  for (const copy of copies) recordInstallation(copy);
-
-  return updated;
+  // An untracked source copied over a tracked destination must remain untracked.
+  if (unmatched.size) {
+    const targetBase = getAgentBasePath(targetAgent, options?.global ?? false, options?.installRoot);
+    const overwritten = new Set([...unmatched].map((source) => join(targetBase, basename(source))));
+    db.skills = db.skills.flatMap((skill) => {
+      if (options?.global !== undefined && options.global !== skill.global) return [skill];
+      if (skill.installRoot && options?.installRoot && skill.installRoot !== options.installRoot) return [skill];
+      const agents = skill.agents.filter((id) => {
+        const agent = getAgentById(id);
+        return !agent || !overwritten.has(getSkillPath(agent, skill.name, skill.global, skill.installRoot));
+      });
+      return agents.length ? [{ ...skill, agents }] : [];
+    });
+  }
+  for (const copy of copies) mergeInstallation(db, copy);
+  if (copies.length || unmatched.size) saveDb(db);
+  return copies.length;
 }
 
 /**
  * Get all installed skills
  */
-export function getInstalledSkills(options: { reconcile?: boolean } = {}): InstalledSkill[] {
-  const db = options.reconcile === false ? loadDb() : reconcileInstallations(loadDb());
-  return db.skills;
+export function getInstalledSkills(options: { reconcile?: boolean; scope?: InstallationScope } = {}): InstalledSkill[] {
+  const db = options.reconcile === false ? loadDb() : reconcileInstallations(loadDb(), options.scope);
+  return db.skills.filter((skill) => matchesScope(skill, options.scope));
 }
 
 /**

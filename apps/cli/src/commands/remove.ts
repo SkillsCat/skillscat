@@ -1,6 +1,10 @@
-import { existsSync, rmSync } from 'node:fs';
-import { AGENTS, getAgentsByIds, getInvalidAgentIds, getSkillPath, type Agent } from '../utils/agents/agents';
-import { getInstalledSkills, removeInstallation } from '../utils/storage/db';
+import { rmSync } from 'node:fs';
+import { basename } from 'node:path';
+import { AGENTS, assertNotAgentBase } from '../utils/agents/agents';
+import { resolveAgentIds } from '../utils/agents/select';
+import { getInstalledSkills, type InstallationScope } from '../utils/storage/db';
+import { readInstalledDirectories, type InstalledDirectory } from '../utils/storage/inventory';
+import { assertSafeInstallationDirectory } from '../utils/storage/skill-files';
 import { success, error, warn, hint } from '../utils/core/ui';
 
 interface RemoveOptions {
@@ -8,77 +12,39 @@ interface RemoveOptions {
   agent?: string[];
 }
 
-export async function remove(skillName: string, options: RemoveOptions): Promise<void> {
-  // Reconcile tracked installs so manual deletions do not leave stale records behind.
-  getInstalledSkills();
+function findMatches(skills: InstalledDirectory[], identifier: string): InstalledDirectory[] {
+  const bySlug = skills.filter((skill) => skill.tracked?.registrySlug === identifier);
+  if (bySlug.length) return bySlug;
+  return skills.filter((skill) => [skill.name, skill.tracked?.name, basename(skill.path)].includes(identifier));
+}
 
-  // Determine which agents to check
-  let agents: Agent[];
-
-  if (options.agent && options.agent.length > 0) {
-    const invalidAgentIds = getInvalidAgentIds(options.agent);
-    if (invalidAgentIds.length > 0) {
-      error(`Invalid agent(s): ${invalidAgentIds.join(', ')}`);
-      process.exit(1);
+export async function remove(identifier: string, options: RemoveOptions): Promise<void> {
+  const agents = options.agent?.length ? resolveAgentIds(options.agent) : AGENTS;
+  const scope: InstallationScope = options.global ? 'global' : 'project';
+  const targets = findMatches(readInstalledDirectories(agents, scope), identifier);
+  if (!targets.length) {
+    warn(`Skill "${identifier}" not found in the selected ${scope} directories.`);
+    const otherScope = scope === 'global' ? 'project' : 'global';
+    if (findMatches(readInstalledDirectories(agents, otherScope), identifier).length) {
+      hint(`Found in the ${otherScope} directory. ${options.global ? 'Omit --global' : 'Use --global'} to remove it.`);
     }
-    agents = getAgentsByIds(options.agent);
-  } else {
-    agents = AGENTS;
-  }
-
-  const isGlobal = options.global ?? false;
-  let removed = 0;
-  let notFound = 0;
-  let removeFailures = 0;
-  const removedAgentIds: string[] = [];
-
-  for (const agent of agents) {
-    const skillDir = getSkillPath(agent, skillName, isGlobal);
-
-    if (!existsSync(skillDir)) {
-      notFound++;
-      continue;
-    }
-
-    try {
-      rmSync(skillDir, { recursive: true });
-      removed++;
-      removedAgentIds.push(agent.id);
-      success(`Removed ${skillName} from ${agent.name}`);
-    } catch (err) {
-      error(`Failed to remove from ${agent.name}: ${err instanceof Error ? err.message : 'Unknown error'}`);
-      removeFailures += 1;
-    }
-  }
-
-  if (removed > 0) {
-    removeInstallation(skillName, {
-      agents: removedAgentIds,
-      global: isGlobal,
-      installRoot: isGlobal ? undefined : process.cwd(),
-    });
-  }
-
-  if (removed === 0) {
-    if (notFound === agents.length) {
-      warn(`Skill "${skillName}" not found.`);
-
-      // Check if it exists in the other location
-      const otherLocation = !isGlobal;
-      for (const agent of agents) {
-        const otherDir = getSkillPath(agent, skillName, otherLocation);
-        if (existsSync(otherDir)) {
-          hint(`Found in ${otherLocation ? 'global' : 'project'} directory. ${otherLocation ? 'Use --global to remove it.' : 'Omit --global to remove it.'}`);
-          break;
-        }
-      }
-    }
-  } else {
-    console.log();
-    success(`Removed ${skillName} from ${removed} agent(s).`);
-  }
-
-  if (removeFailures > 0) {
     process.exit(1);
   }
+
+  let removed = 0;
+  for (const skill of targets) {
+    const agentNames = skill.agents.map((agent) => agent.name).join(', ');
+    try {
+      assertNotAgentBase(skill.path, scope === 'global');
+      assertSafeInstallationDirectory(skill.path);
+      rmSync(skill.path, { recursive: true });
+      success(`Removed ${skill.name} from ${agentNames}`);
+      removed++;
+    } catch (err) {
+      error(`Failed to remove from ${agentNames}: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    }
+  }
+  // Reconcile by actual remaining files, including agents that share the same directory.
+  if (removed) getInstalledSkills({ scope });
+  if (removed !== targets.length) process.exit(1);
 }

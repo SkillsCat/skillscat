@@ -1,9 +1,7 @@
 import { error as showError, success as showSuccess, details, hint } from '../utils/core/ui';
 import pc from 'picocolors';
-import { loadSettings, getSetting, setSetting, deleteSetting, getConfigDir, normalizeRegistryUrl, type Settings } from '../utils/config/config';
+import { DEFAULT_REGISTRY_URL, loadSettings, getRegistryUrl, setSetting, deleteSetting, getConfigDir, normalizeRegistryUrl, type Settings } from '../utils/config/config';
 import { verboseConfig, isVerbose } from '../utils/core/verbose';
-
-const DEFAULT_REGISTRY_URL = 'https://skills.cat/registry';
 
 const VALID_KEYS: (keyof Settings)[] = ['registry'];
 
@@ -46,17 +44,7 @@ export async function configGet(key: string, options: ConfigSetOptions = {}): Pr
     process.exit(1);
   }
 
-  const value = getSetting(key as keyof Settings);
-  if (value !== undefined) {
-    console.log(value);
-  } else {
-    // Show default value
-    if (key === 'registry') {
-      console.log(pc.dim(`(default) ${DEFAULT_REGISTRY_URL}`));
-    } else {
-      console.log(pc.dim('(not set)'));
-    }
-  }
+  console.log(getRegistryUrl());
 }
 
 export async function configList(options: ConfigSetOptions = {}): Promise<void> {

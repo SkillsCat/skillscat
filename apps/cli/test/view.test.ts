@@ -1,3 +1,4 @@
+import { CLI_VERSION } from '../src/version';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configureAuth, configureRegistry, createWorkspace, resetTestCacheDir, resetTestConfigDir } from './helpers/env';
 import { runCommand } from './helpers/output';
@@ -78,7 +79,7 @@ describe('view command', () => {
       expect(toUrlString(input)).toBe('http://localhost:3000/skills/demo/my-skill');
 
       const headers = init?.headers as Record<string, string> | undefined;
-      expect(headers?.['User-Agent']).toBe('skillscat-cli/0.1.0');
+      expect(headers?.['User-Agent']).toBe(`skillscat-cli/${CLI_VERSION}`);
       expect(headers?.Accept).toContain('text/html');
 
       return mockTextResponse('<!doctype html><html><body><h1>My Skill</h1></body></html>');

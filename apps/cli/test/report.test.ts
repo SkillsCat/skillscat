@@ -113,6 +113,16 @@ describe('report command', () => {
     expect(result.stderr).toContain('Authentication required.');
   });
 
+  it('rejects an invalid explicit reason without opening a selector or submitting a report', async () => {
+    const { report } = await import('../src/commands/report');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await runCommand(() => report('owner/demo', { reason: 'typo' }));
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('Invalid report reason');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('shows server-side errors from the report API', async () => {
     await configureAuth(TEST_TOKEN);
 

@@ -1,8 +1,8 @@
 import pc from 'picocolors';
 import { parseSource } from '../utils/source/source';
-import { discoverSkills } from '../utils/source/git';
+import { inspectRepository } from '../utils/source/inspection';
 import { AGENTS } from '../utils/agents/agents';
-import { dataTable, details, error, hint, spinner, warn } from '../utils/core/ui';
+import { dataTable, details, error, hint, quoteShellArgument, spinner, warn } from '../utils/core/ui';
 
 export async function info(source: string): Promise<void> {
   // Parse source
@@ -20,7 +20,7 @@ export async function info(source: string): Promise<void> {
 
   let skills;
   try {
-    skills = await discoverSkills(repoSource);
+    skills = await inspectRepository(repoSource, repoSource.skillNameHint ? [repoSource.skillNameHint] : [], 'source');
   } catch (err) {
     infoSpinner.stop(false);
     error(err instanceof Error ? err.message : 'Failed to fetch repository info');
@@ -49,10 +49,11 @@ export async function info(source: string): Promise<void> {
     return;
   }
 
-  dataTable(`Skills (${skills.length}):`, ['#', 'Skill', 'Path', 'Description'],
-    skills.map((skill, i) => [String(i + 1), skill.name, skill.path || '.', skill.description]));
-  hint('Install published skills by slug:', 'npx skillscat add <slug>');
-  hint('Use search or the web detail page to discover the exact published slug for this repository.');
+  dataTable(`Skills (${skills.length}):`, ['Skill', 'Slug', 'Path', 'Description'],
+    skills.map((skill) => [skill.name, skill.slug || '—', skill.path || '.', skill.description]));
+  const slug = skills.find((skill) => skill.slug)?.slug;
+  if (slug) hint('Install a published skill:', `npx skillscat add ${quoteShellArgument(slug)}`);
+  else hint('Install from this repository:', `npx skillscat add ${quoteShellArgument(source)} --repo`);
 
   // Show compatible agents
   details('Compatible agents', [['Agents', AGENTS.map(a => a.name).join(', ')]]);

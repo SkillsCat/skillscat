@@ -1,14 +1,15 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { AGENTS, getAgentsByIds, getInvalidAgentIds, getSkillPath, type Agent } from '../utils/agents/agents';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { assertNotAgentBase, getAgentBasePath, getAgentsByIds, getSkillPath, type Agent } from '../utils/agents/agents';
+import { resolveAgentIds } from '../utils/agents/select';
 import { getInstalledSkills, recordInstallation, type InstalledSkill } from '../utils/storage/db';
 import { fetchSkill as fetchGitSkill, fetchSkillCompanionFilesWithOptions } from '../utils/source/git';
 import {
   fetchSkill as fetchRegistrySkill,
-  fetchSkillFiles,
+  fetchInstallBundle,
   RegistryRequestError,
 } from '../utils/api/registry';
-import { assertSkillFilesSafe, companionFilesAreUpToDate, syncCompanionFiles, writeLocalSkillBundle } from '../utils/storage/skill-files';
+import { companionFilesAreUpToDate, writeSkillBundle } from '../utils/storage/skill-files';
 import { success, error, warn, info, spinner, hint, dataTable } from '../utils/core/ui';
 import { cacheSkill, calculateContentHash } from '../utils/storage/cache';
 import { verboseLog } from '../utils/core/verbose';
@@ -18,6 +19,8 @@ import { loadLocalSkill } from '../utils/source/local';
 interface UpdateOptions {
   agent?: string[];
   check?: boolean;
+  global?: boolean;
+  project?: boolean;
 }
 
 function getUpdateStrategy(skill: InstalledSkill): 'git' | 'registry' | 'local' {
@@ -37,28 +40,17 @@ function getRegistrySlug(skill: InstalledSkill): string | null {
   return null;
 }
 
-async function fetchRegistryCompanionFiles(slug: string): Promise<SkillCompanionFile[] | null> {
-  const bundle = await fetchSkillFiles(slug);
-  if (!bundle) return null;
-
-  return bundle.files
-    .filter((file) => file.path.toLowerCase() !== 'skill.md')
-    .map((file) => ({
-      path: file.path,
-      content: Buffer.from(file.content, 'utf-8'),
-    }));
-}
-
 async function fetchUpdatedCompanionFiles(
   strategy: 'git' | 'registry',
   skill: InstalledSkill,
   skillPath: string,
   registrySlug?: string
-): Promise<{ files: SkillCompanionFile[] | null; failed: boolean }> {
+): Promise<{ definition?: string; files: SkillCompanionFile[] | null; failed: boolean }> {
   try {
     if (strategy === 'registry') {
       if (!registrySlug) return { files: null, failed: true };
-      return { files: await fetchRegistryCompanionFiles(registrySlug), failed: false };
+      const bundle = await fetchInstallBundle(registrySlug);
+      return { definition: bundle?.definition, files: bundle?.companions ?? null, failed: !bundle };
     }
 
     if (!skill.source) return { files: null, failed: true };
@@ -129,50 +121,39 @@ function hasSelectedAgentContentChanges(
 }
 
 export async function update(skillName: string | undefined, options: UpdateOptions): Promise<void> {
-  const installedSkills = getInstalledSkills();
+  const requestedAgents = options.agent?.length ? resolveAgentIds(options.agent) : undefined;
+  const scope = options.global ? 'global' : options.project ? 'project' : undefined;
+  const installedSkills = getInstalledSkills({ scope });
+  // A legacy project record without a resolved root must never create a copy in an unrelated workspace.
+  const located = installedSkills.filter((skill) => skill.global || skill.installRoot);
+  if (located.length < installedSkills.length) {
+    warn('Some legacy installations have no known project directory. Run update from their original projects.');
+  }
+  function selectedAgents(skill: InstalledSkill): Agent[] {
+    const tracked = getAgentsByIds(skill.agents);
+    if (!requestedAgents) return tracked;
+    const bases = new Set(requestedAgents.map((agent) => getAgentBasePath(agent, skill.global, skill.installRoot)));
+    return tracked.filter((agent) => bases.has(getAgentBasePath(agent, skill.global, skill.installRoot)));
+  }
 
-  if (installedSkills.length === 0) {
-    warn('No tracked skill installations found.');
+  let skillsToCheck = located.filter((skill) => selectedAgents(skill).length > 0);
+  if (skillName) {
+    const identifier = skillName.toLowerCase();
+    const bySlug = skillsToCheck.filter((skill) => skill.registrySlug === skillName);
+    const matches = bySlug.length ? bySlug : skillsToCheck.filter((skill) => skill.name.toLowerCase() === identifier);
+    if (!matches.length) {
+      error(`Skill "${skillName}" not found in the selected tracked installations.`);
+      if (skillsToCheck.length) dataTable('Available tracked skills', ['Skill', 'Slug'],
+        skillsToCheck.map((skill) => [skill.name, skill.registrySlug || '—']));
+      process.exit(1);
+    }
+    skillsToCheck = matches;
+  }
+
+  if (!skillsToCheck.length) {
+    warn(requestedAgents ? 'No tracked skill installations match the selected agent(s).' : 'No tracked skill installations found.');
     hint('Install skills to track them:', 'npx skillscat add <slug>');
     return;
-  }
-
-  // Filter by skill name if provided
-  let skillsToCheck = installedSkills;
-  if (skillName) {
-    skillsToCheck = installedSkills.filter(s =>
-      s.name.toLowerCase() === skillName.toLowerCase()
-    );
-
-    if (skillsToCheck.length === 0) {
-      error(`Skill "${skillName}" not found in tracked installations.`);
-      dataTable('Available tracked skills', ['Skill'], installedSkills.map((skill) => [skill.name]));
-      process.exit(1);
-    }
-  }
-
-  // Determine which agents to update
-  let agents: Agent[];
-  if (options.agent && options.agent.length > 0) {
-    const invalidAgentIds = getInvalidAgentIds(options.agent);
-    if (invalidAgentIds.length > 0) {
-      error(`Invalid agent(s): ${invalidAgentIds.join(', ')}`);
-      process.exit(1);
-    }
-    agents = getAgentsByIds(options.agent);
-  } else {
-    agents = AGENTS;
-  }
-
-  if (options.agent && options.agent.length > 0) {
-    const selectedAgentIds = new Set(agents.map((agent) => agent.id));
-    skillsToCheck = skillsToCheck.filter((skill) =>
-      skill.agents.some((agentId) => selectedAgentIds.has(agentId))
-    );
-    if (skillsToCheck.length === 0) {
-      warn('No tracked skill installations match the selected agent(s).');
-      return;
-    }
   }
 
   console.log();
@@ -194,7 +175,8 @@ export async function update(skillName: string | undefined, options: UpdateOptio
 
   // Check each skill for updates
   for (const skill of skillsToCheck) {
-    const checkSpinner = spinner(`Checking ${skill.name}`);
+    const agents = selectedAgents(skill);
+    const checkSpinner = spinner(`Checking ${skill.name} (${skill.global ? 'global' : skill.installRoot})`);
 
     try {
       const strategy = getUpdateStrategy(skill);
@@ -233,19 +215,22 @@ export async function update(skillName: string | undefined, options: UpdateOptio
           continue;
         }
 
-        const latestHash = latestSkill.contentHash || calculateContentHash(latestSkill.content);
         const companionResult = await fetchUpdatedCompanionFiles('registry', skill, skill.path, slug);
+        const latestContent = companionResult.definition ?? latestSkill.content;
+        const latestHash = companionResult.definition === undefined && latestSkill.contentHash
+          ? latestSkill.contentHash
+          : calculateContentHash(latestContent);
         if (companionResult.failed) {
           checkFailures += 1;
           warn(`${skill.name}: Companion files could not be checked; update remains incomplete.`);
         }
         const hasContentUpdate = options.agent && options.agent.length > 0
-          ? hasSelectedAgentContentChanges(skill, latestSkill.content, agents)
+          ? hasSelectedAgentContentChanges(skill, latestContent, agents)
           : (skill.contentHash ? latestHash !== skill.contentHash : true);
         const hasUpdate = hasContentUpdate
           || hasCompanionFileChanges(
             skill,
-            latestSkill.content,
+            latestContent,
             companionResult.files,
             companionResult.failed,
             agents
@@ -260,7 +245,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
         checkSpinner.stop(true);
         updates.push({
           skill,
-          newContent: latestSkill.content,
+          newContent: latestContent,
           newContentHash: latestHash,
           companionFiles: companionResult.files,
           companionFilesHydrationFailed: companionResult.failed,
@@ -351,9 +336,9 @@ export async function update(skillName: string | undefined, options: UpdateOptio
   if (options.check) {
     info(`${updates.length} skill(s) have updates available.`);
     if (checkFailures > 0) {
-      warn(`${checkFailures} additional skill(s) could not be checked.`);
+      warn(`${checkFailures} skill(s) could not be checked completely.`);
     }
-    hint('Install available updates:', 'npx skillscat update');
+    hint('Run the same update command without --check to install these updates.');
     if (checkFailures > 0) {
       process.exit(1);
     }
@@ -365,6 +350,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
   console.log();
 
   let updatedSkills = 0;
+  let partialUpdates = 0;
   let writeFailures = 0;
 
   for (const {
@@ -378,43 +364,19 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     cacheRepo,
     cacheSource,
   } of updates) {
-    const skillAgents = skill.agents
-      .map(id => agents.find(a => a.id === id))
-      .filter((a): a is Agent => a !== undefined);
-
-    if (skillAgents.length === 0) {
-      skillAgents.push(...agents.filter(a => skill.agents.includes(a.id)));
-    }
-
+    const skillAgents = selectedAgents(skill);
     let successfulWrites = 0;
     for (const agent of skillAgents) {
       const skillDir = getSkillPath(agent, skill.name, skill.global, skill.installRoot);
-      const skillFile = join(skillDir, 'SKILL.md');
-
       try {
-        assertSkillFilesSafe(skillDir, {
+        assertNotAgentBase(skillDir, skill.global, skill.installRoot);
+        writeSkillBundle(skillDir, {
           name: skill.name, description: skill.description, path: skill.path,
           content: newContent, companionFiles: companionFiles ?? undefined,
+        }, {
+          keepCompanions: companionFilesHydrationFailed || companionFiles == null,
+          replaceReadOnly: skill.updateStrategy === 'local',
         });
-        if (skill.updateStrategy === 'local') {
-          writeLocalSkillBundle(skillDir, { name: skill.name, description: skill.description, path: skill.path,
-            content: newContent, companionFiles: companionFiles ?? undefined });
-        } else {
-          mkdirSync(dirname(skillFile), { recursive: true });
-          writeFileSync(skillFile, newContent, 'utf-8');
-        }
-        if (skill.updateStrategy !== 'local' && !companionFilesHydrationFailed && companionFiles !== null && companionFiles !== undefined) {
-          const updatedSkill: SkillInfo = {
-            name: skill.name,
-            description: skill.description,
-            path: skill.path,
-            content: newContent,
-            companionFiles,
-            sha: newSha,
-            contentHash: newContentHash,
-          };
-          syncCompanionFiles(skillDir, updatedSkill);
-        }
         successfulWrites++;
 
         // Cache the updated content
@@ -430,7 +392,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
           verboseLog(`Cached updated skill: ${skill.name}`);
         }
       } catch (err) {
-        error(`Failed to update ${skill.name} for ${agent.name}`);
+        error(`Failed to update ${skill.name} for ${agent.name}: ${err instanceof Error ? err.message : String(err)}`);
         writeFailures += 1;
       }
     }
@@ -449,23 +411,26 @@ export async function update(skillName: string | undefined, options: UpdateOptio
         installedAt: Date.now()
       });
     }
-    if (successfulWrites > 0) {
+    if (successfulWrites === skillAgents.length && !companionFilesHydrationFailed) {
       updatedSkills++;
+    } else if (successfulWrites > 0) {
+      partialUpdates++;
     }
   }
 
   console.log();
-  if (updatedSkills === 0) {
+  if (updatedSkills === 0 && partialUpdates === 0) {
     error(`Failed to install ${updates.length} update(s).`);
     process.exit(1);
   }
 
-  success(`Updated ${updatedSkills} skill(s) successfully!`);
+  if (updatedSkills) success(`Updated ${updatedSkills} skill(s) successfully!`);
+  if (partialUpdates) warn(`${partialUpdates} skill(s) were partially updated. Rerun update to retry.`);
   if (writeFailures > 0) {
     warn(`${writeFailures} agent installation(s) could not be updated.`);
   }
   if (checkFailures > 0) {
-    warn(`${checkFailures} additional skill(s) could not be checked.`);
+    warn(`${checkFailures} skill(s) could not be checked completely.`);
   }
   if (writeFailures > 0 || checkFailures > 0) {
     process.exit(1);

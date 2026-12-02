@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import inquirer from 'inquirer';
+import { Readable } from 'node:stream';
 import stringWidth from 'fast-string-width';
 import * as ui from '../src/utils/core/ui';
 import { confirm, confirmText, selectMany, selectOne } from '../src/utils/core/prompts';
@@ -33,6 +34,20 @@ describe('shared CLI presentation', () => {
     expect(await confirmText('Unpublish skill?', 'owner/skill')).toBe(false);
     expect(await confirmText('Unpublish skill?', 'owner/skill')).toBe(false);
     expect(await confirmText('Unpublish skill?', 'owner/skill')).toBe(true);
+  });
+
+  it('consumes successive confirmations from one redirected stream and reports EOF', async () => {
+    const input = Readable.from(['yes\nno\n']);
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(input as typeof process.stdin);
+    try {
+      await runCommand(async () => {
+        expect(await confirm('Install?')).toBe(true);
+        expect(await confirm('Overwrite?')).toBe(false);
+        await expect(confirm('Next?')).rejects.toBeInstanceOf(ui.PromptInputClosedError);
+      });
+    } finally {
+      ui.closePromptInput();
+    }
   });
 
   it('uses the same selection controls while retaining checked defaults and opaque values', async () => {

@@ -1,3 +1,4 @@
+import { CLI_USER_AGENT } from '../version';
 import * as browser from '../utils/core/browser';
 import { getRegistryUrl } from '../utils/config/config';
 import { getPrincipal, getValidToken, loadConfig } from '../utils/auth/auth';
@@ -59,8 +60,8 @@ async function buildViewHeaders(output: ViewOutput): Promise<Record<string, stri
   const token = await getValidToken();
   const headers: Record<string, string> = {
     'User-Agent': output === 'markdown'
-      ? 'skillscat-cli/0.1.0 OpenClaw/1.0'
-      : 'skillscat-cli/0.1.0',
+      ? `${CLI_USER_AGENT} OpenClaw/1.0`
+      : CLI_USER_AGENT,
     Accept: output === 'markdown'
       ? 'text/markdown, text/plain;q=0.9, */*;q=0.8'
       : 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
@@ -139,7 +140,7 @@ export async function view(slug: string, options: ViewOptions = {}): Promise<voi
     process.exit(1);
   }
 
-  if (options.output) {
+  if (options.output !== undefined) {
     const output = normalizeOutputFormat(options.output);
     if (!output) {
       error('Invalid output format. Use `html` or `markdown`.');

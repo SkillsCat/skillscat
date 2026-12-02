@@ -6,6 +6,54 @@ Install a published skill using its exact slug:
 npx skillscat add <slug>
 ```
 
+## Find and install published skills
+
+```sh
+npx skillscat search code review
+npx skillscat add owner/repo --list
+npx skillscat info owner/repo
+```
+
+The repository list shows each indexed skill's published slug and directory.
+`info` also inspects the repository source. Use the slug from either table to
+install a specific skill. A GitHub or GitLab URL can install directly from a
+repository. Use `--repo` to choose repository discovery explicitly when the
+same identifier might also be a published slug.
+
+In an interactive terminal, use Space to choose skills from a multi-skill
+repository and to change the preselected target agents. Press Enter to review
+the plan and confirm it. For scripts, supply `--agent`, optionally select skills
+with `--skill`, and pass `--yes`. On both registry and local installs, `--yes`
+keeps conflicting files. Add `--force` to replace them.
+
+Private, unlisted, and uploaded skills use the registry's file bundle. If it
+is unavailable, retry the installation when the registry is back. For a public
+skill with a published repository URL, the CLI can also fetch the files from
+that repository.
+
+## Manage installations
+
+```sh
+npx skillscat list --agent codex
+npx skillscat update <slug> --project --check
+npx skillscat update <slug> --project
+npx skillscat remove <slug> --agent codex
+```
+
+`list` shows the current project's installed directories, including manually
+installed skills. Use `--global` for user directories or `--all` for both.
+Registry installations show their exact slugs. `update` and `remove` accept
+those slugs or skill names. `remove` also accepts the directory name of a
+manually installed skill and reports a missing target with a nonzero exit code.
+Agents sharing a project directory use the same physical copy.
+
+By default, `update` checks tracked installations across all known projects and
+global directories. Use `--project` or `--global` to limit the scope, optionally
+together with `--agent`. `--check` previews available updates.
+Installs and updates prepare files in a temporary directory before replacing
+each agent's copy. A companion-file write failure preserves that copy and its
+installation record.
+
 ## Install local skills
 
 ```sh
@@ -96,3 +144,5 @@ and selection/confirmation helpers in `src/utils/core/prompts.ts`:
 Use these helpers for new commands instead of introducing another prompt or
 status format. Document output from `view --output html|markdown` and values
 from `config get` retain their plain output for piping.
+Verbose diagnostics go to stderr. `config get registry` prints the effective
+URL, including when the default is active.

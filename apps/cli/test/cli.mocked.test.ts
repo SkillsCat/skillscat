@@ -243,7 +243,7 @@ describe('CLI commands with mocked network', () => {
     await runCommand(() => configDelete('registry'));
 
     const defaultResult = await runCommand(() => configGet('registry'));
-    expect(defaultResult.stdout).toContain('(default)');
+    expect(defaultResult.stdout).toBe('https://skills.cat/registry');
   });
 
   it('login/logout/whoami with token', async () => {
@@ -450,7 +450,7 @@ describe('CLI commands with mocked network', () => {
     vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
     const { search } = await import('../src/commands/search');
 
-    for (const limit of ['NaN', '0', '51', '5items']) {
+    for (const limit of ['', 'NaN', '0', '51', '5items']) {
       const result = await runCommand(() => search('skill', { limit }));
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain('Invalid limit');
@@ -467,7 +467,7 @@ describe('CLI commands with mocked network', () => {
     const result = await runCommand(() => search('skill'));
 
     expect(result.exitCode).toBe(1);
-    expect(result.stdout).toContain('Unable to connect');
+    expect(result.stderr).toContain('Unable to connect');
   });
 
   it('preserves registry authorization failures instead of reporting a network error', async () => {
@@ -919,7 +919,7 @@ describe('CLI commands with mocked network', () => {
     expect(existsSync(join(skillRoot, 'old.txt'))).toBe(true);
 
     const second = await runCommand(() =>
-      add('https://github.com/testowner/testrepo/tree/feature-b/skills/demo', { yes: true })
+      add('https://github.com/testowner/testrepo/tree/feature-b/skills/demo', { yes: true, force: true })
     );
     expect(second.exitCode).toBeNull();
 
@@ -1293,6 +1293,10 @@ describe('CLI commands with mocked network', () => {
         }, 200);
       }
 
+      if (url.endsWith('/api/skills/testowner%2Ftestrepo/files')) {
+        return mockResponse({ files: [{ path: 'SKILL.md', content: SKILL_MD_V1.replaceAll('Test Skill', 'Exact Slug Skill') }] }, 200);
+      }
+
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -1384,7 +1388,7 @@ describe('CLI commands with mocked network', () => {
 
     try {
       const { add } = await import('../src/commands/add');
-      const result = await runCommand(() => add(slug, { yes: true }));
+      const result = await runCommand(() => add(slug, { yes: true, force: true }));
 
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain(`Failed to install ${skillName}`);
@@ -1769,6 +1773,12 @@ describe('CLI commands with mocked network', () => {
         }, 200);
       }
 
+      for (const [slug, name] of [['skill-one', 'Skill One'], ['skill-two', 'Skill Two']]) {
+        if (url.endsWith('/api/skills/testowner%2F' + slug + '/files')) {
+          return mockResponse({ files: [{ path: 'SKILL.md', content: SKILL_MD_V1.replaceAll('Test Skill', name) }] }, 200);
+        }
+      }
+
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
@@ -2032,7 +2042,7 @@ describe('CLI commands with mocked network', () => {
     expect(result.stdout).toContain('skillscat add testowner/testrepo');
   });
 
-  it('updates registry-fallback installs via registry strategy', async () => {
+  it('updates a registry installation without contacting GitHub', async () => {
     let registryFetchCount = 0;
     const fetchMock = vi.fn(async (input: unknown) => {
       const url = toUrlString(input);
@@ -2041,9 +2051,8 @@ describe('CLI commands with mocked network', () => {
         return mockResponse({ skills: [], total: 0 }, 200);
       }
 
-      // Force git discovery failure so add() falls back to registry.
-      if (url.includes('https://api.github.com/repos/testowner/testrepo')) {
-        return mockResponse({ message: 'Not Found' }, 404);
+      if (url.endsWith('/files')) {
+        return mockResponse({ files: [{ path: 'SKILL.md', content: registryFetchCount === 1 ? SKILL_MD_V1 : SKILL_MD_V2 }] });
       }
 
       if (url === `${REGISTRY_URL}/skill/testowner/testrepo`) {
@@ -2081,8 +2090,10 @@ describe('CLI commands with mocked network', () => {
     expect(getInstalledSkills()[0]?.contentHash).toBe(calculateContentHash(SKILL_MD_V1));
 
     const updateResult = await runCommand(() => update(undefined, {}));
+    expect(updateResult.exitCode).toBeNull();
     expect(updateResult.stdout).toContain('Updated');
     expect(readFileSync(skillFile, 'utf-8')).toContain('Hello from v2');
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('api.github.com'))).toBe(false);
   });
 
   it('does not report removed registry skills as up to date', async () => {
@@ -2214,7 +2225,7 @@ describe('CLI commands with mocked network', () => {
     expect(readFileSync(skillFile, 'utf-8')).toBe(v1);
   });
 
-  it('updates registry companion files and removes stale managed files', async () => {
+  it('updates the definition and companions from the same bundle when registry metadata lags', async () => {
     let registryFetchCount = 0;
     let bundleFetchCount = 0;
     const slug = 'testowner/private-with-files';
@@ -2249,7 +2260,7 @@ describe('CLI commands with mocked network', () => {
                 { path: 'old.txt', content: 'old companion' },
               ]
             : [
-                { path: 'SKILL.md', content: currentSkill },
+                { path: 'SKILL.md', content: SKILL_MD_V2.replaceAll('Test Skill', 'Private With Files') },
                 { path: 'new.txt', content: 'new companion' },
               ],
         }, 200);
@@ -2272,7 +2283,9 @@ describe('CLI commands with mocked network', () => {
     expect(updateResult.exitCode).toBeNull();
     expect(existsSync(join(skillRoot, 'old.txt'))).toBe(false);
     expect(readFileSync(join(skillRoot, 'new.txt'), 'utf-8')).toBe('new companion');
-    expect(readFileSync(join(skillRoot, 'SKILL.md'), 'utf-8')).toContain('Hello from v1');
+    expect(readFileSync(join(skillRoot, 'SKILL.md'), 'utf-8')).toContain('Hello from v2');
+    const check = await runCommand(() => update('Private With Files', { check: true }));
+    expect(check.stdout).toContain('All skills are up to date');
   });
 
   it('keeps the previous tracked hash when only some agent writes succeed', async () => {

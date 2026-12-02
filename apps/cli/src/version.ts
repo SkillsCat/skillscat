@@ -15,3 +15,4 @@ function readPackageVersion(): string {
 }
 
 export const CLI_VERSION = readPackageVersion();
+export const CLI_USER_AGENT = `skillscat-cli/${CLI_VERSION}`;
