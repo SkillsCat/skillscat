@@ -275,6 +275,7 @@ function sanitizeAttributeValue(tagName: string, attrName: string, rawValue: str
 }
 
 function sanitizeTagAttributes(tagName: string, attrs: ParsedAttribute[]): string | null {
+  if (!attrs.length) return tagName === 'img' ? null : '';
   const serialized: string[] = [];
   let href: string | null = null;
   let target: string | null = null;
@@ -282,7 +283,7 @@ function sanitizeTagAttributes(tagName: string, attrs: ParsedAttribute[]): strin
   let src: string | null = null;
 
   for (const attr of attrs) {
-    const attrName = attr.name.toLowerCase();
+    const attrName = attr.name;
 
     if (!attrName) continue;
     if (attrName.startsWith('on')) continue;
@@ -349,6 +350,18 @@ function sanitizeTagAttributes(tagName: string, attrs: ParsedAttribute[]): strin
   return serialized.join(' ');
 }
 
+const TAG_NAME = /[A-Za-z0-9:-]+/y;
+const ATTR_NAME = /[^\s=/>\u0000]+/y;
+const UNQUOTED_VALUE = /[^\s>]+/y;
+const WHITESPACE = /\s+/y;
+
+// All four patterns are sticky and consume one token at the current offset.
+// Reset lastIndex on every use, including after a failed match.
+function tokenEnd(pattern: RegExp, input: string, start: number): number {
+  pattern.lastIndex = start;
+  return pattern.test(input) ? pattern.lastIndex : start;
+}
+
 function parseHtmlTag(input: string, start: number): ParsedTag | null {
   const length = input.length;
   let index = start + 1;
@@ -362,9 +375,7 @@ function parseHtmlTag(input: string, start: number): ParsedTag | null {
   }
 
   const nameStart = index;
-  while (index < length && /[A-Za-z0-9:-]/.test(input[index] || '')) {
-    index += 1;
-  }
+  index = tokenEnd(TAG_NAME, input, index);
 
   if (index === nameStart) return null;
 
@@ -373,9 +384,7 @@ function parseHtmlTag(input: string, start: number): ParsedTag | null {
   let selfClosing = false;
 
   while (index < length) {
-    while (index < length && /\s/.test(input[index] || '')) {
-      index += 1;
-    }
+    index = tokenEnd(WHITESPACE, input, index);
 
     const current = input[index];
     if (!current) return null;
@@ -394,39 +403,27 @@ function parseHtmlTag(input: string, start: number): ParsedTag | null {
     }
 
     const attrStart = index;
-    while (index < length && /[^\s=/>\u0000]/.test(input[index] || '')) {
-      index += 1;
-    }
+    index = tokenEnd(ATTR_NAME, input, index);
 
     const attrName = input.slice(attrStart, index).toLowerCase();
     if (!attrName) return null;
 
-    while (index < length && /\s/.test(input[index] || '')) {
-      index += 1;
-    }
+    index = tokenEnd(WHITESPACE, input, index);
 
     let attrValue: string | null = null;
     if (input[index] === '=') {
-      index += 1;
-      while (index < length && /\s/.test(input[index] || '')) {
-        index += 1;
-      }
+      index = tokenEnd(WHITESPACE, input, index + 1);
 
       const quote = input[index];
       if (quote === '"' || quote === '\'') {
-        index += 1;
-        const valueStart = index;
-        while (index < length && input[index] !== quote) {
-          index += 1;
-        }
-        if (index >= length) return null;
+        const valueStart = index + 1;
+        index = input.indexOf(quote, valueStart);
+        if (index < 0) return null;
         attrValue = input.slice(valueStart, index);
         index += 1;
       } else {
         const valueStart = index;
-        while (index < length && /[^\s>]/.test(input[index] || '')) {
-          index += 1;
-        }
+        index = tokenEnd(UNQUOTED_VALUE, input, index);
         attrValue = input.slice(valueStart, index);
       }
     }
@@ -501,11 +498,11 @@ export function sanitizeRenderedHtml(html: string): string {
       continue;
     }
 
-    const rawTag = html.slice(index, tag.end);
+    const tagStart = index;
     index = tag.end;
 
     if (insideBlockedTag) {
-      output += escapeHtml(rawTag);
+      output += escapeHtml(html.slice(tagStart, index));
       if (tag.type === 'open' && BLOCKED_CONTENT_TAGS.has(tag.name) && !tag.selfClosing) {
         blockedStack.push(tag.name);
       } else if (tag.type === 'close' && tag.name === blockedStack[blockedStack.length - 1]) {
@@ -515,7 +512,7 @@ export function sanitizeRenderedHtml(html: string): string {
     }
 
     if (BLOCKED_CONTENT_TAGS.has(tag.name)) {
-      output += escapeHtml(rawTag);
+      output += escapeHtml(html.slice(tagStart, index));
       if (tag.type === 'open' && !tag.selfClosing) {
         blockedStack.push(tag.name);
       }

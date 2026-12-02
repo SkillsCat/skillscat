@@ -52,14 +52,15 @@ export function rememberPathLocale(pathname: string, renderedLocale: SupportedLo
   if (savedLocale !== preference) setLocaleCookie(preference);
 }
 
+// Only the five supported locales and two fixed formats enter these maps.
+// Keep formatters across SSR renders without retaining a page or its locale getter.
+const numberFormats = new Map<SupportedLocale, Intl.NumberFormat>();
+const compactFormats = new Map<SupportedLocale, Intl.NumberFormat>();
+
 export function createI18nRuntime(input: {
   getLocale: () => SupportedLocale;
   setLocale: (locale: SupportedLocale) => void;
 }): I18nRuntime {
-  // A page may render dozens of cards. Intl constructors are much more costly
-  // than format(), so reuse the two number formatters for each visited locale.
-  const numberFormats = new Map<SupportedLocale, Intl.NumberFormat>();
-  const compactFormats = new Map<SupportedLocale, Intl.NumberFormat>();
   function numberFormat(compact = false): Intl.NumberFormat {
     const locale = input.getLocale();
     const formats = compact ? compactFormats : numberFormats;

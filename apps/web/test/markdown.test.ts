@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { sanitizeRenderedHtml } from '../src/lib/markdown/sanitize';
 import { renderReadmeMarkdown } from '../src/lib/server/text/markdown';
 
 describe('renderReadmeMarkdown', () => {
@@ -69,5 +70,13 @@ const answer = 42;
     expect(html).toContain('disabled');
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('done');
+  });
+
+  it('preserves token boundaries across quoted, unquoted and incomplete attributes', () => {
+    const html = '<P\u3000TiTLE = "a > b"\tid=chapter>Text</P><img><br /><i title=';
+    const expected = '<p title="a &gt; b" id="chapter">Text</p><br />&lt;i title=';
+    expect(sanitizeRenderedHtml(html)).toBe(expected);
+    expect(sanitizeRenderedHtml('<b>next</b>')).toBe('<b>next</b>');
+    expect(sanitizeRenderedHtml(html)).toBe(expected);
   });
 });

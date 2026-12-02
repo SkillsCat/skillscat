@@ -3,9 +3,7 @@ function normalizeSegment(value: string): string {
 }
 
 function splitSegments(value: string): string[] {
-  const normalized = normalizeSegment(value);
-  if (!normalized) return [];
-  return normalized
+  return value
     .split('/')
     .map((segment) => segment.trim())
     .filter(Boolean);
@@ -44,16 +42,10 @@ export function parseSkillSlug(slug: string): SkillSlugParts | null {
   const parts = splitSegments(slug);
   if (parts.length < 2) return null;
 
-  const [owner, ...nameParts] = parts;
-  const normalizedSlug = buildSkillSlug(owner, nameParts.join('/'));
-  if (!normalizedSlug) return null;
-
-  const [normalizedOwner, ...normalizedNameParts] = normalizedSlug.split('/');
-  return {
-    owner: normalizedOwner,
-    name: normalizedNameParts.join('/'),
-    slug: normalizedSlug,
-  };
+  const owner = normalizeSkillOwner(parts[0]);
+  if (!owner) return null;
+  const name = parts.slice(1).join('/');
+  return { owner, name, slug: `${owner}/${name}` };
 }
 
 export function normalizeSkillSlug(slug: string): string {
