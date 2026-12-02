@@ -8,6 +8,7 @@ import { configureAuth, configureRegistry, createWorkspace, resetTestConfigDir }
 import { runCommand } from './helpers/output';
 
 const REGISTRY_URL = process.env.SKILLSCAT_TEST_REGISTRY_URL || 'http://localhost:3000/registry';
+const SITE_URL = new URL(REGISTRY_URL).origin;
 const TEST_TOKEN = process.env.SKILLSCAT_TEST_TOKEN || 'sk_test_local_token';
 const TEST_USER_ID = process.env.SKILLSCAT_TEST_USER_ID || 'user_cli_test';
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -259,7 +260,7 @@ private api content
     const publicSlug = encodeURIComponent('testowner/testrepo');
     const privateSlug = encodeURIComponent(slug);
 
-    const publicDetailResponse = await fetch(`http://localhost:3000/api/skills/${publicSlug}`, {
+    const publicDetailResponse = await fetch(`${SITE_URL}/api/skills/${publicSlug}`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
       }
@@ -273,7 +274,7 @@ private api content
     expect(publicDetail.success).toBe(true);
     expect(publicDetail.data.skill.visibility).toBe('public');
 
-    const privateDetailAnon = await fetch(`http://localhost:3000/api/skills/${privateSlug}`, {
+    const privateDetailAnon = await fetch(`${SITE_URL}/api/skills/${privateSlug}`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
       }
@@ -284,7 +285,7 @@ private api content
     expect(privateDetailAnon.headers.get('vary') || '').toContain('Authorization');
     expect(privateDetailAnon.headers.get('x-cache')).toBe('BYPASS');
 
-    const privateDetailAuthed = await fetch(`http://localhost:3000/api/skills/${privateSlug}`, {
+    const privateDetailAuthed = await fetch(`${SITE_URL}/api/skills/${privateSlug}`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
         Authorization: `Bearer ${TEST_TOKEN}`,
@@ -299,7 +300,7 @@ private api content
     expect(privateDetail.success).toBe(true);
     expect(privateDetail.data.skill.visibility).toBe('private');
 
-    const publicFilesResponse = await fetch(`http://localhost:3000/api/skills/${publicSlug}/files`, {
+    const publicFilesResponse = await fetch(`${SITE_URL}/api/skills/${publicSlug}/files`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
       }
@@ -312,7 +313,7 @@ private api content
     const publicFiles = await publicFilesResponse.json() as { files: Array<{ path: string }> };
     expect(publicFiles.files.some((file) => file.path === 'SKILL.md')).toBe(true);
 
-    const privateFilesAnon = await fetch(`http://localhost:3000/api/skills/${privateSlug}/files`, {
+    const privateFilesAnon = await fetch(`${SITE_URL}/api/skills/${privateSlug}/files`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
       }
@@ -323,7 +324,7 @@ private api content
     expect(privateFilesAnon.headers.get('vary') || '').toContain('Authorization');
     expect(privateFilesAnon.headers.get('x-cache')).toBe('BYPASS');
 
-    const privateFilesAuthed = await fetch(`http://localhost:3000/api/skills/${privateSlug}/files`, {
+    const privateFilesAuthed = await fetch(`${SITE_URL}/api/skills/${privateSlug}/files`, {
       headers: {
         'User-Agent': 'skillscat-cli/0.1.0',
         Authorization: `Bearer ${TEST_TOKEN}`,
@@ -372,12 +373,12 @@ public cached content
     const registryEndpoint = `${REGISTRY_URL}/skill/${owner}/${name}`;
     const repoEndpoint = `${REGISTRY_URL}/repo/${owner}/${name}`;
     const searchEndpoint = `${REGISTRY_URL}/search?q=${encodeURIComponent('Cache Boundary Skill')}`;
-    const apiSearchEndpoint = `http://localhost:3000/api/search?q=${encodeURIComponent('Cache Boundary Skill')}`;
+    const apiSearchEndpoint = `${SITE_URL}/api/search?q=${encodeURIComponent('Cache Boundary Skill')}`;
     const encodedSlug = encodeURIComponent(slug);
     const publicHeaders = { 'User-Agent': 'skillscat-cli/0.1.0' };
     expect((await fetch(registryEndpoint, { headers: publicHeaders })).status).toBe(200);
-    expect((await fetch(`http://localhost:3000/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(200);
-    expect((await fetch(`http://localhost:3000/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(200);
+    expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(200);
+    expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(200);
     const warmedRepo = await fetch(repoEndpoint, { headers: publicHeaders });
     expect(warmedRepo.status).toBe(200);
     expect((await warmedRepo.json() as { skills: Array<{ slug: string }> }).skills)
@@ -392,7 +393,7 @@ public cached content
       .toEqual(expect.arrayContaining([expect.objectContaining({ slug })]));
 
     const visibilityResponse = await fetch(
-      `http://localhost:3000/api/skills/cache-boundary-${unique}/visibility`,
+      `${SITE_URL}/api/skills/cache-boundary-${unique}/visibility`,
       {
         method: 'PUT',
         headers: {
@@ -406,8 +407,8 @@ public cached content
     expect(visibilityResponse.status).toBe(200);
 
     expect((await fetch(registryEndpoint, { headers: publicHeaders })).status).toBe(401);
-    expect((await fetch(`http://localhost:3000/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(401);
-    expect((await fetch(`http://localhost:3000/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(401);
+    expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(401);
+    expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(401);
     const privateRepo = await fetch(repoEndpoint, { headers: publicHeaders });
     expect(privateRepo.status).toBe(200);
     expect((await privateRepo.json() as { skills: Array<{ slug: string }> }).skills)
@@ -498,7 +499,7 @@ organization private v1
     const searchResult = await runCommand(() => search(skillName, { limit: '5' }));
     expect(searchResult.exitCode).toBeNull();
     expect(searchResult.stdout).toContain(skillSlug);
-    expect(searchResult.stdout).toContain('[private]');
+    expect(searchResult.stdout).toMatch(/│\s*private\s*│|Visibility: private/);
 
     // The historical uploader no longer has implicit access after leaving.
     execLocalD1(`DELETE FROM org_members WHERE org_id = '${orgId}' AND user_id = '${TEST_USER_ID}';`);
@@ -608,7 +609,7 @@ organization private v1
   });
 
   it('anonymous /api/submit only allows CLI background-submit marker path', async () => {
-    const noMarkerResponse = await fetch('http://localhost:3000/api/submit', {
+    const noMarkerResponse = await fetch(`${SITE_URL}/api/submit`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -619,7 +620,7 @@ organization private v1
 
     expect(noMarkerResponse.status).toBe(401);
 
-    const cliBackgroundResponse = await fetch('http://localhost:3000/api/submit', {
+    const cliBackgroundResponse = await fetch(`${SITE_URL}/api/submit`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
