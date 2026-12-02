@@ -66,19 +66,18 @@ const RECOMMEND_PAIR_CACHE_TTL_SECONDS = 6 * 60 * 60;
 // Pairs only run when seeds left < MIN_CANDIDATES exclusions, so a modest margin
 // over perPairLimit absorbs the exclusions that are filtered out after the read.
 const RECOMMEND_PAIR_CACHE_FETCH_LIMIT = 48;
-const RECOMMEND_SKILL_COLUMNS_BASE = `
+const SKILL_CARD_COLUMNS = `
   s.id, s.name, s.slug, s.description,
   s.repo_owner as repoOwner, s.repo_name as repoName,
   s.stars, s.forks, s.trending_score as trendingScore,
-  COALESCE(s.last_commit_at, s.updated_at) as updatedAt, s.last_commit_at as lastCommitAt`;
-const SKILL_COLUMNS_BASE = RECOMMEND_SKILL_COLUMNS_BASE;
+  COALESCE(s.last_commit_at, s.updated_at) as updatedAt`;
+const SKILL_COLUMNS_BASE = `${SKILL_CARD_COLUMNS}, s.last_commit_at as lastCommitAt`;
 
 type PublicCandidateCache = { waitUntil?: (task: Promise<unknown>) => void };
 
-async function loadFreshRelatedCandidates(
-  db: D1Database, skillId: string, categories: string[], publicCache?: PublicCandidateCache
-): Promise<RecommendSkillCandidateRow[]> {
-  if (!categories.length) return [];
+async function findFreshRelatedIds(
+  db: D1Database, categories: string[], publicCache?: PublicCandidateCache
+) {
   const categoryJson = JSON.stringify([...new Set(categories.slice(0, 3))].sort());
   const cutoff = Date.now() - 14 * 86400000;
   // The same category set serves many source skills. Keep one extra ID so
@@ -99,23 +98,33 @@ async function loadFreshRelatedCandidates(
     return matches.results.map((row) => row.id);
   };
   const ids = publicCache
-    ? (await getCached(`recommend:fresh-ids:v1:${encodeURIComponent(categoryJson)}`, findIds, 300, publicCache)).data
+    ? (await getCached(`recommend:fresh-ids:v1:${encodeURIComponent(categoryJson)}`, findIds, 300,
+      { ...publicCache, allowLegacyFallback: false })).data
     : await findIds();
-  if (!ids.length) return [];
+  return { ids, cutoff, categoryJson };
+}
 
-  // Only IDs are shared. Recheck membership, visibility and eligibility before
-  // reading current card data, including when a skill changes during the TTL.
-  const result = await db.prepare(`
-    SELECT ${RECOMMEND_SKILL_COLUMNS_BASE}, NULL AS authorAvatar
-    FROM skills s INDEXED BY skills_visibility_id_idx
+// Cached IDs are hints. Both ranking paths recheck eligibility, category,
+// recency and the source exclusion before taking the best twelve.
+const FRESH_RELATED_FROM = `
+    FROM json_each(?) candidate CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
-      AND s.id IN (${ids.map(() => '?').join(',')}) AND s.id <> ?
+      AND s.id = candidate.value AND s.id <> ?
       AND (${firstPublishedSql('s')}) >= ? AND EXISTS (
       SELECT 1 FROM skill_categories sc WHERE sc.skill_id = s.id
         AND sc.category_slug IN (SELECT value FROM json_each(?))
     ) AND COALESCE(s.origin_relation_type, '') <> 'historical_copy_of'
-    ORDER BY s.trending_score DESC, s.id LIMIT 12
-  `).bind(...ids, skillId, cutoff, categoryJson).all<RecommendSkillCandidateRow>();
+    ORDER BY s.trending_score DESC, s.id LIMIT 12`;
+
+async function loadFreshRelatedCandidates(
+  db: D1Database, skillId: string, categories: string[], publicCache?: PublicCandidateCache
+): Promise<RecommendSkillCandidateRow[]> {
+  if (!categories.length) return [];
+  const { ids, cutoff, categoryJson } = await findFreshRelatedIds(db, categories, publicCache);
+  if (!ids.length) return [];
+  const result = await db.prepare(`
+    SELECT ${SKILL_COLUMNS_BASE}, NULL AS authorAvatar ${FRESH_RELATED_FROM}
+  `).bind(JSON.stringify(ids), skillId, cutoff, categoryJson).all<RecommendSkillCandidateRow>();
   return result.results || [];
 }
 
@@ -482,20 +491,16 @@ async function loadRecommendMultiCategoryCandidates(
     .map(({ row }) => row);
 }
 
-function toSkillCardRow(row: RecommendSkillCandidateRow): SkillListRow {
-  return {
-    id: row.id,
-    name: row.name,
-    slug: row.slug,
-    description: row.description,
-    repoOwner: row.repoOwner,
-    repoName: row.repoName,
-    stars: row.stars,
-    forks: row.forks,
-    trendingScore: row.trendingScore,
-    updatedAt: row.updatedAt,
-    authorAvatar: row.authorAvatar ?? null,
-  };
+type LightweightCandidate = Pick<SkillCardData, 'id' | 'repoOwner' | 'repoName' | 'trendingScore'> & {
+  fresh: number;
+  sharedCategoryCount: number;
+};
+
+const LIGHTWEIGHT_RANK_COLUMNS = 's.id, s.repo_owner AS repoOwner, s.repo_name AS repoName, s.trending_score AS trendingScore';
+
+// Keep the ordered input in the query as constants. Each ID is a bound value.
+function rankedIdValues(ids: string[]): string {
+  return ids.map((_, index) => `(${index}, ?)`).join(',') || '(0, NULL)';
 }
 
 export async function getLightweightRecommendedSkills(
@@ -517,98 +522,71 @@ export async function getLightweightRecommendedSkills(
       .filter((category) => category.length > 0)
   )).slice(0, Math.min(3, MAX_RECOMMEND_SIGNAL_CATEGORIES));
 
-  const collected: RecommendSkillCandidateRow[] = [];
-  const excludedIds = new Set<string>([skillId]);
   void repoOwner;
-
-  const pushCandidates = (rows: RecommendSkillCandidateRow[]) => {
-    for (const row of rows) {
-      if (excludedIds.has(row.id)) continue;
-      excludedIds.add(row.id);
-      collected.push(row);
-      if (collected.length >= Math.min(limit * 4, 80)) {
-        return;
-      }
-    }
-  };
-
+  if (!normalizedCategories.length) return [];
   const [discovery, fresh] = await Promise.all([
-    normalizedCategories.length > 0
-      ? loadRecommendDiscoveryCategories(db, normalizedCategories, timingCollector)
-      : Promise.resolve(null),
-    loadFreshRelatedCandidates(db, skillId, normalizedCategories, publicCache),
+    loadRecommendDiscoveryCategories(db, normalizedCategories, timingCollector),
+    findFreshRelatedIds(db, normalizedCategories, publicCache),
   ]);
-  if (discovery) {
-    const seedSkillIds = discovery.seedSkillIds
-      .filter((candidateId) => !excludedIds.has(candidateId))
-      .slice(0, Math.min(Math.max(limit * 4, 24), D1_SAFE_VARIABLE_LIMIT));
+  const seedIds = discovery.seedSkillIds.filter((id) => id !== skillId)
+    .slice(0, Math.min(Math.max(limit * 4, 24), D1_SAFE_VARIABLE_LIMIT));
+  if (!seedIds.length && !fresh.ids.length) return [];
+  const seedLimit = Math.ceil(Math.min(limit * 4, 80));
 
-    if (seedSkillIds.length > 0) {
-      const seedPh = seedSkillIds.map(() => '?').join(',');
-      const seedPriority = new Map(seedSkillIds.map((candidateId, index) => [candidateId, index] as const));
-      const seedRows = await timedTask(
-        timingCollector,
-        'rel_lw_seed',
-        () => db.prepare(`
-          SELECT
-            ${RECOMMEND_SKILL_COLUMNS_BASE}
-          FROM skills s INDEXED BY skills_visibility_id_idx
-          WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
-            AND s.id IN (${seedPh})
-        `).bind(...seedSkillIds).all<RecommendSkillCandidateRow>(),
-        'lightweight category seeds'
-      );
+  // Apply the seed cap *after* dropping unavailable skills, in original seed
+  // priority order. Read only ranking fields until diversity selects the cards.
+  const rankedRows = await timedTask(timingCollector, 'rel_lw_seed', () => db.prepare(`
+    WITH seed_ids(priority, id) AS (VALUES ${rankedIdValues(seedIds)}), seeds AS (
+      SELECT ${LIGHTWEIGHT_RANK_COLUMNS}
+      FROM seed_ids seed CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
+      WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.id = seed.id
+      ${seedIds.length > seedLimit ? 'ORDER BY seed.priority LIMIT ?' : ''}
+    ), fresh AS (
+      SELECT ${LIGHTWEIGHT_RANK_COLUMNS} ${FRESH_RELATED_FROM}
+    )
+    SELECT id, repoOwner, repoName, trendingScore, 0 AS fresh FROM seeds
+    UNION ALL
+    SELECT id, repoOwner, repoName, trendingScore, 1 AS fresh FROM fresh
+  `).bind(...seedIds, ...(seedIds.length > seedLimit ? [seedLimit] : []),
+    JSON.stringify(fresh.ids), skillId, fresh.cutoff, fresh.categoryJson)
+    .all<Omit<LightweightCandidate, 'sharedCategoryCount'>>(), 'lightweight category seeds and fresh matches');
 
-      pushCandidates(
-        seedRows.results
-          .map((row) => ({
-            ...row,
-            sharedCategoryCount: discovery.seedSharedCategoryCounts.get(row.id) ?? 0,
-          }))
-          .sort((a, b) =>
-            (seedPriority.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (seedPriority.get(b.id) ?? Number.MAX_SAFE_INTEGER)
-            || (b.trendingScore || 0) - (a.trendingScore || 0)
-            || (b.stars || 0) - (a.stars || 0)
-            || a.id.localeCompare(b.id)
-          )
-      );
-    }
+  const candidates = new Map<string, LightweightCandidate>();
+  for (const row of rankedRows.results) {
+    const candidate = candidates.get(row.id) ?? { ...row, sharedCategoryCount: 1 };
+    if (row.fresh) candidate.fresh = 1;
+    else candidate.sharedCategoryCount = discovery.seedSharedCategoryCounts.get(row.id) ?? 0;
+    candidates.set(row.id, candidate);
   }
-
-  pushCandidates(fresh);
-  if (collected.length === 0) return [];
-
-  const freshIds = new Set(fresh.map((row) => row.id));
-  const related = [...collected, ...fresh.filter((row) => !excludedIds.has(row.id))]
-    .sort((a, b) => (b.sharedCategoryCount ?? 1) - (a.sharedCategoryCount ?? 1)
-      || Number(freshIds.has(b.id)) - Number(freshIds.has(a.id))
-      || b.trendingScore - a.trendingScore || a.id.localeCompare(b.id));
-  const top = diversify(related, limit)
-    .map((row) => toSkillCardRow(row));
-
-  if (!includeCategories) {
-    timingCollector?.('rel_add_cats', 0, 'skipped');
-    return timedTask(
-      timingCollector,
-      'rel_add_auth',
-      () => addAuthorAvatarsToSkills(db, top.map((skill) => ({ ...skill, categories: [] }))),
-      'hydrate author avatars'
-    );
-  }
-
-  const skillsWithCategories = await timedTask(
-    timingCollector,
-    'rel_add_cats',
-    () => addCategoriesToSkills(db, top),
-    'hydrate categories'
+  const ranked = [...candidates.values()].sort((a, b) =>
+    b.sharedCategoryCount - a.sharedCategoryCount || b.fresh - a.fresh
+    || b.trendingScore - a.trendingScore || a.id.localeCompare(b.id)
   );
+  const top = diversify(ranked, limit);
+  if (!top.length) return [];
 
-  return timedTask(
-    timingCollector,
-    'rel_add_auth',
-    () => addAuthorAvatarsToSkills(db, skillsWithCategories),
-    'hydrate author avatars'
-  );
+  const topIds = top.map((row) => row.id);
+  const cards = await timedTask(timingCollector, 'rel_add_auth', () => db.prepare(`
+    WITH ranked(priority, id) AS (VALUES ${rankedIdValues(topIds)})
+    SELECT ${SKILL_CARD_COLUMNS}, (
+      SELECT a.avatar_url FROM authors a INDEXED BY authors_username_idx
+      WHERE a.username = s.repo_owner AND a.username <> '' AND a.avatar_url <> ''
+      ORDER BY a.rowid DESC LIMIT 1
+    ) AS authorAvatar
+    FROM ranked CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
+    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.id = ranked.id
+    ORDER BY ranked.priority
+  `).bind(...topIds).all<SkillListRow>(), 'hydrate selected cards and avatars');
+
+  const rows = cards.results;
+  const skills = includeCategories
+    ? await timedTask(timingCollector, 'rel_add_cats', () => addCategoriesToSkills(db, rows), 'hydrate categories')
+    : rows.map((row) => ({ ...row, categories: [] }));
+  if (!includeCategories) timingCollector?.('rel_add_cats', 0, 'skipped');
+  // Match the existing card contract for missing avatars, including ownerless uploads.
+  return rows.some((row) => row.repoOwner)
+    ? skills.map((skill) => ({ ...skill, authorAvatar: skill.authorAvatar ?? undefined }))
+    : skills;
 }
 
 /**

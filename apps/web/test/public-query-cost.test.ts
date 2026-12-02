@@ -95,6 +95,38 @@ describe('public query cost regressions', () => {
     }
   });
 
+  it('hydrates only the final recommendations after overlap, freshness and repo diversity are applied', async () => {
+    const { sqlite, db, queries } = fixture();
+    try {
+      sqlite.exec(`
+        UPDATE skills SET created_at = 1, indexed_at = 1;
+        UPDATE skills SET visibility = 'private' WHERE id = 's002';
+        UPDATE skills SET quality_status = 'low_quality' WHERE id = 's003';
+        UPDATE skills SET repo_name = 'shared', skill_path = id, trending_score = 100 WHERE id IN ('s004','s005','s006');
+        UPDATE skills SET repo_owner = 'another', created_at = unixepoch() * 1000 WHERE id = 's080';
+        INSERT INTO skill_categories(skill_id, category_slug) SELECT id, 'dev' FROM skills;
+        INSERT INTO skill_categories(skill_id, category_slug) SELECT id, 'ops' FROM skills WHERE stars BETWEEN 2 AND 6;
+        INSERT INTO category_public_stats(category_slug, public_skill_count, top_skill_ids_json)
+        VALUES ('dev', 100, (SELECT json_group_array(id) FROM (SELECT id FROM skills ORDER BY id LIMIT 24))),
+          ('ops', 5, '["s002","s003","s004","s005","s006"]');
+        INSERT INTO authors(id, github_id, username, avatar_url) VALUES
+          ('first', 1, 'example', 'old.png'), ('second', 2, 'example', 'current.png'), ('last', 3, 'example', '');
+      `);
+      const cards = await getLightweightRecommendedSkills({ DB: db }, 's001', ['dev', 'ops'], '', 3);
+      const expectedIds = ['s004', 's005', 's080'];
+      expect(cards.map(card => card.id)).toEqual(expectedIds);
+      expect(cards.map(card => card.authorAvatar)).toEqual(['current.png', 'current.png', undefined]);
+      expect(cards.map(card => card.categories)).toEqual([['dev', 'ops'], ['dev', 'ops'], ['dev']]);
+      const cardQueries = queries.filter(query => query.sql.includes('s.description'));
+      expect(cardQueries).toHaveLength(1);
+      expect(cardQueries[0].params).toEqual(expectedIds);
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + cardQueries[0].sql).all(...cardQueries[0].params);
+      expect(plan.map(row => row.detail).join('\n')).toMatch(/SEARCH s USING INDEX skills_visibility_id_idx \(visibility=\? AND id=\?\)/);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('seeks matching IDs for search and sitemap, and uses all four public registry prefix indexes', async () => {
     const { sqlite, db, queries } = fixture();
     const plan = (fragment: string) => {

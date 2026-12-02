@@ -66,7 +66,7 @@ export async function readCachedRecommendPrecomputedPayload(input: {
     buildRecommendPrecomputedCacheKey(input.skillId, algoVersion),
     () => readRecommendPrecomputedPayload(input.r2, input.skillId, algoVersion),
     RECOMMEND_PRECOMPUTED_READ_CACHE_TTL_SECONDS,
-    { waitUntil: input.waitUntil }
+    { waitUntil: input.waitUntil, allowLegacyFallback: false }
   );
 
   return {

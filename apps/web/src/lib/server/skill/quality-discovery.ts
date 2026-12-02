@@ -30,7 +30,7 @@ export async function filterQualityEligibleSkills<T extends { id: string; stars?
         AND visibility = 'public' AND quality_status = 'eligible'
     `).bind(serialized).all<{ id: string; stars: number | null; forks: number | null }>();
     return rows.results;
-  }, 60);
+  }, 60, { allowLegacyFallback: false });
   const eligible = new Map(data.map(row => [row.id, row]));
   return skills.flatMap(skill => {
     const current = eligible.get(skill.id);

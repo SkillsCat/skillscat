@@ -24,6 +24,20 @@ beforeEach(() => {
 afterEach(async () => { await drain(); vi.unstubAllGlobals(); vi.useRealTimers(); setCacheVersion(undefined); });
 
 describe('opt-in Cache API SWR', () => {
+  it('promotes legacy JSON by default and skips that lookup for newer keys', async () => {
+    const fetcher = vi.fn(async () => 'current');
+    store.set('https://skills.cat/cache/older', Response.json('legacy'));
+    expect(await getCached('older', fetcher, 30, { waitUntil })).toEqual({ data: 'legacy', hit: true });
+    await drain();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(store.has('https://skills.cat/cache/v/swr-test/older')).toBe(true);
+
+    vi.mocked(caches.default.match).mockClear();
+    expect(await getCached('newer', fetcher, 30, { waitUntil, allowLegacyFallback: false }))
+      .toEqual({ data: 'current', hit: false });
+    expect(caches.default.match).toHaveBeenCalledOnce();
+  });
+
   it('serves stale data immediately, coalesces refreshes, and publishes fresh data', async () => {
     const options = { waitUntil, staleWhileRevalidate: 120 };
     await getCached('list', async () => 'old', 30, options); await drain();

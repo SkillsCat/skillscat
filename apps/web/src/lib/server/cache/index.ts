@@ -93,6 +93,8 @@ export async function getCached<T>(
     waitUntil?: WaitUntilFn;
     /** Opt-in only: retain public data for a bounded background refresh window. */
     staleWhileRevalidate?: number;
+    /** Keys introduced after cache namespacing have no unversioned entry to promote. */
+    allowLegacyFallback?: boolean;
     shouldCache?: (data: T) => boolean;
   }
 ): Promise<{ data: T; hit: boolean; stale?: boolean }> {
@@ -149,7 +151,7 @@ export async function getCached<T>(
         options.waitUntil(refresh().catch(() => undefined));
         return { data, hit: true, stale: true };
       }
-    } else if (staleSeconds === 0) {
+    } else if (staleSeconds === 0 && options?.allowLegacyFallback !== false) {
       // Retain legacy compatibility for existing callers; SWR uses only its
       // versioned entry so invalidation never revives a legacy stale payload.
       const legacy = await cache.match(buildCacheRequest(cacheKey));
@@ -181,7 +183,6 @@ export async function getCachedText(
   try {
     const cache = caches.default;
     const versionedRequest = buildCacheRequest(versionedKey);
-    const legacyRequest = buildCacheRequest(cacheKey);
 
     const cached = await cache.match(versionedRequest);
 
@@ -190,7 +191,7 @@ export async function getCachedText(
       return { data, hit: true };
     }
 
-    const legacyCached = await cache.match(legacyRequest);
+    const legacyCached = await cache.match(buildCacheRequest(cacheKey));
     if (legacyCached) {
       const promoted = legacyCached.clone();
       const data = await legacyCached.text();
@@ -244,7 +245,6 @@ export async function peekCachedText(
   try {
     const cache = caches.default;
     const versionedRequest = buildCacheRequest(versionedKey);
-    const legacyRequest = buildCacheRequest(cacheKey);
 
     const cached = await cache.match(versionedRequest);
     if (cached) {
@@ -252,7 +252,7 @@ export async function peekCachedText(
     }
 
     if (options?.allowLegacyFallback !== false) {
-      const legacyCached = await cache.match(legacyRequest);
+      const legacyCached = await cache.match(buildCacheRequest(cacheKey));
       if (legacyCached) {
         const promoted = legacyCached.clone();
         const data = await legacyCached.text();

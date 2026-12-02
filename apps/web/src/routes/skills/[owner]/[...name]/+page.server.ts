@@ -232,7 +232,7 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
             onReadable: readable?.resolve,
           }),
           README_HTML_CACHE_TTL,
-          { waitUntil, shouldCache: (result) => result.highlighted && Boolean(result.html) }
+          { waitUntil, allowLegacyFallback: false, shouldCache: (result) => result.highlighted && Boolean(result.html) }
         ).then(({ data }) => data.html);
         if (readable && waitUntil) {
           // On an edge miss the plain article can win. Finish the same lookup so
