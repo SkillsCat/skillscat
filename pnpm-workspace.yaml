@@ -20,3 +20,6 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+
+patchedDependencies:
+  '@sveltejs/adapter-cloudflare@7.2.9': patches/@sveltejs__adapter-cloudflare@7.2.9.patch

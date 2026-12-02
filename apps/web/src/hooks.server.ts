@@ -49,6 +49,7 @@ const SKILL_PUBLIC_HINT_CACHE_TTL_SECONDS = 60;
 const HOME_HTML_CACHE_TTL_SECONDS = 60;
 const DISCOVERY_HTML_CACHE_TTL_SECONDS = 5 * 60;
 const PUBLIC_HTML_CDN_CACHE_HEADER = 'Cloudflare-CDN-Cache-Control';
+const PUBLIC_HTML_VARY = 'Cookie, Host, Accept';
 const OPENCLAW_HOME_CACHE_KEY = 'ua:openclaw:home:v1';
 const OPENCLAW_HOME_CACHE_TTL_SECONDS = 3600;
 const OPENCLAW_SKILL_CACHE_TTL_SECONDS = 300;
@@ -59,27 +60,19 @@ type RuntimeEnv = AuthEnv & {
   CACHE_VERSION?: string;
 };
 
-function applyHtmlLang(html: string, lang: string): string {
-  return html.replace(/<html lang="[^"]*">/, `<html lang="${lang}">`);
-}
-
-function withHtmlLangTransform(lang: string, options?: ResolveOptions): ResolveOptions {
-  const existingTransform = options?.transformPageChunk;
-
+function withHtmlLangTransform(lang: string): ResolveOptions {
   return {
-    ...options,
     // Eagerly fetching every transitive JS chunk competes with the CSS and
     // fonts for first paint. The entry modules discover their own imports.
-    preload: options?.preload ?? (({ type, path }) =>
-      type === 'css' || (type === 'js' && path.includes('/immutable/entry/'))),
-    transformPageChunk: async ({ html, done }) => {
-      const transformed = existingTransform ? await existingTransform({ html, done }) ?? html : html;
-      return applyHtmlLang(transformed, lang);
-    },
+    preload: ({ type, path }) => type === 'css' || (type === 'js' && path.includes('/immutable/entry/')),
+    // app.html is already English. Let SvelteKit pass the document through.
+    transformPageChunk: lang === 'en' ? undefined
+      : ({ html }) => html.replace(/<html lang="[^"]*">/, `<html lang="${lang}">`),
   };
 }
 
 function cloneResponseWithHeader(response: Response, key: string, value: string): Response {
+  if (response.headers.get(key) === value) return response;
   const headers = new Headers(response.headers);
   headers.set(key, value);
   return new Response(response.body, {
@@ -197,58 +190,35 @@ function isPublicDiscoveryHtmlCacheableRequest(event: Parameters<Handle>[0]['eve
     && resolvePublicDiscoveryHtmlCacheKey(event) !== null;
 }
 
-function applySharedPublicHtmlCacheHeaders(
+function applyPublicHtmlCacheHeaders(
   response: Response,
   locale: SupportedLocale,
   cacheStatus: PublicHtmlCacheStatus,
   ttlSeconds: number,
-  hasRequestCookie: boolean
+  request: Request,
+  cacheReadStartedAt?: number
 ): Response {
-  return cloneResponseWithHeaders(response, {
-    // Shared caching is handled explicitly through the Worker Cache API with
-    // locale-aware keys. Keep the HTTP response itself out of generic URL-based
-    // caches so locale cookie variants cannot bleed across users.
-    'Cache-Control': 'no-store',
-    // Workers Cache reads this Cloudflare-only directive before invoking the
-    // Worker. Keep browser caching disabled while allowing a short-lived,
-    // anonymous response to be served directly from the edge.
-    [PUBLIC_HTML_CDN_CACHE_HEADER]: hasRequestCookie || cacheStatus === 'STALE'
-      ? 'no-store'
-      : `public, max-age=${ttlSeconds}, stale-while-revalidate=${Math.max(300, ttlSeconds * 2)}`,
-    'Content-Language': locale,
-    'Content-Type': response.headers.get('Content-Type') || 'text/html; charset=utf-8',
-    // Cookie partitions anonymous responses from sessions and locale choices;
-    // Host prevents the cache from sharing a response across canonical and
-    // redirecting hostnames (Workers Cache otherwise keys by path, not host).
-    Vary: 'Cookie, Host',
-    'X-Cache': cacheStatus,
-  });
+  // Cached responses carry internal expiry/build headers. Only copy the asset
+  // hints to the outgoing response; a freshly rendered response keeps its headers.
+  const headers = cacheReadStartedAt === undefined
+    ? new Headers(response.headers)
+    : publicHtmlCacheHitHeaders(response, cacheReadStartedAt, cacheStatus);
+  headers.set('Cache-Control', 'no-store');
+  headers.set(PUBLIC_HTML_CDN_CACHE_HEADER, request.headers.get('cookie') || cacheStatus === 'STALE'
+    ? 'no-store'
+    : `public, max-age=${ttlSeconds}, stale-while-revalidate=${Math.max(300, ttlSeconds * 2)}`);
+  headers.set('Content-Language', locale);
+  if (!headers.get('Content-Type')) headers.set('Content-Type', 'text/html; charset=utf-8');
+  headers.set('Vary', request.method === 'GET' || request.method === 'HEAD' ? PUBLIC_HTML_VARY : 'Cookie, Host');
+  headers.set('X-Cache', cacheStatus);
+  headers.delete(PUBLIC_SKILL_HTML_CACHE_HEADER);
+  return new Response(response.body, cacheReadStartedAt === undefined
+    ? { headers, status: response.status, statusText: response.statusText }
+    : { headers });
 }
 
 function getPublicDiscoveryHtmlCacheTtl(event: Parameters<Handle>[0]['event']): number {
   return event.route.id === '/' ? HOME_HTML_CACHE_TTL_SECONDS : DISCOVERY_HTML_CACHE_TTL_SECONDS;
-}
-
-function applySkillHtmlCacheHeaders(
-  response: Response,
-  locale: SupportedLocale,
-  cacheStatus: PublicHtmlCacheStatus,
-  hasRequestCookie: boolean
-): Response {
-  return cloneResponseWithHeaders(response, {
-    // Shared caching is handled explicitly through the Worker Cache API with
-    // locale-aware keys. Keep the HTTP response itself out of generic URL-based
-    // caches so locale or auth cookie variants cannot bleed across users.
-    'Cache-Control': 'no-store',
-    [PUBLIC_HTML_CDN_CACHE_HEADER]: hasRequestCookie || cacheStatus === 'STALE'
-      ? 'no-store'
-      : 'public, max-age=300, stale-while-revalidate=600',
-    'Content-Language': locale,
-    'Content-Type': response.headers.get('Content-Type') || 'text/html; charset=utf-8',
-    Vary: 'Cookie, Host',
-    'X-Cache': cacheStatus,
-    [PUBLIC_SKILL_HTML_CACHE_HEADER]: null,
-  });
 }
 
 function isHtmlResponse(response: Response): boolean {
@@ -260,7 +230,9 @@ function isHtmlResponse(response: Response): boolean {
  * A q=0 entry is an opt-out and must not trigger conversion.
  */
 export function acceptsMarkdown(request: Request): boolean {
-  return (request.headers.get('accept') || '').split(',').some((part) => {
+  const accept = request.headers.get('accept');
+  if (!accept || !/text\/markdown/i.test(accept)) return false;
+  return accept.split(',').some((part) => {
     const [mediaType, ...parameters] = part.trim().toLowerCase().split(';');
     if (mediaType.trim() !== 'text/markdown') {
       return false;
@@ -363,10 +335,12 @@ export async function withMarkdownNegotiation(
     return response;
   }
 
+  const markdownRequested = acceptsMarkdown(request);
+  if (!markdownRequested && response.headers.get('Vary') === PUBLIC_HTML_VARY) return response;
   const headers = new Headers(response.headers);
   appendVary(headers, 'Accept');
 
-  if (!acceptsMarkdown(request)) {
+  if (!markdownRequested) {
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
@@ -374,7 +348,7 @@ export async function withMarkdownNegotiation(
     });
   }
 
-  const markdown = htmlToMarkdown(await response.clone().text());
+  const markdown = htmlToMarkdown(await response.text());
   headers.set('Content-Type', 'text/markdown; charset=utf-8');
   // The CDN policy applies to the HTML representation only. Markdown is an
   // explicit content-negotiated response and must execute this negotiation
@@ -412,53 +386,45 @@ function parseSkillPublicHint(hint: string | null): SkillPageVisibility | undefi
   return undefined;
 }
 
+async function readCachedSkillVisibility(slug: string) {
+  return parseSkillPublicHint(await peekCachedText(getSkillPublicHintCacheKey(slug), { allowLegacyFallback: false }));
+}
+
+async function loadSkillVisibility(
+  event: Parameters<Handle>[0]['event'], slug: string
+): Promise<SkillPageVisibility> {
+  const db = event.platform?.env?.DB;
+  if (!db) return null;
+
+  const visibility = await getCurrentSkillVisibility(db, slug);
+  if (visibility) {
+    // Visibility mutations invalidate this hint along with the HTML.
+    await putCachedText(getSkillPublicHintCacheKey(slug), visibility, SKILL_PUBLIC_HINT_CACHE_TTL_SECONDS, {
+      waitUntil: event.platform?.context?.waitUntil?.bind(event.platform.context),
+      contentType: 'text/plain; charset=utf-8',
+    });
+  }
+  return visibility;
+}
+
 function resolveSkillPageVisibility(
-  event: Parameters<Handle>[0]['event'],
-  slug: string
+  event: Parameters<Handle>[0]['event'], slug: string
 ): Promise<SkillPageVisibility> {
   const pending = skillPageVisibilityByEvent.get(event);
-  if (pending) {
-    return pending;
-  }
-
-  const resolution = (async (): Promise<SkillPageVisibility> => {
-    const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
-    const hintKey = getSkillPublicHintCacheKey(slug);
-    const cached = parseSkillPublicHint(await peekCachedText(hintKey, { waitUntil }));
-    if (cached !== undefined) {
-      return cached;
-    }
-
-    const db = event.platform?.env?.DB;
-    if (!db) {
-      return null;
-    }
-
-    const visibility = await getCurrentSkillVisibility(db, slug);
-    if (visibility) {
-      // Visibility mutations invalidate this key through
-      // getSkillPageCacheInvalidationKeys, so caching it is safe; the short
-      // TTL bounds cross-datacenter staleness.
-      await putCachedText(hintKey, visibility, SKILL_PUBLIC_HINT_CACHE_TTL_SECONDS, {
-        waitUntil,
-        contentType: 'text/plain; charset=utf-8',
-      });
-    }
-    return visibility;
-  })();
-
+  if (pending) return pending;
+  const resolution = readCachedSkillVisibility(slug).then(hint => hint ?? loadSkillVisibility(event, slug));
   skillPageVisibilityByEvent.set(event, resolution);
   return resolution;
 }
 
-function publicHtmlCacheHitResponse(cached: Response, startedAt: number, status: PublicHtmlCacheStatus): Response {
+function publicHtmlCacheHitHeaders(cached: Response, startedAt: number, status: PublicHtmlCacheStatus): Headers {
   const headers = new Headers({
     'Content-Type': 'text/html; charset=utf-8',
     'Server-Timing': `ssr_cache;dur=${(performance.now() - startedAt).toFixed(1)};desc="${status}"`,
   });
   const link = cached.headers.get('Link');
   if (link) headers.set('Link', link);
-  return new Response(cached.body, { headers });
+  return headers;
 }
 
 const STATIC_PUBLIC_PAGES = new Set(['/docs', '/docs/cli', '/docs/openclaw', '/privacy', '/terms', '/ca/catala', '/ca/blog']);
@@ -487,9 +453,10 @@ async function resolveStaticPublicHtml(
   const startedAt = performance.now();
   const cached = await peekCachedResponse(key, { waitUntil, allowLegacyFallback: false });
   if (cached && getPublicHtmlCacheStatus(cached, version) === 'HIT') {
-    return cloneResponseWithHeaders(publicHtmlCacheHitResponse(cached, startedAt, 'HIT'), {
-      'Cache-Control': 'no-store', 'X-Cache': 'HIT',
-    });
+    const headers = publicHtmlCacheHitHeaders(cached, startedAt, 'HIT');
+    headers.set('Cache-Control', 'no-store');
+    headers.set('X-Cache', 'HIT');
+    return new Response(cached.body, { headers });
   }
   void cached?.body?.cancel().catch(() => undefined);
   const response = await render();
@@ -502,28 +469,31 @@ async function resolveStaticPublicHtml(
 
 async function maybeRespondWithCachedSkillHtml(
   event: Parameters<Handle>[0]['event'],
-  render: () => Promise<Response>
+  render: () => Promise<Response>,
+  slug: string | null,
+  anonymousDetailRead: boolean
 ): Promise<Response | null> {
-  if (!isSkillHtmlCacheableRequest(event)) {
+  if (!slug || !isSkillHtmlCacheableRequest(event)) {
     return null;
   }
 
-  const slug = getSkillSlugFromPathname(event.url.pathname);
-  if (!slug) {
-    return null;
-  }
-
-  if (await resolveSkillPageVisibility(event, slug) !== 'public') {
-    return null;
-  }
+  const visibility = anonymousDetailRead ? await readCachedSkillVisibility(slug) : await resolveSkillPageVisibility(event, slug);
+  if (visibility !== undefined && visibility !== 'public') return null;
 
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
   const cacheKey = getSkillHtmlCacheKey(event.locals.locale, slug);
   const startedAt = performance.now();
-  const cachedHtml = await peekCachedResponse(cacheKey, { waitUntil });
+  // The v5 HTML keys were introduced after Cache API namespacing.
+  const cachedHtml = await peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false });
   const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, version) : 'MISS';
   if (!cachedHtml || status === 'MISS') {
     void cachedHtml?.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  // A miss can use the detail loader's own access check. Serving stored HTML
+  // always requires the separate, short-lived visibility check.
+  if (visibility === undefined && await loadSkillVisibility(event, slug) !== 'public') {
+    void cachedHtml.body?.cancel().catch(() => undefined);
     return null;
   }
 
@@ -538,36 +508,19 @@ async function maybeRespondWithCachedSkillHtml(
     }, SKILL_HTML_CACHE_TTL_SECONDS, { waitUntil });
   }
 
-  return applySkillHtmlCacheHeaders(
-    publicHtmlCacheHitResponse(cachedHtml, startedAt, status),
-    event.locals.locale,
-    status,
-    Boolean(event.request.headers.get('cookie'))
-  );
+  return applyPublicHtmlCacheHeaders(cachedHtml, event.locals.locale, status,
+    SKILL_HTML_CACHE_TTL_SECONDS, event.request, startedAt);
 }
 
-async function shouldRenderSkillAnonymously(
+function isAnonymousSkillDetailRead(
   event: Parameters<Handle>[0]['event']
-): Promise<boolean> {
-  if (!isSkillRouteRequest(event)) {
-    return false;
-  }
-
-  const slug = getSkillSlugFromPathname(event.url.pathname);
-  if (!slug) {
-    return false;
-  }
-
-  // The page load itself checks visibility and permissions in its slug query.
-  // With no credentials and no HTML cache to consult, a preliminary visibility
-  // lookup would add a serial Cache API read (and a D1 round trip on a miss).
+): boolean {
+  if (!isSkillRouteRequest(event) || event.request.headers.has('authorization')) return false;
   const cookie = event.request.headers.get('cookie');
-  if (event.isDataRequest && !event.request.headers.has('authorization')
-    && (!cookie || cookie === `${LOCALE_COOKIE_NAME}=${event.locals.locale}`)) {
-    return true;
-  }
-
-  return await resolveSkillPageVisibility(event, slug) === 'public';
+  if (cookie && cookie !== `${LOCALE_COOKIE_NAME}=${event.locals.locale}`) return false;
+  // OpenClaw has its own visibility-dependent Markdown responses on direct visits.
+  return event.isDataRequest || (event.request.method === 'GET'
+    && !isOpenClawUserAgent(event.request.headers.get('user-agent')));
 }
 
 async function maybeRespondWithCachedDiscoveryHtml(
@@ -599,13 +552,8 @@ async function maybeRespondWithCachedDiscoveryHtml(
     ), ttl, { waitUntil });
   }
 
-  return applySharedPublicHtmlCacheHeaders(
-    publicHtmlCacheHitResponse(cachedHtml, startedAt, status),
-    event.locals.locale,
-    status,
-    getPublicDiscoveryHtmlCacheTtl(event),
-    Boolean(event.request.headers.get('cookie'))
-  );
+  return applyPublicHtmlCacheHeaders(cachedHtml, event.locals.locale, status,
+    getPublicDiscoveryHtmlCacheTtl(event), event.request, startedAt);
 }
 
 function maybeWriteDiscoveryHtmlCache(
@@ -641,15 +589,16 @@ function maybeWriteDiscoveryHtmlCache(
   const ttlSeconds = getPublicDiscoveryHtmlCacheTtl(event);
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
   // Cache the stream directly; buffering HTML here spends CPU even in waitUntil.
-  const cachedResponse = createPublicHtmlCacheResponse(response, version, ttlSeconds);
+  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), version, ttlSeconds);
   if (cachedResponse) void putCachedResponse(cacheKey, cachedResponse, ttlSeconds, { waitUntil });
 }
 
 function maybeWriteSkillHtmlCache(
   event: Parameters<Handle>[0]['event'],
-  response: Response
+  response: Response,
+  slug: string | null
 ): void {
-  if (!isSkillHtmlCacheableRequest(event)) {
+  if (!slug || !isSkillHtmlCacheableRequest(event)) {
     return;
   }
 
@@ -666,13 +615,8 @@ function maybeWriteSkillHtmlCache(
     return;
   }
 
-  const slug = getSkillSlugFromPathname(event.url.pathname);
-  if (!slug) {
-    return;
-  }
-
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
-  const cachedResponse = createPublicHtmlCacheResponse(response, version, SKILL_HTML_CACHE_TTL_SECONDS);
+  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), version, SKILL_HTML_CACHE_TTL_SECONDS);
   if (!cachedResponse) return;
   void putCachedResponse(getSkillHtmlCacheKey(event.locals.locale, slug), cachedResponse,
     SKILL_HTML_CACHE_TTL_SECONDS, { waitUntil });
@@ -922,30 +866,28 @@ async function maybeRespondWithOpenClawSkillMarkdown(
 }
 
 const baseHandle: Handle = async ({ event, resolve }) => {
+  const pathname = event.url.pathname;
   const shouldForceDefaultLocale = shouldForceDefaultLocaleForPublicPage(
-    event.url.pathname,
+    pathname,
     event.request.method
   );
-  const resolvedLocale = resolveRequestLocale({
-    cookieLocale: isLocalizedPublicPath(event.url.pathname) || shouldForceDefaultLocale ? null : event.cookies.get(LOCALE_COOKIE_NAME),
-    acceptLanguage: shouldForceDefaultLocale ? null : event.request.headers.get('accept-language'),
-    preferDefaultLocale: shouldForceDefaultLocale || shouldUseDefaultLocaleForIndexablePage(
-      event.url.pathname,
-      event.request.method
-    ),
-  });
-  if (isLocalizedPublicPath(event.url.pathname) || isCatalanEditorialPath(event.url.pathname)) {
-    const pathLocale = getPathLocale(event.url.pathname);
-    const cookieLocale = event.cookies.get(LOCALE_COOKIE_NAME);
+  if (isLocalizedPublicPath(pathname) || isCatalanEditorialPath(pathname)) {
+    const pathLocale = getPathLocale(pathname);
+    const cookieLocale = pathLocale === 'en' && !shouldForceDefaultLocale ? event.cookies.get(LOCALE_COOKIE_NAME) : undefined;
     // Japanese and Korean retain the existing cookie-based interface on base
     // routes; explicit SEO prefixes always take precedence over preferences.
-    resolvedLocale.locale = pathLocale === 'en' && !shouldForceDefaultLocale
-      && (cookieLocale === 'ja' || cookieLocale === 'ko') ? cookieLocale : pathLocale;
-    resolvedLocale.source = 'path';
+    event.locals.locale = cookieLocale === 'ja' || cookieLocale === 'ko' ? cookieLocale : pathLocale;
+    event.locals.localeSource = 'path';
+  } else {
+    const resolved = resolveRequestLocale({
+      cookieLocale: shouldForceDefaultLocale ? null : event.cookies.get(LOCALE_COOKIE_NAME),
+      acceptLanguage: shouldForceDefaultLocale ? null : event.request.headers.get('accept-language'),
+      preferDefaultLocale: shouldForceDefaultLocale || shouldUseDefaultLocaleForIndexablePage(pathname, event.request.method),
+    });
+    event.locals.locale = resolved.locale;
+    event.locals.localeSource = resolved.source;
   }
-  event.locals.locale = resolvedLocale.locale;
-  event.locals.localeSource = resolvedLocale.source;
-  event.locals.htmlLang = getHtmlLang(resolvedLocale.locale);
+  event.locals.htmlLang = getHtmlLang(event.locals.locale);
 
   const canonicalHostLocation = getCanonicalHostRedirectLocation(
     event.url,
@@ -955,8 +897,9 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     return buildPermanentRedirectResponse(canonicalHostLocation);
   }
 
-  const canonicalSkillPath = getCanonicalSkillPathFromPathname(stripSeoLocale(event.url.pathname));
-  if (canonicalSkillPath && canonicalSkillPath !== stripSeoLocale(event.url.pathname)) {
+  const unlocalizedPath = stripSeoLocale(pathname);
+  const canonicalSkillPath = getCanonicalSkillPathFromPathname(unlocalizedPath);
+  if (canonicalSkillPath && canonicalSkillPath !== unlocalizedPath) {
     const location = `${localizeHref(canonicalSkillPath, event.locals.locale, true)}${event.url.search}`;
     return buildPermanentRedirectResponse(location);
   }
@@ -996,7 +939,9 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     return cloneResponseWithHeader(response, 'Server-Timing', timings.join(', '));
   };
 
-  const cachedSkillResponse = await maybeRespondWithCachedSkillHtml(event, renderPublicHtml);
+  const anonymousDetailRead = isAnonymousSkillDetailRead(event);
+  const skillSlug = isSkillRouteRequest(event) ? getSkillSlugFromPathname(pathname) : null;
+  const cachedSkillResponse = await maybeRespondWithCachedSkillHtml(event, renderPublicHtml, skillSlug, anonymousDetailRead);
   if (cachedSkillResponse) {
     return applyResponseSecurityHeaders(event.url.pathname, cachedSkillResponse);
   }
@@ -1018,7 +963,8 @@ const baseHandle: Handle = async ({ event, resolve }) => {
   }
 
   const shouldSkipAuthForHome = isHomeRouteRequest(event);
-  const shouldSkipAuthForSharedSkill = await shouldRenderSkillAnonymously(event);
+  const shouldSkipAuthForSharedSkill = skillSlug && (anonymousDetailRead
+    || await resolveSkillPageVisibility(event, skillSlug) === 'public');
   const shouldSkipAuthForPublicDiscovery = isPublicDiscoveryRouteRequest(event);
 
   // During build or if env is not available, skip auth
@@ -1030,40 +976,23 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     || shouldSkipAuthForPublicDiscovery
   ) {
     const response = await renderPublicHtml();
-    const skillCacheWriteCandidate = isSkillHtmlCacheableRequest(event) ? response.clone() : null;
     const shouldApplySharedPublicHtmlOptimization = isPublicDiscoveryHtmlCacheableRequest(event)
       && isHtmlResponse(response);
-    const discoveryCacheWriteCandidate = shouldApplySharedPublicHtmlOptimization
-      ? response.clone()
-      : null;
+    maybeWriteSkillHtmlCache(event, response, skillSlug);
+    if (shouldApplySharedPublicHtmlOptimization) maybeWriteDiscoveryHtmlCache(event, response);
     const shouldApplySkillHtmlOptimization = response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
       && isHtmlResponse(response);
-    const optimizedResponse = shouldApplySharedPublicHtmlOptimization
-      ? applySharedPublicHtmlCacheHeaders(
+    const optimizedResponse = shouldApplySharedPublicHtmlOptimization || shouldApplySkillHtmlOptimization
+      ? applyPublicHtmlCacheHeaders(
         response,
         event.locals.locale,
         'MISS',
-        getPublicDiscoveryHtmlCacheTtl(event),
-        Boolean(event.request.headers.get('cookie'))
+        shouldApplySharedPublicHtmlOptimization ? getPublicDiscoveryHtmlCacheTtl(event) : SKILL_HTML_CACHE_TTL_SECONDS,
+        event.request
       )
-      : shouldApplySkillHtmlOptimization
-        ? applySkillHtmlCacheHeaders(
-          response,
-          event.locals.locale,
-          'MISS',
-          Boolean(event.request.headers.get('cookie'))
-        )
-        : response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
-          ? cloneResponseWithoutHeader(response, PUBLIC_SKILL_HTML_CACHE_HEADER)
-          : response;
-
-    if (skillCacheWriteCandidate) {
-      maybeWriteSkillHtmlCache(event, skillCacheWriteCandidate);
-    }
-
-    if (discoveryCacheWriteCandidate) {
-      maybeWriteDiscoveryHtmlCache(event, discoveryCacheWriteCandidate);
-    }
+      : response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
+        ? cloneResponseWithoutHeader(response, PUBLIC_SKILL_HTML_CACHE_HEADER)
+        : response;
 
     return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse);
   }
@@ -1172,23 +1101,20 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     auth,
     building,
   });
-  const skillCacheWriteCandidate = isSkillHtmlCacheableRequest(event) ? response.clone() : null;
+  maybeWriteSkillHtmlCache(event, response, skillSlug);
   const shouldApplySkillHtmlOptimization = response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
     && isHtmlResponse(response);
   const optimizedResponse = shouldApplySkillHtmlOptimization
-    ? applySkillHtmlCacheHeaders(
+    ? applyPublicHtmlCacheHeaders(
       response,
       event.locals.locale,
       'MISS',
-      Boolean(event.request.headers.get('cookie'))
+      SKILL_HTML_CACHE_TTL_SECONDS,
+      event.request
     )
     : response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
       ? cloneResponseWithoutHeader(response, PUBLIC_SKILL_HTML_CACHE_HEADER)
       : response;
-
-  if (skillCacheWriteCandidate) {
-    maybeWriteSkillHtmlCache(event, skillCacheWriteCandidate);
-  }
 
   return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse);
 };
@@ -1265,15 +1191,16 @@ export function withAuthHintCookie(request: Request, pathname: string, response:
     return response;
   }
 
+  if (!sessionCookieMutation && !hasSessionCookie && isPublicHtmlCdnCacheable(response)) {
+    // A deletion cookie would prevent the CDN from caching this anonymous page.
+    return response;
+  }
   const headers = new Headers(response.headers);
   if (sessionCookieMutation === 'delete') {
     headers.append('set-cookie', AUTH_HINT_DELETE_VALUE);
   } else if (hasSessionCookie || sessionCookieMutation === 'set') {
     headers.append('set-cookie', AUTH_HINT_SET_VALUE);
-  } else if (!isPublicHtmlCdnCacheable(response)) {
-    // A deletion cookie would make an otherwise anonymous public SSR response
-    // uncacheable at the CDN. Public responses are intentionally anonymous;
-    // the hint is refreshed on the next authenticated HTML response.
+  } else {
     headers.append('set-cookie', AUTH_HINT_DELETE_VALUE);
   }
   return new Response(response.body, {

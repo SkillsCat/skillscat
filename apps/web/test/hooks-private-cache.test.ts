@@ -47,11 +47,11 @@ vi.mock('$lib/server/auth/request-user', () => ({
   resolveTokenBackedIdentity: mocks.resolveTokenBackedIdentity,
 }));
 
-function skillEvent() {
+function skillEvent(headers?: HeadersInit) {
   const url = new URL('https://skills.cat/skills/acme/private-skill');
   return {
     url,
-    request: new Request(url),
+    request: new Request(url, { headers }),
     route: { id: '/skills/[owner]/[...name]' },
     params: { owner: 'acme', name: 'private-skill' },
     platform: {
@@ -140,7 +140,10 @@ describe('skill HTML cache visibility hint', () => {
       if (key.includes('page:skill:public')) return 'public';
       return null;
     });
-    mocks.peekCachedResponse.mockImplementation(async () => new Response('<html>cached public content</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build' } }));
+    const link = '</_app/entry.js>; rel="modulepreload"';
+    mocks.peekCachedResponse.mockImplementation(async () => new Response('<html>cached public content</html>', {
+      headers: { 'X-Skillscat-Html-Build': 'test-build', Link: link, 'Cache-Control': 'public, max-age=300' },
+    }));
     const { handle } = await import('../src/hooks.server');
     const resolve = privateResolve();
 
@@ -149,6 +152,10 @@ describe('skill HTML cache visibility hint', () => {
 
     expect(body).toContain('cached public content');
     expect(response.headers.get('X-Cache')).toBe('HIT');
+    expect(response.headers.get('Link')).toBe(link);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.get('Server-Timing')).toContain('ssr_cache');
+    expect(response.headers.has('X-Skillscat-Html-Build')).toBe(false);
     expect(mocks.getCurrentSkillVisibility).not.toHaveBeenCalled();
     expect(mocks.createAuth).not.toHaveBeenCalled();
     expect(resolve).not.toHaveBeenCalled();
@@ -169,7 +176,7 @@ describe('skill HTML cache visibility hint', () => {
     expect(mocks.getCurrentSkillVisibility).not.toHaveBeenCalled();
   });
 
-  it('does not serve cached public HTML when the cached hint says private, without touching D1', async () => {
+  it('checks credentialed requests for private visibility before even opening the HTML cache', async () => {
     mocks.peekCachedText.mockImplementation(async (key: string) => {
       if (key.includes('page:skill:public')) return 'private';
       return null;
@@ -178,7 +185,7 @@ describe('skill HTML cache visibility hint', () => {
     const { handle } = await import('../src/hooks.server');
     const resolve = privateResolve();
 
-    const response = await handle({ event: skillEvent(), resolve } as never);
+    const response = await handle({ event: skillEvent({ authorization: 'Bearer test' }), resolve } as never);
     const body = await response.text();
 
     expect(body).toContain('private response');
@@ -214,7 +221,7 @@ describe('skill HTML cache visibility hint', () => {
     const { handle } = await import('../src/hooks.server');
     const resolve = privateResolve();
 
-    const response = await handle({ event: skillEvent(), resolve } as never);
+    const response = await handle({ event: skillEvent({ cookie: 'better-auth.session_token=test' }), resolve } as never);
     const body = await response.text();
 
     expect(body).toContain('private response');
@@ -230,15 +237,18 @@ describe('skill HTML cache visibility hint', () => {
     expect(resolve).toHaveBeenCalledOnce();
   });
 
-  it('skips auth after a single D1 lookup when the uncached skill is public', async () => {
-    mocks.getCurrentSkillVisibility.mockResolvedValue('public');
+  it('uses the anonymous detail load on an HTML miss and publishes its public hint once', async () => {
     const { handle } = await import('../src/hooks.server');
-    const resolve = privateResolve();
+    const resolve = vi.fn(async () => new Response('<html>public</html>', {
+      headers: { 'Content-Type': 'text/html', 'X-Skillscat-Public-Skill-Cache': '1' },
+    }));
 
     const response = await handle({ event: skillEvent(), resolve } as never);
     await response.text();
 
-    expect(mocks.getCurrentSkillVisibility).toHaveBeenCalledTimes(1);
+    expect(mocks.peekCachedText).toHaveBeenCalledOnce();
+    expect(mocks.getCurrentSkillVisibility).not.toHaveBeenCalled();
+    expect(mocks.putCachedText).toHaveBeenCalledOnce();
     expect(mocks.putCachedText).toHaveBeenCalledWith(
       expect.stringContaining('page:skill:public'),
       'public',
@@ -247,5 +257,22 @@ describe('skill HTML cache visibility hint', () => {
     );
     expect(mocks.createAuth).not.toHaveBeenCalled();
     expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it.each(['private', 'unlisted', null])('rejects an otherwise valid cached page after visibility changes to %s', async (visibility) => {
+    mocks.peekCachedResponse.mockResolvedValue(new Response('old public content', {
+      headers: { 'X-Skillscat-Html-Build': 'test-build' },
+    }));
+    mocks.getCurrentSkillVisibility.mockResolvedValue(visibility);
+    const { handle } = await import('../src/hooks.server');
+    const event = skillEvent();
+    const resolve = vi.fn(async () => new Response('current anonymous result', {
+      headers: { 'content-type': 'text/html' },
+    }));
+    const response = await handle({ event, resolve } as never);
+    expect(await response.text()).toBe('current anonymous result');
+    expect(mocks.getCurrentSkillVisibility).toHaveBeenCalledOnce();
+    expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+    expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
   });
 });
