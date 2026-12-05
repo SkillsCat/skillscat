@@ -1,6 +1,6 @@
 {
   "name": "skillscat",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "CLI for installing AI agent skills from SkillsCat registry",
   "type": "module",
   "bin": {
