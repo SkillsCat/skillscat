@@ -10,6 +10,7 @@ const TEST_TOKEN = process.env.SKILLSCAT_TEST_TOKEN || 'sk_test_local_token';
 const SKILL_MD_V1 = `---
 name: Test Skill
 description: Example skill
+license: MIT
 ---
 # Test Skill
 Hello from v1.
@@ -18,6 +19,7 @@ Hello from v1.
 const SKILL_MD_V2 = `---
 name: Test Skill
 description: Example skill updated
+license: MIT
 ---
 # Test Skill
 Hello from v2.
@@ -93,6 +95,7 @@ function mockGitHubFetch(content: string, sha = 'sha1') {
 const SKILL_MD_KEBAB = `---
 name: Kebab Skill
 description: Kebab-named skill
+license: MIT
 ---
 # Kebab Skill
 Hello from kebab.
@@ -101,6 +104,7 @@ Hello from kebab.
 const SKILL_MD_OTHER = `---
 name: other-skill
 description: Other skill
+license: MIT
 ---
 # Other Skill
 Hello from other.

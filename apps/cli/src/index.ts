@@ -53,8 +53,9 @@ program
   .option('-r, --repo', 'Treat <source> as a repository instead of an exact published skill slug')
   .option('-s, --skill <skills...>', 'Install specific skills by name or relative path')
   .option('-l, --list', 'List available skills without installing')
-  .option('-y, --yes', 'Skip prompts and keep different existing copies unless --force is set')
+  .option('-y, --yes', 'Skip standard prompts (still blocks skills with license risk unless --accept-license-risk is set)')
   .option('-f, --force', 'Overwrite existing skills')
+  .option('--accept-license-risk', 'Proceed with installing skills that have restrictive, unverified, or missing licenses')
   .addHelpText('after', agentHelp)
   .action(add);
 

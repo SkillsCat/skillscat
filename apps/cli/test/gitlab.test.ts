@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const source = { platform: 'gitlab' as const, owner: 'group/sub', repo: 'repo', branch: 'feature/test&demo', path: 'skills/demo' };
-const content = '---\nname: demo\ndescription: example\n---\n# Demo';
+const content = '---\nname: demo\ndescription: example\nlicense: MIT\n---\n# Demo';
 
 describe('GitLab file downloads', () => {
   beforeEach(async () => {

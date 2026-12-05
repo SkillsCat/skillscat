@@ -3,10 +3,20 @@ import { posix as pathPosix } from 'node:path';
 import { CLI_USER_AGENT } from '../../version';
 import type { RepoSource, SkillCompanionFile, SkillInfo } from './source';
 import { SKILL_DISCOVERY_PATHS, parseSkillFrontmatter } from './source';
+import {
+  assessLicenseFile,
+  assessSkillLicense,
+  inLicenseScope,
+  isLicenseFile,
+  LICENSE_TEXT_LIMIT,
+  unknownLicense,
+  type LicenseAssessment,
+} from './license';
 import { calculateContentHash } from '../storage/cache';
 import { cacheGitHubBlob, cacheGitHubTree, getCachedGitHubBlob, getCachedGitHubTree } from '../storage/github-cache';
 import { githubRequest } from '../core/github-request';
 import { fetchWithTimeout } from '../core/fetch';
+import { verboseLog } from '../core/verbose';
 
 const GITHUB_API = 'https://api.github.com';
 const GITHUB_RAW = 'https://raw.githubusercontent.com';
@@ -26,6 +36,7 @@ interface GitHubTreeItem {
   type: 'blob' | 'tree';
   sha: string;
   mode?: string;
+  size?: number;
 }
 
 interface GitHubContent {
@@ -53,11 +64,25 @@ interface GitLabFile {
 interface GitHubRepoInfo {
   default_branch: string;
   private?: boolean;
+  license?: { spdx_id?: string | null; name?: string | null } | null;
+}
+
+interface GitHubRepoLicenseInfo {
+  path: string;
+  sha: string;
+  spdxId: string | null;
+}
+
+export interface GitLabRepoLicenseCache {
+  branchPromise?: Promise<string>;
+  treePromise?: Promise<{ path: string; type: string; mode?: string }[]>;
+  fileBytesByPath: Map<string, Promise<Buffer>>;
 }
 
 export interface GitHubRepoSnapshot {
   matches(source: RepoSource): boolean;
   getBranch(): Promise<string>;
+  getRepoLicenseInfo(): Promise<GitHubRepoLicenseInfo | null>;
   getTree(): Promise<GitHubTreeItem[]>;
   getPathMap(): Promise<Map<string, GitHubTreeItem>>;
   getTreeItem(path: string): Promise<GitHubTreeItem | null>;
@@ -69,6 +94,7 @@ export interface GitHubRepoSnapshot {
 class CachedGitHubRepoSnapshot implements GitHubRepoSnapshot {
   private readonly explicitBranch?: string;
   private repoInfoPromise?: Promise<GitHubRepoInfo>;
+  private repoLicensePromise?: Promise<GitHubRepoLicenseInfo | null>;
   private branchPromise?: Promise<string>;
   private treePromise?: Promise<GitHubTreeItem[]>;
   private pathMapPromise?: Promise<Map<string, GitHubTreeItem>>;
@@ -97,6 +123,30 @@ class CachedGitHubRepoSnapshot implements GitHubRepoSnapshot {
         : this.getRepoInfo().then(info => info.default_branch);
     }
     return this.branchPromise;
+  }
+
+  getRepoLicenseInfo(): Promise<GitHubRepoLicenseInfo | null> {
+    if (!this.repoLicensePromise) {
+      this.repoLicensePromise = this.getBranch()
+        .then(async (branch) => {
+          const response = await githubRequest(
+            `${GITHUB_API}/repos/${this.owner}/${this.repo}/license?ref=${encodeURIComponent(branch)}`
+          );
+          if (!response.ok) return null;
+          const data = await response.json() as {
+            path?: string;
+            sha?: string;
+            license?: { spdx_id?: string | null } | null;
+          };
+          const normalizedPath = data.path ? normalizeRepoPath(data.path) : '';
+          const sha = typeof data.sha === 'string' ? data.sha.trim() : '';
+          const spdxId = data.license?.spdx_id?.trim() || null;
+          if (!normalizedPath || !sha || !spdxId || spdxId === 'NOASSERTION') return null;
+          return { path: normalizedPath, sha, spdxId };
+        })
+        .catch(() => null);
+    }
+    return this.repoLicensePromise;
   }
 
   getTree(): Promise<GitHubTreeItem[]> {
@@ -417,9 +467,9 @@ async function fetchGitLabFile(owner: string, repo: string, path: string, ref: s
 /**
  * Fetch repository tree from GitLab
  */
-async function fetchGitLabTree(owner: string, repo: string, branch: string): Promise<{ path: string; type: string }[]> {
+async function fetchGitLabTree(owner: string, repo: string, branch: string): Promise<{ path: string; type: string; mode?: string }[]> {
   const projectPath = encodeURIComponent(`${owner}/${repo}`);
-  const items: { path: string; type: string }[] = [];
+  const items: { path: string; type: string; mode?: string }[] = [];
   let page = 1;
 
   while (true) {
@@ -432,7 +482,7 @@ async function fetchGitLabTree(owner: string, repo: string, branch: string): Pro
 
     if (!response.ok) throw new Error(`Failed to fetch GitLab repository tree (${response.status})`);
 
-    const data = await response.json() as { path: string; type: string }[];
+    const data = await response.json() as { path: string; type: string; mode?: string }[];
     if (data.length === 0) break;
 
     items.push(...data);
@@ -760,4 +810,108 @@ export async function checkSkillUpdate(
 
   const hasUpdate = skill.sha !== currentSha;
   return { hasUpdate, latestSha: skill.sha };
+}
+
+export async function assessGitSkillLicense(
+  source: RepoSource,
+  skillFilePath: string,
+  markdown: string,
+  options?: {
+    githubSnapshot?: GitHubRepoSnapshot | null;
+    gitlabCacheByRepo?: Map<string, GitLabRepoLicenseCache>;
+  }
+): Promise<LicenseAssessment> {
+  const normalizedSkillFilePath = normalizeRepoPath(skillFilePath);
+  const skillDir = getRepoDirPath(normalizedSkillFilePath);
+
+  try {
+    if (source.platform === 'gitlab') {
+      const repoKey = `${source.owner}/${source.repo}@${source.branch ?? ''}`.toLowerCase();
+      let repoCache = options?.gitlabCacheByRepo?.get(repoKey);
+      if (!repoCache) {
+        repoCache = { fileBytesByPath: new Map() };
+        options?.gitlabCacheByRepo?.set(repoKey, repoCache);
+      }
+      if (!repoCache.branchPromise) {
+        repoCache.branchPromise = source.branch
+          ? Promise.resolve(source.branch)
+          : getGitLabDefaultBranch(source.owner, source.repo);
+      }
+      const branch = await repoCache.branchPromise;
+      if (!repoCache.treePromise) {
+        repoCache.treePromise = fetchGitLabTree(source.owner, source.repo, branch);
+      }
+      const tree = await repoCache.treePromise;
+      const scoped = tree.filter((item) => {
+        const normalizedPath = normalizeRepoPath(item.path);
+        return (item.type === 'blob' || item.type === 'file')
+          && isLicenseFile(normalizedPath)
+          && inLicenseScope(normalizedPath, skillDir);
+      });
+      if (scoped.length > 4) return unknownLicense('multiple_license_files');
+
+      const notices: LicenseAssessment[] = [];
+      for (const item of scoped) {
+        const normalizedPath = normalizeRepoPath(item.path);
+        if (item.mode === '120000') return unknownLicense(normalizedPath);
+        let bytesPromise = repoCache.fileBytesByPath.get(normalizedPath);
+        if (!bytesPromise) {
+          bytesPromise = fetchGitLabFileBytes(source.owner, source.repo, item.path, branch);
+          repoCache.fileBytesByPath.set(normalizedPath, bytesPromise);
+        }
+        const bytes = await bytesPromise;
+        if (bytes.byteLength > LICENSE_TEXT_LIMIT) return unknownLicense(normalizedPath);
+        notices.push(assessLicenseFile(bytes.toString('utf-8'), normalizedPath));
+      }
+      const inherited = notices.find((notice) => {
+        const directory = notice.source.split('/').slice(0, -1).join('/');
+        return !directory || directory === skillDir || skillDir.startsWith(directory + '/');
+      });
+      return assessSkillLicense(markdown, notices, inherited, skillDir);
+    }
+
+    const snapshot = getMatchingGitHubSnapshot(source, options?.githubSnapshot) ?? createGitHubRepoSnapshot(source);
+    if (!snapshot) return unknownLicense('license_check_failed');
+
+    const tree = await snapshot.getTree();
+    const scoped = tree.filter((item) => {
+      const normalizedPath = normalizeRepoPath(item.path);
+      return item.type === 'blob'
+        && isLicenseFile(normalizedPath)
+        && inLicenseScope(normalizedPath, skillDir);
+    });
+    if (scoped.length > 4) return unknownLicense('multiple_license_files');
+
+    const notices: LicenseAssessment[] = [];
+    for (const item of scoped) {
+      const normalizedPath = normalizeRepoPath(item.path);
+      if (item.mode === '120000') return unknownLicense(normalizedPath);
+      if (typeof item.size === 'number' && item.size > LICENSE_TEXT_LIMIT) {
+        return unknownLicense(normalizedPath);
+      }
+      const bytes = await snapshot.getFileBytes(item.path, item);
+      if (bytes.byteLength > LICENSE_TEXT_LIMIT) return unknownLicense(normalizedPath);
+      const text = bytes.toString('utf-8');
+      let assessment = assessLicenseFile(text, normalizedPath);
+      if (!normalizedPath.includes('/') && assessment.status === 'unknown') {
+        const rootLicense = await snapshot.getRepoLicenseInfo();
+        if (rootLicense && rootLicense.path === normalizedPath && rootLicense.sha === item.sha && rootLicense.spdxId) {
+          assessment = assessLicenseFile(text, normalizedPath, rootLicense.spdxId);
+        }
+      }
+      notices.push(assessment);
+    }
+
+    const inherited = notices.find((notice) => {
+      const directory = notice.source.split('/').slice(0, -1).join('/');
+      return !directory || directory === skillDir || skillDir.startsWith(directory + '/');
+    });
+    return assessSkillLicense(markdown, notices, inherited, skillDir);
+  } catch (err) {
+    verboseLog('License verification failed for %s/%s: %s', source.owner, source.repo, err instanceof Error ? err.message : String(err));
+    if (err instanceof Error && err.message.includes('truncated response')) {
+      return unknownLicense('incomplete_tree');
+    }
+    return unknownLicense('license_check_failed');
+  }
 }

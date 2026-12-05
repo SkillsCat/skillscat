@@ -14,6 +14,7 @@ type TreeEntry = {
   type: 'blob' | 'tree';
   sha: string;
   mode?: string;
+  size?: number;
 };
 
 interface CacheRecordBase {

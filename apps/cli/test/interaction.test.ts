@@ -29,7 +29,7 @@ function mockRegistry() {
     if (path.endsWith('/track-install')) return Response.json({});
     for (const entry of catalog) {
       const document = content(entry.name, state.version);
-      if (path === '/registry/skill/' + entry.slug) return Response.json({ ...entry, owner: 'owner', repo: 'repo', content: document });
+      if (path === '/registry/skill/' + entry.slug) return Response.json({ ...entry, owner: 'owner', repo: 'repo', licenseStatus: 'redistributable', license: 'MIT', content: document });
       if (path === '/api/skills/' + entry.slug + '/files') return Response.json({ files: [{ path: 'SKILL.md', content: document }, ...state.companions] });
     }
     return new Response(null, { status: 404 });
@@ -113,7 +113,7 @@ describe('CLI user workflows', () => {
       const url = new URL(String(input));
       requests.push(url);
       if (url.pathname === '/registry/skill/' + entry.slug) return Response.json({ ...entry, githubUrl: '',
-        owner: 'owner', repo: 'display-name', visibility, content: content(entry.name, 'v1') });
+        owner: 'owner', repo: 'display-name', visibility, licenseStatus: visibility === 'private' ? undefined : 'redistributable', content: content(entry.name, 'v1') });
       return new Response(null, { status: 503 });
     }));
     const result = await runCommand(() => add(entry.slug, { yes: true, agent: ['codex'] }));

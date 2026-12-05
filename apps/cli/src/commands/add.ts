@@ -3,11 +3,20 @@ import { join } from 'node:path';
 import pc from 'picocolors';
 import { parseSource } from '../utils/source/source';
 import {
+  assessGitSkillLicense,
   createGitHubRepoSnapshot,
   discoverSkills,
   fetchSkillCompanionFilesWithOptions,
   type GitHubRepoSnapshot,
+  type GitLabRepoLicenseCache,
 } from '../utils/source/git';
+import {
+  hasLicenseRisk,
+  isSkillLicenseStatus,
+  readSkillLicenseDeclaration,
+  unknownLicense,
+  type LicenseAssessment,
+} from '../utils/source/license';
 import {
   fetchSkill,
   fetchInstallBundle,
@@ -23,7 +32,7 @@ import {
 } from '../utils/agents/agents';
 import { recordInstallation } from '../utils/storage/db';
 import { trackInstallation } from '../utils/api/tracking';
-import { cancelled, dataTable, hint, quoteShellArgument, success, error, warn, info, spinner } from '../utils/core/ui';
+import { box, cancelled, dataTable, hint, PromptInputClosedError, quoteShellArgument, success, error, warn, info, spinner } from '../utils/core/ui';
 import { confirm, selectMany } from '../utils/core/prompts';
 import { chooseInstallAgents, resolveAgentIds } from '../utils/agents/select';
 import { getPublishedRepoSkills, inspectRepository, normalizeSkillPath, skillNameOrPathMatches } from '../utils/source/inspection';
@@ -47,6 +56,7 @@ export interface AddOptions {
   list?: boolean;
   yes?: boolean;
   force?: boolean;
+  acceptLicenseRisk?: boolean;
 }
 
 interface ResolvedInstallSkill {
@@ -55,6 +65,9 @@ interface ResolvedInstallSkill {
   registrySlug?: string;
   updateStrategy: 'git' | 'registry';
   trackingSlug: string;
+  visibility?: 'public' | 'private' | 'unlisted';
+  licenseAssessment?: LicenseAssessment | null;
+  upstreamUrl?: string;
   cacheOwner?: string;
   cacheRepo?: string;
   cachePath?: string;
@@ -209,6 +222,11 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     if (!selectedEntries.length) { cancelled('Installation cancelled.'); return; }
   }
 
+  await resolveLicenseAssessmentsForInstall(selectedEntries, githubSnapshot);
+  if (!await confirmLicenseRisks(selectedEntries, options, source, explicitRepoInstall)) {
+    return;
+  }
+
   const targetAgents = explicitTargetAgents ?? await chooseInstallAgents(isGlobal, interactive && !options.yes);
   if (!targetAgents.length) { cancelled('Installation cancelled.'); return; }
   const usedFallbackAgent = !explicitTargetAgents && targetAgents.length === 1 && targetAgents[0].id === FALLBACK_AGENT_ID;
@@ -347,9 +365,14 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     }
   }
 
+  const hasRestrictedGitSkill = selectedEntries.some(
+    (entry) => entry.updateStrategy === 'git' && entry.licenseAssessment?.status === 'restricted'
+  );
+
   if (
     installed > 0 &&
     wroteGitDiscoveredSkill &&
+    !hasRestrictedGitSkill &&
     repoSource.platform === 'github' &&
     !isExplicitGitHubRefSource &&
     isDefaultRegistry()
@@ -547,6 +570,8 @@ async function fetchRegistryResolvedSkills(
         repo: full.repo || summary.repo,
         githubUrl: full.githubUrl || summary.githubUrl || '',
         visibility: full.visibility ?? summary.visibility,
+        license: full.license ?? summary.license,
+        licenseStatus: full.licenseStatus ?? summary.licenseStatus,
       };
       resolved.push(toRegistryResolvedSkill(exact, summary.slug));
     } catch (err) {
@@ -600,11 +625,14 @@ function getRegistrySummaryIdentityKey(summary: RegistryRepoSkillSummary): strin
 }
 
 function toGitResolvedSkill(skill: SkillInfo, repoSource: RepoSource): ResolvedInstallSkill {
+  const upstreamHost = repoSource.platform === 'gitlab' ? 'https://gitlab.com' : 'https://github.com';
   return {
     skill,
     installSource: repoSource,
     updateStrategy: 'git',
     trackingSlug: `${repoSource.owner}/${repoSource.repo}`,
+    visibility: 'public',
+    upstreamUrl: `${upstreamHost}/${repoSource.owner}/${repoSource.repo}`,
     cacheOwner: repoSource.owner,
     cacheRepo: repoSource.repo,
     cachePath: normalizeSkillPath(skill.path) || normalizeSkillPath(repoSource.path),
@@ -620,6 +648,15 @@ function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string
   const registrySlug = getRegistrySlug(skill, fallbackInput);
   const normalizedSkillPath = normalizeSkillPath(skill.skillPath);
   const skillPath = toSkillFilePath(normalizedSkillPath);
+  const licenseAssessment: LicenseAssessment | null = skill.visibility === 'private'
+    ? null
+    : isSkillLicenseStatus(skill.licenseStatus)
+      ? {
+          status: skill.licenseStatus,
+          label: skill.license ?? null,
+          source: skill.licenseSource || 'registry',
+        }
+      : readSkillLicenseDeclaration(skill.content) ?? unknownLicense('registry');
 
   return {
     skill: {
@@ -633,10 +670,191 @@ function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string
     registrySlug,
     updateStrategy: 'registry',
     trackingSlug: registrySlug,
+    visibility: skill.visibility,
+    licenseAssessment,
+    upstreamUrl: skill.githubUrl || undefined,
     cacheOwner: parsedGitSource?.owner || skill.owner,
     cacheRepo: parsedGitSource?.repo || skill.repo,
     cachePath: normalizeSkillPath(parsedGitSource?.path) || normalizedSkillPath,
   };
+}
+
+async function resolveLicenseAssessmentsForInstall(
+  entries: ResolvedInstallSkill[],
+  githubSnapshot?: GitHubRepoSnapshot | null
+): Promise<void> {
+  const gitlabCacheByRepo = new Map<string, GitLabRepoLicenseCache>();
+  for (const entry of entries) {
+    if (entry.visibility === 'private') continue;
+    if (entry.licenseAssessment !== undefined) continue;
+    if (entry.updateStrategy !== 'git' || !entry.installSource) continue;
+
+    entry.licenseAssessment = await assessGitSkillLicense(
+      entry.installSource,
+      entry.skill.path,
+      entry.skill.content,
+      { githubSnapshot, gitlabCacheByRepo }
+    );
+  }
+}
+
+function formatLicenseStatusLabel(status: LicenseAssessment['status']): string {
+  switch (status) {
+    case 'restricted':
+      return 'Restricted / Proprietary';
+    case 'pending':
+      return 'Pending verification';
+    case 'unknown':
+      return 'No recognized license';
+    default:
+      return 'Redistributable';
+  }
+}
+
+function formatLicenseEvidence(entry: ResolvedInstallSkill): string {
+  const raw = entry.licenseAssessment?.source?.replace(/^[0-9a-f]{7,40}:/i, '') ?? '';
+  if (raw.startsWith('removed:')) {
+    return `Removed ${raw.slice('removed:'.length) || 'license file'}`;
+  }
+  switch (raw) {
+    case 'missing_license_file':
+      return 'No LICENSE file found';
+    case 'incomplete_tree':
+      return 'Repository tree truncated';
+    case 'multiple_license_files':
+      return 'Multiple license files';
+    case 'license_revision_mismatch':
+      return 'License revision mismatch';
+    case 'license_check_failed':
+      return 'Unable to verify upstream license';
+    case 'source_unavailable':
+      return 'Upstream repository unavailable';
+    case 'missing_revision':
+      return 'Missing repository commit revision';
+    case 'missing_skill':
+      return 'Skill file missing in upstream revision';
+    case 'incomplete_bundle':
+      return 'Uploaded bundle incomplete';
+    case 'invalid_upload_path':
+      return 'Invalid file path in uploaded bundle';
+    case 'registry':
+      return entry.registrySlug || 'registry';
+    default:
+      return raw || entry.upstreamUrl || entry.registrySlug || '—';
+  }
+}
+
+function formatAcceptLicenseCommand(
+  source: string,
+  options: AddOptions,
+  repo: boolean,
+  entries: ResolvedInstallSkill[] = []
+): string {
+  const singlePublishedSlug = entries.length === 1 && entries[0]?.registrySlug ? entries[0].registrySlug : null;
+  const target = singlePublishedSlug ?? source;
+  const parts = ['npx', 'skillscat', 'add', target];
+  if (!singlePublishedSlug) {
+    if (repo) parts.push('--repo');
+    if (options.skill?.length) parts.push('--skill', ...options.skill);
+  }
+  if (options.globalAgent && options.globalAgent.length > 0) {
+    parts.push('--global-agent', ...options.globalAgent);
+  } else if (options.global) {
+    parts.push('--global');
+  }
+  if (options.agent && options.agent.length > 0) {
+    parts.push('--agent', ...options.agent);
+  }
+  if (options.yes) parts.push('--yes');
+  if (options.force) parts.push('--force');
+  parts.push('--accept-license-risk');
+  return parts.map((part) => quoteShellArgument(part)).join(' ');
+}
+
+async function confirmLicenseRisks(
+  entries: ResolvedInstallSkill[],
+  options: AddOptions,
+  source: string,
+  explicitRepoInstall: boolean
+): Promise<boolean> {
+  const riskyEntries = entries.filter((entry) => hasLicenseRisk(entry.licenseAssessment, entry.visibility));
+  if (riskyEntries.length === 0) return true;
+
+  warn(`License risk detected for ${riskyEntries.length} skill(s):`);
+  dataTable(
+    'Skills with licensing concerns:',
+    ['Skill', 'Status', 'License', 'Evidence'],
+    riskyEntries.map((entry) => [
+      entry.skill.name,
+      formatLicenseStatusLabel(entry.licenseAssessment!.status),
+      entry.licenseAssessment!.label || 'None detected',
+      formatLicenseEvidence(entry),
+    ])
+  );
+
+  const hasRestricted = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'restricted');
+  const hasUnknown = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'unknown');
+  const hasPending = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'pending');
+
+  const lines: string[] = [];
+  if (hasRestricted) {
+    lines.push('• Restricted or proprietary terms were detected (e.g., written permission required, no redistribution, or non-commercial use only). Installing or using these files without authorization from the rights holder may violate their license.');
+  }
+  if (hasUnknown) {
+    lines.push('• No recognized open-source license was found, or the terms are custom/ambiguous. Publicly visible repositories without an explicit license remain all rights reserved by default.');
+  }
+  if (hasPending) {
+    lines.push('• SkillsCat has not finished verifying the license terms for one or more skills.');
+  }
+  lines.push('SkillsCat does not grant you any license to third-party skills. Review the upstream license before installing or using these files. You proceed at your own legal risk.');
+
+  const upstreamUrls = Array.from(new Set(
+    riskyEntries
+      .map((entry) => entry.upstreamUrl)
+      .filter((url): url is string => Boolean(url))
+  ));
+  if (upstreamUrls.length > 0) {
+    lines.push(`Upstream: ${upstreamUrls.join(', ')}`);
+  }
+
+  box(lines.join('\n'), 'License Risk Warning');
+
+  if (options.acceptLicenseRisk) {
+    warn('Proceeding because --accept-license-risk was provided. You are responsible for complying with the upstream license.');
+    return true;
+  }
+
+  if (options.yes) {
+    error('Installation blocked due to license risk.');
+    hint(
+      'Review the upstream license first. To install anyway at your own risk:',
+      formatAcceptLicenseCommand(source, options, explicitRepoInstall, entries)
+    );
+    process.exit(1);
+  }
+
+  let proceed = false;
+  try {
+    proceed = await confirm('Proceed with installation and accept all license risks?', false);
+  } catch (err) {
+    if (err instanceof PromptInputClosedError) {
+      error('Installation blocked due to license risk. Rerun interactively to confirm or pass --accept-license-risk.');
+      hint(
+        'To install anyway at your own risk:',
+        formatAcceptLicenseCommand(source, { ...options, yes: true }, explicitRepoInstall, entries)
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
+
+  if (!proceed) {
+    cancelled('Installation cancelled due to license risk.');
+    return false;
+  }
+
+  warn('Continuing at your own risk. Ensure your use complies with the upstream license.');
+  return true;
 }
 
 function showAvailableSkills(entries: ResolvedInstallSkill[], title = 'Available skills:'): void {

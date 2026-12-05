@@ -17,6 +17,7 @@ interface ReportResponse {
   success?: boolean;
   error?: string;
   message?: string;
+  supportPath?: string;
   report?: {
     openSecurityReportCount: number;
     riskLevel: 'low' | 'mid' | 'high' | 'fatal';
@@ -97,6 +98,15 @@ export async function report(slug: string, options: ReportOptions = {}): Promise
   }
 
   success(payload.message || 'Report submitted');
+
+  if (reason === 'copyright') {
+    const supportPath = typeof payload.supportPath === 'string'
+      && payload.supportPath.startsWith('/')
+      && !payload.supportPath.startsWith('//')
+      ? payload.supportPath
+      : '/support';
+    info(`For a takedown request or follow-up, visit ${baseUrl.replace(/\/+$/, '')}${supportPath} and include ${slug}.`);
+  }
 
   if (reason === 'security' && payload.report) {
     details('Report status', [['Open security reports', String(payload.report.openSecurityReportCount)], ['Risk level', payload.report.riskLevel]]);

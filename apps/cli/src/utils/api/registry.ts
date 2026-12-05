@@ -6,6 +6,7 @@ import { parseNetworkError, parseHttpError } from '../core/errors';
 import { cacheSkill } from '../storage/cache';
 import { normalizeCompanionRelativePath } from '../storage/skill-files';
 import type { SkillCompanionFile } from '../source/source';
+import type { SkillLicenseStatus } from '../source/license';
 import { encodeSlugForSkillPath } from '../core/slug';
 import { fetchWithTimeout } from '../core/fetch';
 
@@ -20,6 +21,9 @@ export interface SkillRegistryItem {
   content: string; // SKILL.md content
   githubUrl: string;
   visibility?: 'public' | 'private' | 'unlisted';
+  license?: string | null;
+  licenseStatus?: SkillLicenseStatus;
+  licenseSource?: string | null;
   slug?: string;
   contentHash?: string;
   skillPath?: string;
@@ -39,6 +43,8 @@ export interface RegistryRepoSkillSummary {
   skillPath?: string;
   githubUrl?: string;
   visibility?: 'public' | 'private' | 'unlisted';
+  license?: string | null;
+  licenseStatus?: SkillLicenseStatus;
   updatedAt?: number;
   stars?: number;
 }
