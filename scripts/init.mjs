@@ -1056,7 +1056,7 @@ id = "<your-production-kv-namespace-id>"
 
 [[env.production.durable_objects.bindings]]
 name = "STATE_DO"
-class_name = "SkillsCatState"
+class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state-production"
 
 [[env.production.queues.producers]]
@@ -1197,7 +1197,7 @@ id = "<your-production-kv-namespace-id>"
 
 [[env.production.durable_objects.bindings]]
 name = "STATE_DO"
-class_name = "SkillsCatState"
+class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state-production"
 `.trim(),
 };
