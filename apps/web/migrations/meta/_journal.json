@@ -267,6 +267,48 @@
       "when": 1795515115843,
       "tag": "0037_safe_blue_shield",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1796381899372,
+      "tag": "0038_github_source_visibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1796382296046,
+      "tag": "0039_reviewed_repository_exclusions",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1796382783763,
+      "tag": "0040_skill_discovery_licenses",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1796382891267,
+      "tag": "0041_github_index_preferences",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "6",
+      "when": 1796387088769,
+      "tag": "0042_license_review_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1796449000409,
+      "tag": "0043_openclaw_licensed_indexes",
+      "breakpoints": true
     }
   ]
 }

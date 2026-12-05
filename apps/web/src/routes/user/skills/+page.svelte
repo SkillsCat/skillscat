@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GithubIndexSettings from '$lib/components/settings/GithubIndexSettings.svelte';
   import CopyButton from '$lib/components/ui/CopyButton.svelte';
   import SettingsSection from '$lib/components/settings/SettingsSection.svelte';
   import SkillsList from '$lib/components/settings/SkillsList.svelte';
@@ -27,9 +28,10 @@
     description: string;
     visibility: 'public' | 'private' | 'unlisted';
     stars: number;
+    sourceType?: string;
   }
 
-  let { data } = $props();
+  let { data, form } = $props();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getSettingsCopy(i18n.locale()));
@@ -172,7 +174,7 @@
     if (!unpublishTarget) return;
     unpublishLoading = true;
     try {
-      const res = await fetch(`/api/skills/${unpublishTarget.slug}`, {
+      const res = await fetch(`/api/skills/${encodeURIComponent(unpublishTarget.slug)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -210,6 +212,10 @@
     <Tabs items={viewTabs} ariaLabel={copy.userSkills.viewSwitcherLabel} />
   </div>
 
+  {#if !isSubmittedView && data.indexDefault}
+    <GithubIndexSettings indexDefault={data.indexDefault} {form} />
+  {/if}
+
   <!-- CLI Upload Hint (only show when no skills) -->
   {#if !isSubmittedView && displaySkills.length === 0 && pagination.totalItems === 0}
     <div class="cli-hint">
@@ -239,7 +245,7 @@
       {emptyDescription}
       {emptyHint}
       onUnpublish={isSubmittedView ? undefined : handleUnpublishClick}
-      onSkillUpdated={() => invalidateAll()}
+      onSkillUpdated={isSubmittedView ? undefined : () => invalidateAll()}
     />
 
     <!-- Desktop: Pagination -->

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0 }));
+
 import {
   HOME_CRITICAL_CACHE_KEY,
   HOME_RECENT_CACHE_KEY,
@@ -82,25 +84,25 @@ describe('home page caching', () => {
       HOME_CRITICAL_CACHE_KEY,
       expect.any(Function),
       30,
-      { waitUntil: undefined, staleWhileRevalidate: 120 }
+      { waitUntil: undefined, revision: 0, staleWhileRevalidate: 120 }
     );
     expect(getCached).toHaveBeenCalledWith(
       HOME_RECENT_CACHE_KEY,
       expect.any(Function),
       30,
-      { waitUntil: undefined, staleWhileRevalidate: 120 }
+      { waitUntil: undefined, revision: 0, staleWhileRevalidate: 120 }
     );
     expect(getCached).toHaveBeenCalledWith(
       HOME_TOP_CACHE_KEY,
       expect.any(Function),
       30,
-      { waitUntil: undefined, staleWhileRevalidate: 120 }
+      { waitUntil: undefined, revision: 0, staleWhileRevalidate: 120 }
     );
     expect(getCached).toHaveBeenCalledWith(
       PUBLIC_SKILLS_STATS_CACHE_KEY,
       expect.any(Function),
       120,
-      { waitUntil: undefined, staleWhileRevalidate: 120 }
+      { waitUntil: undefined, revision: 0, staleWhileRevalidate: 120 }
     );
   });
 

@@ -6,12 +6,13 @@ import { CACHE_VERSION_PATTERN, LIST_CACHE_MAX_AGE_MS } from '$lib/server/db/sha
 export function getHomeSnapshotR2Key(cacheVersion?: string): string {
   const version = cacheVersion?.trim();
   return version && CACHE_VERSION_PATTERN.test(version)
-    ? `cache/lists/${version}/home-snapshot-v1.json`
-    : 'cache/home-snapshot-v1.json';
+    ? `cache/lists/${version}/home-snapshot-v2.json`
+    : 'cache/home-snapshot-v2.json';
 }
 type SnapshotRow = Omit<SkillListRow, 'authorAvatar'> & { authorAvatar?: string | null };
 
 interface HomeSnapshot {
+  licenseRevision?: number;
   generatedAt: number;
   stats: { totalSkills: number };
   trending: SkillCardData[];
@@ -35,7 +36,7 @@ export async function writeHomeSnapshot(
   const unique = [...new Map(lists.flat().map((row) => [row.id, { ...row, authorAvatar: row.authorAvatar ?? null }])).values()];
   const cards = new Map((await addCategoriesToSkills(env.DB, unique)).map((card) => [card.id, card]));
   const [trending, recent, top] = lists.map((rows) => rows.map((row) => cards.get(row.id)!));
-  await storeHomeSnapshot(env.R2, { generatedAt, stats: input.stats, trending, recent, top }, env.CACHE_VERSION);
+  await storeHomeSnapshot(env.R2, { generatedAt, licenseRevision: env.licenseRevision, stats: input.stats, trending, recent, top }, env.CACHE_VERSION);
 }
 
 export async function storeHomeSnapshot(r2: R2Bucket, snapshot: HomeSnapshot, cacheVersion?: string): Promise<void> {
@@ -51,6 +52,7 @@ export async function readHomeSnapshot(env: DbEnv): Promise<HomeSnapshot | null>
     const object = await env.R2.get(getHomeSnapshotR2Key(env.CACHE_VERSION));
     if (!object) return null;
     const snapshot = await object.json<HomeSnapshot>();
+    if (env.licenseRevision !== undefined && snapshot.licenseRevision !== env.licenseRevision) return null;
     const age = Date.now() - snapshot.generatedAt;
     if (!Number.isFinite(age) || age < 0 || age > LIST_CACHE_MAX_AGE_MS
       || !Number.isFinite(snapshot.stats?.totalSkills) || snapshot.stats.totalSkills < 0) return null;

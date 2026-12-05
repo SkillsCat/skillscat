@@ -10,6 +10,7 @@ interface UserSkillRow {
   slug: string;
   description: string | null;
   visibility: string;
+  source_type: string;
   stars: number | null;
   updated_at: number;
 }
@@ -20,6 +21,7 @@ export interface UserSkillListItem {
   slug: string;
   description: string;
   visibility: 'public' | 'private' | 'unlisted';
+  sourceType: string;
   stars: number;
   updatedAt: number;
 }
@@ -58,6 +60,7 @@ function mapSkillRow(row: UserSkillRow): UserSkillListItem {
     name: row.name,
     slug: row.slug,
     description: row.description ?? '',
+    sourceType: row.source_type,
     visibility: row.visibility as UserSkillListItem['visibility'],
     stars: row.stars ?? 0,
     updatedAt: row.updated_at,
@@ -102,7 +105,7 @@ export async function loadUserSkillsPage(
           s.name,
           s.slug,
           s.description,
-          s.visibility,
+          s.visibility, s.source_type,
           s.stars,
           COALESCE(s.last_commit_at, s.updated_at) AS updated_at
         FROM skill_submissions ss
@@ -133,10 +136,10 @@ export async function loadUserSkillsPage(
   const queryLimit = offset === 0 ? limit + 1 : limit;
   const [results, totalSubmitted] = await Promise.all([
     db.prepare(`
-      SELECT id, name, slug, description, visibility, stars,
+      SELECT id, name, slug, description, visibility, source_type, stars,
         COALESCE(last_commit_at, updated_at) AS updated_at
       FROM skills
-      WHERE owner_id = ? AND org_id IS NULL
+      WHERE owner_id = ? AND org_id IS NULL AND github_hidden_visibility IS NULL
       ORDER BY created_at DESC
       LIMIT ? OFFSET ?
     `)
@@ -153,7 +156,7 @@ export async function loadUserSkillsPage(
     const countResult = await db.prepare(`
       SELECT COUNT(*) AS count
       FROM skills
-      WHERE owner_id = ? AND org_id IS NULL
+      WHERE owner_id = ? AND org_id IS NULL AND github_hidden_visibility IS NULL
     `)
       .bind(userId)
       .first<{ count: number }>();

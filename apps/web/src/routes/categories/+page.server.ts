@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import type { PageServerLoad } from './$types';
 import { CATEGORIES, type CategoryWithCount } from '$lib/constants/categories';
 import { getCategoryStats, getDynamicCategories } from '$lib/server/db/business/stats';
@@ -44,7 +45,7 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
       return { categories, dynamicCategories };
     },
     3600,
-    { waitUntil: platform?.context?.waitUntil?.bind(platform.context), staleWhileRevalidate: 21600 }
+    { revision: await getLicenseDiscoveryRevision(env.DB, request), waitUntil: platform?.context?.waitUntil?.bind(platform.context), staleWhileRevalidate: 21600 }
   );
 
   return data;

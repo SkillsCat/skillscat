@@ -52,7 +52,8 @@ function createDb(): D1Database {
       id TEXT PRIMARY KEY NOT NULL,
       visibility TEXT NOT NULL,
       owner_id TEXT,
-      org_id TEXT
+      org_id TEXT,
+      github_hidden_visibility TEXT
     );
 
     CREATE TABLE user (

@@ -1,4 +1,5 @@
 import { filterQualityEligibleSkills } from '$lib/server/skill/quality-discovery';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { FileNode, SkillCardData, SkillDetail, SkillInstallData } from '$lib/types';
 import { getCached } from '$lib/server/cache';
@@ -42,6 +43,8 @@ interface SkillDetailRow {
   createdAt: number;
   indexedAt: number;
   sourceType: string;
+  license: string | null;
+  licenseStatus: SkillDetail['licenseStatus'];
   visibility: string;
   tier: string | null;
   categories: string | null;
@@ -112,12 +115,14 @@ async function fetchRecommendedSkills(
   db: D1Database,
   skill: SkillDetail,
   mode: RealtimeRecommendMode,
-  waitUntil?: WaitUntilFn
+  waitUntil?: WaitUntilFn,
+  licenseRevision?: number
 ): Promise<SkillCardData[]> {
-  const publicCache = skill.visibility === 'public' ? { waitUntil } : undefined;
+  const publicCache = skill.visibility === 'public' ? { waitUntil, revision: licenseRevision } : undefined;
+  const recommendEnv = licenseRevision !== undefined ? { DB: db, licenseRevision } : { DB: db };
   if (mode === 'lightweight') {
     return getLightweightRecommendedSkills(
-      { DB: db },
+      recommendEnv,
       skill.id,
       skill.categories,
       skill.repoOwner || '',
@@ -130,7 +135,7 @@ async function fetchRecommendedSkills(
 
   const shouldUseSignals = shouldLoadRecommendSignals(mode);
   return getRecommendedSkills(
-    { DB: db },
+    recommendEnv,
     skill.id,
     shouldUseSignals ? skill.categories : [],
     skill.repoOwner || '',
@@ -170,13 +175,14 @@ async function resolveRecommendSkills(
     }
 
     const realtimeRecommendMode = getRealtimeRecommendMode(skill.visibility, options?.tier, false);
+    const licenseRevision = await getLicenseDiscoveryRevision(db);
     const { data } = await getCached(
       buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
-      () => fetchRecommendedSkills(db, skill, realtimeRecommendMode, options?.waitUntil),
+      () => fetchRecommendedSkills(db, skill, realtimeRecommendMode, options?.waitUntil, licenseRevision),
       RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
-      { waitUntil: options?.waitUntil }
+      { waitUntil: options?.waitUntil, revision: licenseRevision }
     );
-    return filterQualityEligibleSkills(db, data);
+    return filterQualityEligibleSkills(db, data, options?.waitUntil);
   }
 
   return fetchRecommendedSkills(db, skill, getRealtimeRecommendMode(skill.visibility, options?.tier, false));
@@ -212,6 +218,8 @@ async function fetchSkillDetailPayload(
       s.created_at as createdAt,
       s.indexed_at as indexedAt,
       s.source_type as sourceType,
+      s.license_label as license,
+      s.license_status as licenseStatus,
       s.visibility,
       s.tier,
       GROUP_CONCAT(sc.category_slug) as categories,
@@ -224,7 +232,7 @@ async function fetchSkillDetailPayload(
     FROM skills s
     LEFT JOIN skill_categories sc ON s.id = sc.skill_id
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.slug = ?
+    WHERE s.slug = ? AND s.github_hidden_visibility IS NULL
     GROUP BY s.id
   `).bind(slug).first<SkillDetailRow>();
 
@@ -259,6 +267,8 @@ async function fetchSkillDetailPayload(
     authorTotalStars: row.authorTotalStars || undefined,
     visibility: (row.visibility as 'public' | 'private' | 'unlisted') || 'public',
     sourceType: (row.sourceType as 'github' | 'upload') || 'github',
+    license: row.license,
+    licenseStatus: row.licenseStatus,
     tier: row.tier,
   };
 
@@ -337,7 +347,7 @@ export async function resolveSkillDetail(
           return payload;
         },
         PUBLIC_CACHE_TTL_SECONDS,
-        { waitUntil }
+        { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
       );
 
       data = cached.data;
@@ -444,7 +454,7 @@ export async function resolveSkillDetail(
   }
 
   return {
-    data: includeRecommendSkills ? { ...data, recommendSkills: await filterQualityEligibleSkills(db, data.recommendSkills) } : data,
+    data: includeRecommendSkills ? { ...data, recommendSkills: await filterQualityEligibleSkills(db, data.recommendSkills, waitUntil) } : data,
     cacheControl: `public, max-age=${PUBLIC_CACHE_TTL_SECONDS}, stale-while-revalidate=600`,
     cacheStatus,
     status: 200,

@@ -12,7 +12,7 @@ export async function getCurrentSkillVisibility(
   const row = await db.prepare(`
     SELECT visibility
     FROM skills
-    WHERE slug = ?
+    WHERE slug = ? AND github_hidden_visibility IS NULL
     LIMIT 1
   `)
     .bind(slug)
@@ -42,7 +42,7 @@ export async function getCurrentPublicSkillSlugs(
   const result = await db.prepare(`
     SELECT slug
     FROM skills INDEXED BY skills_visibility_slug_idx
-    WHERE visibility = 'public'
+    WHERE visibility = 'public' AND license_status = 'redistributable'
       AND slug IN (${placeholders})
   `)
     .bind(...uniqueSlugs)
@@ -113,7 +113,7 @@ export async function getCurrentPublicSkillIds(
   const result = await db.prepare(`
     SELECT id
     FROM skills INDEXED BY skills_visibility_id_idx
-    WHERE visibility = 'public'
+    WHERE visibility = 'public' AND license_status = 'redistributable'
       AND id IN (${placeholders})
       ${requireQuality ? "AND quality_status = 'eligible'" : ''}
   `)

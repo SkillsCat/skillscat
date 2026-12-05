@@ -1,4 +1,5 @@
-import type { PageServerLoad } from './$types';
+import type { Actions, PageServerLoad } from './$types';
+import { getGithubIndexDefault, githubManagementActions } from '$lib/server/skill/github-management';
 import { error } from '@sveltejs/kit';
 import {
   DEFAULT_USER_SKILLS_LIMIT,
@@ -19,17 +20,23 @@ export const load: PageServerLoad = async ({ locals, platform, url }) => {
   }
 
   const view = parseUserSkillsView(url.searchParams.get('view'));
-  const result = await loadUserSkillsPage(db, session.user.id, {
-    page: parseUserSkillsPage(url.searchParams.get('page')),
-    limit: DEFAULT_USER_SKILLS_LIMIT,
-    view,
-  });
+  const [result, indexDefault] = await Promise.all([
+    loadUserSkillsPage(db, session.user.id, {
+      page: parseUserSkillsPage(url.searchParams.get('page')),
+      limit: DEFAULT_USER_SKILLS_LIMIT,
+      view,
+    }),
+    getGithubIndexDefault(db, session.user.id),
+  ]);
 
   return {
     ...result,
+    indexDefault,
     pagination: {
       ...result.pagination,
       baseUrl: view === 'submitted' ? '/user/skills?view=submitted' : '/user/skills',
     },
   };
 };
+
+export const actions: Actions = githubManagementActions;

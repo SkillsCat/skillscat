@@ -132,17 +132,8 @@ export async function linkAuthorToUser(
     WHERE github_id = ? AND user_id IS NULL
   `).bind(userId, now, githubId).run();
 
-  // Also update skills table to set ownerId for matching repo_owner
-  // First, get the author's username
-  const author = await db.prepare(`
-    SELECT username FROM authors WHERE github_id = ?
-  `).bind(githubId).first<{ username: string }>();
-
-  if (author) {
-    await db.prepare(`
-      UPDATE skills
-      SET owner_id = ?, updated_at = ?
-      WHERE repo_owner = ? AND owner_id IS NULL
-    `).bind(userId, now, author.username).run();
-  }
+  await db.prepare(`
+    UPDATE skills SET owner_id = ?
+    WHERE github_owner_id = ? AND owner_id IS NULL AND org_id IS NULL AND source_type = 'github'
+  `).bind(userId, githubId).run();
 }

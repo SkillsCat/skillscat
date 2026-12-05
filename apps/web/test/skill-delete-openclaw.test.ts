@@ -1,3 +1,5 @@
+import { getHomeSnapshotR2Key } from '../src/lib/server/cache/home-snapshot';
+import { TRENDING_SNAPSHOT_KEY } from '../src/lib/server/ranking/trending-snapshot';
 import { describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -105,8 +107,13 @@ describe('hard deleting an OpenClaw-published skill', () => {
       'openclaw/versions/acme~demo/1.0.0/SKILL.md',
       'derived/readme-html/v1/skill-1/SKILL.md',
     ]));
+    const homeSnapshotKey = getHomeSnapshotR2Key();
     expect(events.indexOf('db-delete')).toBeGreaterThan(
-      Math.max(...events.map((event, index) => event.startsWith('r2-delete:') && !event.includes('cache/lists/trending-v3.json') ? index : -1))
+      Math.max(...events.map((event, index) => (
+        event.startsWith('r2-delete:')
+        && !event.includes(TRENDING_SNAPSHOT_KEY)
+        && !event.includes(homeSnapshotKey)
+      ) ? index : -1))
     );
     expect(mocks.invalidateOpenClawSkillCaches).toHaveBeenCalledWith(
       'skill-1',

@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import type { D1Database } from '@cloudflare/workers-types';
 import { SITE_URL } from '$lib/seo/constants';
 import { buildSkillPath, parseSkillSlug } from '$lib/skill-path';
@@ -8,7 +9,7 @@ const MARKETPLACE_NAME = 'SkillsCat Marketplace';
 // registry would make the Worker serialize tens of thousands of plugins and
 // can exceed response/CPU limits as the catalog grows.
 const MAX_MARKETPLACE_PLUGINS = 1000;
-const MARKETPLACE_CACHE_KEY = 'marketplace:claude:v1';
+const MARKETPLACE_CACHE_KEY = 'marketplace:claude:v2';
 const MARKETPLACE_CACHE_TTL_SECONDS = 10 * 60;
 const GITHUB_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
@@ -242,8 +243,8 @@ async function fetchMarketplaceSkills(db: D1Database): Promise<MarketplaceSkillR
       s.skill_path as skillPath,
       s.github_url as githubUrl,
       s.commit_sha as commitSha
-    FROM skills s INDEXED BY skills_visibility_trending_desc_idx
-    WHERE s.visibility = 'public'
+    FROM skills s INDEXED BY skills_licensed_public_rank_idx
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       AND s.source_type = 'github'
       AND s.repo_owner IS NOT NULL
       AND s.repo_owner != ''
@@ -288,7 +289,7 @@ export async function resolveClaudeMarketplace({
     MARKETPLACE_CACHE_KEY,
     async () => buildMarketplacePayload(await fetchMarketplaceSkills(db)),
     MARKETPLACE_CACHE_TTL_SECONDS,
-    { waitUntil }
+    { waitUntil, revision: await getLicenseDiscoveryRevision(db) }
   );
 
   return {

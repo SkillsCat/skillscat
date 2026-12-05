@@ -11,8 +11,8 @@ function fixture() {
   const context = createMigratedDb();
   context.sqlite.exec(`
     WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 100)
-    INSERT INTO skills(id, name, slug, repo_owner, repo_name, stars, trending_score, classification_method, description, quality_status)
-    SELECT printf('s%03d',n), 'Skill '||n, 'example/'||n, 'example', 'repo-'||n, n, n, 'direct', 'Useful instructions', 'eligible'
+    INSERT INTO skills(id, name, slug, repo_owner, repo_name, stars, trending_score, classification_method, description, quality_status, license_status)
+    SELECT printf('s%03d',n), 'Skill '||n, 'example/'||n, 'example', 'repo-'||n, n, n, 'direct', 'Useful instructions', 'eligible', 'redistributable'
     FROM seq;
   `);
   return context;
@@ -48,7 +48,7 @@ describe('public query cost regressions', () => {
       sqlite.exec(`INSERT INTO skill_categories(skill_id, category_slug)
         SELECT id, 'dev' FROM skills WHERE ${tailOnly ? 'stars <= 25' : 'stars % 2 = 0'};
         UPDATE skills SET visibility = 'unlisted' WHERE stars % 5 = 0;
-        INSERT INTO category_public_stats(category_slug, public_skill_count) VALUES ('dev', 9000);`);
+        INSERT INTO category_public_stats(category_slug, public_skill_count, license_reviewed) VALUES ('dev', 9000, 1);`);
       const liveIds = sqlite.prepare(`SELECT s.id FROM skills s JOIN skill_categories sc ON sc.skill_id = s.id
         WHERE sc.category_slug = 'dev' AND s.visibility = 'public' ORDER BY s.trending_score DESC, s.id`).all().map(r => r.id);
       const page = await getSkillsByCategory({ DB: db }, 'dev', 3, 2);
@@ -106,9 +106,9 @@ describe('public query cost regressions', () => {
         UPDATE skills SET repo_owner = 'another', created_at = unixepoch() * 1000 WHERE id = 's080';
         INSERT INTO skill_categories(skill_id, category_slug) SELECT id, 'dev' FROM skills;
         INSERT INTO skill_categories(skill_id, category_slug) SELECT id, 'ops' FROM skills WHERE stars BETWEEN 2 AND 6;
-        INSERT INTO category_public_stats(category_slug, public_skill_count, top_skill_ids_json)
-        VALUES ('dev', 100, (SELECT json_group_array(id) FROM (SELECT id FROM skills ORDER BY id LIMIT 24))),
-          ('ops', 5, '["s002","s003","s004","s005","s006"]');
+        INSERT INTO category_public_stats(category_slug, public_skill_count, license_reviewed, top_skill_ids_json)
+        VALUES ('dev', 100, 1, (SELECT json_group_array(id) FROM (SELECT id FROM skills ORDER BY id LIMIT 24))),
+          ('ops', 5, 1, '["s002","s003","s004","s005","s006"]');
         INSERT INTO authors(id, github_id, username, avatar_url) VALUES
           ('first', 1, 'example', 'old.png'), ('second', 2, 'example', 'current.png'), ('last', 3, 'example', '');
       `);

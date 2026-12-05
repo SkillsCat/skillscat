@@ -91,7 +91,7 @@ export async function readCachedRecommendSkills(input: {
   const { payload, hit, algoVersion } = await readCachedRecommendPrecomputedPayload(input);
 
   return {
-    recommendSkills: payload ? await filterQualityEligibleSkills(input.db, mapRecommendPayloadItems(payload.recommendSkills, input.limit)) : null,
+    recommendSkills: payload ? await filterQualityEligibleSkills(input.db, mapRecommendPayloadItems(payload.recommendSkills, input.limit), input.waitUntil) : null,
     hit,
     algoVersion,
   };

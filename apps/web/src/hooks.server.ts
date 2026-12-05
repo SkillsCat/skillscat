@@ -1,3 +1,4 @@
+import { discoveryCdnCacheControl, getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { stripSeoLocale, isLocalizedPublicPath, isCatalanEditorialPath, getPathLocale, localizeHref } from '$lib/seo/locale-path';
 import { createAuth, linkAuthorToUser, type AuthEnv } from '$lib/server/auth';
 import { svelteKitHandler } from 'better-auth/svelte-kit';
@@ -194,7 +195,6 @@ function applyPublicHtmlCacheHeaders(
   response: Response,
   locale: SupportedLocale,
   cacheStatus: PublicHtmlCacheStatus,
-  ttlSeconds: number,
   request: Request,
   cacheReadStartedAt?: number
 ): Response {
@@ -204,9 +204,8 @@ function applyPublicHtmlCacheHeaders(
     ? new Headers(response.headers)
     : publicHtmlCacheHitHeaders(response, cacheReadStartedAt, cacheStatus);
   headers.set('Cache-Control', 'no-store');
-  headers.set(PUBLIC_HTML_CDN_CACHE_HEADER, request.headers.get('cookie') || cacheStatus === 'STALE'
-    ? 'no-store'
-    : `public, max-age=${ttlSeconds}, stale-while-revalidate=${Math.max(300, ttlSeconds * 2)}`);
+  headers.set(PUBLIC_HTML_CDN_CACHE_HEADER, request.headers.has('cookie') || request.headers.has('authorization')
+    || !response.ok || response.headers.has(STATUS_OVERRIDE_HEADER) || response.headers.has('set-cookie') || cacheStatus === 'STALE' ? 'no-store' : discoveryCdnCacheControl(request));
   headers.set('Content-Language', locale);
   if (!headers.get('Content-Type')) headers.set('Content-Type', 'text/html; charset=utf-8');
   headers.set('Vary', request.method === 'GET' || request.method === 'HEAD' ? PUBLIC_HTML_VARY : 'Cookie, Host');
@@ -467,6 +466,10 @@ async function resolveStaticPublicHtml(
   return cloneResponseWithHeaders(response, { 'Cache-Control': 'no-store', 'X-Cache': 'MISS' });
 }
 
+async function discoveryHtmlBuild(event: Parameters<Handle>[0]['event']): Promise<string> {
+  return version + ':license:' + await getLicenseDiscoveryRevision(event.platform?.env?.DB, event.request);
+}
+
 async function maybeRespondWithCachedSkillHtml(
   event: Parameters<Handle>[0]['event'],
   render: () => Promise<Response>,
@@ -484,8 +487,10 @@ async function maybeRespondWithCachedSkillHtml(
   const cacheKey = getSkillHtmlCacheKey(event.locals.locale, slug);
   const startedAt = performance.now();
   // The v5 HTML keys were introduced after Cache API namespacing.
-  const cachedHtml = await peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false });
-  const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, version) : 'MISS';
+  const [cachedHtml, build] = await Promise.all([
+    peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false }), discoveryHtmlBuild(event),
+  ]);
+  const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, build) : 'MISS';
   if (!cachedHtml || status === 'MISS') {
     void cachedHtml?.body?.cancel().catch(() => undefined);
     return null;
@@ -504,12 +509,12 @@ async function maybeRespondWithCachedSkillHtml(
         void response.body?.cancel().catch(() => undefined);
         return null;
       }
-      return createPublicHtmlCacheResponse(response, version, SKILL_HTML_CACHE_TTL_SECONDS);
+      return createPublicHtmlCacheResponse(response, build, SKILL_HTML_CACHE_TTL_SECONDS);
     }, SKILL_HTML_CACHE_TTL_SECONDS, { waitUntil });
   }
 
   return applyPublicHtmlCacheHeaders(cachedHtml, event.locals.locale, status,
-    SKILL_HTML_CACHE_TTL_SECONDS, event.request, startedAt);
+    event.request, startedAt);
 }
 
 function isAnonymousSkillDetailRead(
@@ -538,8 +543,10 @@ async function maybeRespondWithCachedDiscoveryHtml(
 
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
   const startedAt = performance.now();
-  const cachedHtml = await peekCachedResponse(cacheKey, { waitUntil });
-  const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, version) : 'MISS';
+  const [cachedHtml, build] = await Promise.all([
+    peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false }), discoveryHtmlBuild(event),
+  ]);
+  const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, build) : 'MISS';
   if (!cachedHtml || status === 'MISS') {
     void cachedHtml?.body?.cancel().catch(() => undefined);
     return null;
@@ -548,18 +555,18 @@ async function maybeRespondWithCachedDiscoveryHtml(
   if (status === 'STALE' && waitUntil) {
     const ttl = getPublicDiscoveryHtmlCacheTtl(event);
     refreshCachedResponse(cacheKey, async () => createPublicHtmlCacheResponse(
-      await render(), version, ttl
+      await render(), build, ttl
     ), ttl, { waitUntil });
   }
 
   return applyPublicHtmlCacheHeaders(cachedHtml, event.locals.locale, status,
-    getPublicDiscoveryHtmlCacheTtl(event), event.request, startedAt);
+    event.request, startedAt);
 }
 
-function maybeWriteDiscoveryHtmlCache(
+async function maybeWriteDiscoveryHtmlCache(
   event: Parameters<Handle>[0]['event'],
   response: Response
-): void {
+): Promise<void> {
   if (!isPublicDiscoveryHtmlCacheableRequest(event)) {
     return;
   }
@@ -589,15 +596,15 @@ function maybeWriteDiscoveryHtmlCache(
   const ttlSeconds = getPublicDiscoveryHtmlCacheTtl(event);
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
   // Cache the stream directly; buffering HTML here spends CPU even in waitUntil.
-  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), version, ttlSeconds);
+  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), await discoveryHtmlBuild(event), ttlSeconds);
   if (cachedResponse) void putCachedResponse(cacheKey, cachedResponse, ttlSeconds, { waitUntil });
 }
 
-function maybeWriteSkillHtmlCache(
+async function maybeWriteSkillHtmlCache(
   event: Parameters<Handle>[0]['event'],
   response: Response,
   slug: string | null
-): void {
+): Promise<void> {
   if (!slug || !isSkillHtmlCacheableRequest(event)) {
     return;
   }
@@ -616,7 +623,7 @@ function maybeWriteSkillHtmlCache(
   }
 
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
-  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), version, SKILL_HTML_CACHE_TTL_SECONDS);
+  const cachedResponse = createPublicHtmlCacheResponse(response.clone(), await discoveryHtmlBuild(event), SKILL_HTML_CACHE_TTL_SECONDS);
   if (!cachedResponse) return;
   void putCachedResponse(getSkillHtmlCacheKey(event.locals.locale, slug), cachedResponse,
     SKILL_HTML_CACHE_TTL_SECONDS, { waitUntil });
@@ -978,8 +985,8 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     const response = await renderPublicHtml();
     const shouldApplySharedPublicHtmlOptimization = isPublicDiscoveryHtmlCacheableRequest(event)
       && isHtmlResponse(response);
-    maybeWriteSkillHtmlCache(event, response, skillSlug);
-    if (shouldApplySharedPublicHtmlOptimization) maybeWriteDiscoveryHtmlCache(event, response);
+    await maybeWriteSkillHtmlCache(event, response, skillSlug);
+    if (shouldApplySharedPublicHtmlOptimization) await maybeWriteDiscoveryHtmlCache(event, response);
     const shouldApplySkillHtmlOptimization = response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
       && isHtmlResponse(response);
     const optimizedResponse = shouldApplySharedPublicHtmlOptimization || shouldApplySkillHtmlOptimization
@@ -987,7 +994,6 @@ const baseHandle: Handle = async ({ event, resolve }) => {
         response,
         event.locals.locale,
         'MISS',
-        shouldApplySharedPublicHtmlOptimization ? getPublicDiscoveryHtmlCacheTtl(event) : SKILL_HTML_CACHE_TTL_SECONDS,
         event.request
       )
       : response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
@@ -1048,9 +1054,9 @@ const baseHandle: Handle = async ({ event, resolve }) => {
           `).bind(sessionData.user.id).first<{ account_id: string }>();
 
           if (account?.account_id) {
-            const githubId = parseInt(account.account_id, 10);
+            const githubId = Number(account.account_id);
             // This is idempotent - only updates if user_id IS NULL
-            await linkAuthorToUser(env.DB, sessionData.user.id, githubId);
+            if (Number.isSafeInteger(githubId) && githubId > 0) await linkAuthorToUser(env.DB, sessionData.user.id, githubId);
           }
           linkCheckCompleted = true;
         } catch (error) {
@@ -1101,7 +1107,7 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     auth,
     building,
   });
-  maybeWriteSkillHtmlCache(event, response, skillSlug);
+  await maybeWriteSkillHtmlCache(event, response, skillSlug);
   const shouldApplySkillHtmlOptimization = response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
     && isHtmlResponse(response);
   const optimizedResponse = shouldApplySkillHtmlOptimization
@@ -1109,7 +1115,6 @@ const baseHandle: Handle = async ({ event, resolve }) => {
       response,
       event.locals.locale,
       'MISS',
-      SKILL_HTML_CACHE_TTL_SECONDS,
       event.request
     )
     : response.headers.get(PUBLIC_SKILL_HTML_CACHE_HEADER) === '1'
@@ -1191,8 +1196,9 @@ export function withAuthHintCookie(request: Request, pathname: string, response:
     return response;
   }
 
-  if (!sessionCookieMutation && !hasSessionCookie && isPublicHtmlCdnCacheable(response)) {
-    // A deletion cookie would prevent the CDN from caching this anonymous page.
+  if (!sessionCookieMutation && !hasSessionCookie && (isPublicHtmlCdnCacheable(response)
+    || (!request.headers.has('cookie') && response.headers.has('X-Cache')))) {
+    // An anonymous cached page has no auth hint to update.
     return response;
   }
   const headers = new Headers(response.headers);
@@ -1237,7 +1243,11 @@ export const handle: Handle = async (input) => {
       )
     )
   );
-  return isHtmlResponse(response)
-    ? cloneResponseWithHeader(response, 'Content-Language', input.event.locals.htmlLang)
+  const discoveryRoutes = ['/', '/trending', '/recent', '/top', '/categories', '/category/[slug]', '/search', '/skills/[owner]/[...name]'];
+  const result = discoveryRoutes.includes(input.event.route?.id ?? '') && !response.headers.get('Cache-Control')?.includes('no-store')
+    ? cloneResponseWithHeaders(response, { 'Cache-Control': 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' })
     : response;
+  return isHtmlResponse(result)
+    ? cloneResponseWithHeader(result, 'Content-Language', input.event.locals.htmlLang)
+    : result;
 };

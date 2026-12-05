@@ -1,3 +1,4 @@
+import { createMigratedDb } from './helpers/migrated-db';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 
@@ -97,6 +98,8 @@ function createHashDb() {
   const db = new DatabaseSync(':memory:');
   db.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
+      license_label TEXT, license_source TEXT, license_checked_at INTEGER, license_next_check_at INTEGER,
       first_published_at INTEGER,
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT,
@@ -354,14 +357,15 @@ describe('skill dedup helpers', () => {
   });
 
   it('converts a private upload into a GitHub-backed public skill during curation', async () => {
-    const sqlite = createHashDb();
-    const db = new SqliteD1Database(sqlite) as never;
+    const { sqlite, db } = createMigratedDb();
+    sqlite.exec(`INSERT INTO user(id,name,email,email_verified,created_at,updated_at) VALUES ('user_1','Alice','alice@example.test',1,0,0);
+      INSERT INTO account(id,user_id,provider_id,account_id,created_at,updated_at) VALUES ('a','user_1','github','42',0,0)`);
 
     sqlite.exec(`
       INSERT INTO skills (
-        id, slug, source_type, visibility, owner_id, created_at, indexed_at, readme
+        id, name, slug, source_type, visibility, owner_id, created_at, indexed_at, readme
       ) VALUES (
-        'private-upload',
+        'private-upload', 'demo',
         'alice/copied-skill',
         'upload',
         'private',
@@ -373,10 +377,10 @@ describe('skill dedup helpers', () => {
     `);
 
     // The indexer fetched 42 stars before a newer repository refresh completed.
-    sqlite.exec(`INSERT INTO skills(id, slug, source_type, visibility, repo_owner, repo_name, skill_path, stars, forks, created_at, indexed_at)
-      VALUES ('sibling', 'upstream/sibling', 'github', 'public', 'UPSTREAM', 'TOOLBOX', 'sibling', 38, 5, 1710000000000, 1710000000000)`);
+    sqlite.exec(`INSERT INTO skills(id, name, slug, source_type, visibility, repo_owner, repo_name, skill_path, stars, forks, created_at, indexed_at)
+      VALUES ('sibling', 'sibling', 'upstream/sibling', 'github', 'public', 'UPSTREAM', 'TOOLBOX', 'sibling', 38, 5, 1710000000000, 1710000000000)`);
     await convertPrivateSkillToPublicGithub(db, {
-      skillId: 'private-upload',
+      skillId: 'private-upload', githubOwnerId: 42, commitSha: null, fileStructure: null,
       name: 'Original Skill',
       description: 'Synced from GitHub',
       repoOwner: 'upstream',

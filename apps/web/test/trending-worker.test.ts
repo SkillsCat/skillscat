@@ -9,7 +9,7 @@ vi.mock('../src/lib/server/db/business/stats', () => ({
   syncCategoryPublicStats: syncCategoryPublicStatsMock,
 }));
 
-import { getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
+import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
 import {
   detectReclassificationNeeded,
   loadRepoSiblingRefreshUpdates,
@@ -31,6 +31,29 @@ const baseSkill: RefreshSkill = {
 
 beforeEach(() => {
   syncCategoryPublicStatsMock.mockClear();
+});
+
+describe('early license review on a metrics refresh', () => {
+  it('only advances a future review for the same public repository when its default head changed', () => {
+    const skill = { repo_owner: 'org', repo_name: 'repo', license_checked_head: 'old', license_next_check_at: 999 };
+    const data = { nameWithOwner: 'Org/Repo', visibility: 'PUBLIC', defaultBranchRef: { target: { oid: 'changed' } } };
+    expect(changedLicenseHead(skill, data, 100)).toBe('changed');
+    expect(changedLicenseHead(skill, { ...data, visibility: 'PRIVATE' }, 100)).toBeUndefined();
+    expect(changedLicenseHead(skill, { ...data, nameWithOwner: 'Org/Renamed' }, 100)).toBeUndefined();
+    expect(changedLicenseHead({ ...skill, license_checked_head: 'changed' }, data, 100)).toBeUndefined();
+    expect(changedLicenseHead({ ...skill, license_next_check_at: 1 }, data, 100)).toBeUndefined();
+    const now = 2_000_000_000;
+    const recentSkill = {
+      ...skill,
+      license_status: 'redistributable',
+      license_label: 'MIT',
+      license_checked_at: now - 3_600_000,
+      license_next_check_at: now + 86_400_000,
+    };
+    expect(changedLicenseHead(recentSkill, { ...data, licenseInfo: { spdxId: 'MIT' } }, now)).toBeUndefined();
+    expect(changedLicenseHead(recentSkill, { ...data, licenseInfo: { spdxId: 'NOASSERTION' } }, now)).toBe('changed');
+    expect(changedLicenseHead(recentSkill, { ...data, licenseInfo: { spdxId: 'Apache-2.0' } }, now)).toBe('changed');
+  });
 });
 
 describe('getSkillRefreshSelectColumns', () => {
@@ -105,6 +128,8 @@ function createRepoMetricsDb() {
   const db = new DatabaseSync(':memory:');
   db.exec(`
     CREATE TABLE skills (
+      license_status TEXT, license_label TEXT, license_checked_at INTEGER,
+      license_checked_head TEXT, license_next_check_at INTEGER,
       first_published_at INTEGER, created_at INTEGER,
       id TEXT PRIMARY KEY NOT NULL,
       repo_owner TEXT,

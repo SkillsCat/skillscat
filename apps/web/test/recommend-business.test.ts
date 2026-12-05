@@ -54,6 +54,7 @@ function createRecommendDb(): DatabaseSync {
 
   sqlite.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL,
@@ -89,6 +90,7 @@ function createRecommendDb(): DatabaseSync {
     );
 
     CREATE TABLE category_public_stats (
+      license_reviewed INTEGER NOT NULL DEFAULT 1,
       category_slug TEXT PRIMARY KEY NOT NULL,
       public_skill_count INTEGER NOT NULL DEFAULT 0,
       top_skill_ids_json TEXT,
@@ -96,12 +98,12 @@ function createRecommendDb(): DatabaseSync {
       updated_at INTEGER NOT NULL DEFAULT 0
     );
 
-    CREATE INDEX skills_discovery_recent_idx ON skills (${firstPublishedSql()} DESC, id) WHERE visibility = 'public';
+    CREATE INDEX skills_licensed_recent_idx ON skills (${firstPublishedSql()} DESC, id) WHERE visibility = 'public';
     CREATE INDEX skills_visibility_id_idx
       ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_discovery_trending_idx
+    CREATE INDEX skills_licensed_trending_idx
       ON skills (trending_score DESC, id)
       WHERE visibility = 'public';
     CREATE INDEX skills_repo_visibility_trending_idx
@@ -362,7 +364,7 @@ describe('orderRecommendDiscoveryCategories', () => {
       // hydration queries remain.
       expect(secondDb.queries.some((sql) => sql.includes('WITH trending_pool AS MATERIALIZED'))).toBe(false);
       expect(secondDb.queries.some((sql) => sql.includes('JOIN skill_categories sc2'))).toBe(false);
-      expect(secondDb.queries.some((sql) => sql.includes('FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = \'public\' AND s.quality_status = \'eligible\' AND s.id IN'))).toBe(true);
+      expect(secondDb.queries.some((sql) => sql.includes('FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = \'public\' AND s.license_status = \'redistributable\' AND s.quality_status = \'eligible\' AND s.id IN'))).toBe(true);
     } finally {
       if (originalCaches === undefined) {
         delete globalRef.caches;

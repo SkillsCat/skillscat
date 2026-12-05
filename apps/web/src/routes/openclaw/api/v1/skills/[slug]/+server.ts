@@ -16,7 +16,11 @@ import {
   invalidateOpenClawSkillCaches,
   resolveOpenClawJsonCache,
 } from '$lib/server/openclaw/cache';
+import { invalidateCache } from '$lib/server/cache';
 import { invalidateCategoryCaches } from '$lib/server/cache/categories';
+import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
+import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
+import { TRENDING_SNAPSHOT_KEY } from '$lib/server/ranking/trending-snapshot';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { canWriteSkill } from '$lib/server/auth/permissions';
 import {
@@ -246,17 +250,20 @@ export const DELETE: RequestHandler = async ({ params, platform, request, locals
     });
 
     try {
-      const updateStatement = db
-        .prepare(`UPDATE skills SET visibility = 'private', updated_at = ? WHERE id = ?`)
-        .bind(now, skill.id);
+      const statements: D1PreparedStatement[] = [
+        ...revokePublicDiscoveryStatements(
+          db,
+          `SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status = 'redistributable'`,
+          [skill.id]
+        ),
+        db
+          .prepare(`UPDATE skills SET visibility = 'private', updated_at = ? WHERE id = ?`)
+          .bind(now, skill.id),
+      ];
       if (skill.orgId) {
-        await db.batch([
-          updateStatement,
-          buildTouchOrganizationStatement(db, skill.orgId, now),
-        ]);
-      } else {
-        await updateStatement.run();
+        statements.push(buildTouchOrganizationStatement(db, skill.orgId, now));
       }
+      await db.batch(statements);
     } catch (dbError) {
       try {
         await writeOpenClawManifest(r2, manifest);
@@ -275,13 +282,16 @@ export const DELETE: RequestHandler = async ({ params, platform, request, locals
     }
 
     try {
-      await invalidateOpenClawSkillCaches(skill.id, skill.slug, skill.orgSlug, {
-        owner: skill.repoOwner,
-        name: skill.repoName,
-      });
-      if (categorySlugs.length > 0) {
-        await invalidateCategoryCaches(categorySlugs);
-      }
+      await Promise.all([
+        r2.delete(TRENDING_SNAPSHOT_KEY),
+        r2.delete(getHomeSnapshotR2Key(platform?.env?.CACHE_VERSION)),
+        invalidateCache('lists:trending:snapshot:v4'),
+        invalidateOpenClawSkillCaches(skill.id, skill.slug, skill.orgSlug, {
+          owner: skill.repoOwner,
+          name: skill.repoName,
+        }),
+        ...(categorySlugs.length > 0 ? [invalidateCategoryCaches(categorySlugs)] : []),
+      ]);
     } catch (cacheError) {
       console.error(`Failed to invalidate caches for deleted skill ${skill.slug}:`, cacheError);
     }

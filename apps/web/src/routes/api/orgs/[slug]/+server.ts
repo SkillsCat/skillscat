@@ -144,8 +144,8 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
 
   // Non-members should only see public skill counts
   const skillCountQuery = userRole
-    ? `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_stars_created_idx WHERE org_id = ?`
-    : `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_visibility_stars_created_idx WHERE org_id = ? AND visibility = 'public'`;
+    ? `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_stars_created_idx WHERE org_id = ? AND github_hidden_visibility IS NULL`
+    : `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_visibility_stars_created_idx WHERE org_id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL`;
   const skillCount = await db.prepare(skillCountQuery)
     .bind(org.id)
     .first<{ count: number }>();

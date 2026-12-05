@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0 }));
+
 const cacheMocks = vi.hoisted(() => ({
   getCached: vi.fn(),
   getCachedText: vi.fn(),

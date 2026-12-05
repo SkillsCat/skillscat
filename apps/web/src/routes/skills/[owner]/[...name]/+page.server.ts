@@ -10,6 +10,7 @@ import { getSkillBySlug } from '$lib/server/db/business/detail';
 import { getLightweightRecommendedSkills, getRecommendedSkills } from '$lib/server/db/business/recommend';
 import { loadSkillReadmeFromR2 } from '$lib/server/db/business/readme';
 import { getCached } from '$lib/server/cache';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getPublicReadmeHtml } from '$lib/server/skill/highlighted-readme';
 import { setPublicPageCache } from '$lib/server/cache/page';
 import { buildSkillSeoPayload } from '$lib/seo/skill-seo';
@@ -337,12 +338,16 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
           }
 
           const realtimeRecommendMode = getRealtimeRecommendMode(skill.visibility, skill.tier, false);
-          const publicCache = skill.visibility === 'public' ? { waitUntil } : undefined;
+          const licenseRevision = skill.visibility === 'public'
+            ? await getLicenseDiscoveryRevision(env.DB, request)
+            : undefined;
+          const recommendEnv = licenseRevision !== undefined ? { ...env, licenseRevision } : env;
+          const publicCache = skill.visibility === 'public' ? { waitUntil, revision: licenseRevision } : undefined;
           if (realtimeRecommendMode === 'lightweight') {
             const { data } = await getCached(
               buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
               () => getLightweightRecommendedSkills(
-                env,
+                recommendEnv,
                 skill.id,
                 skill.categories || [],
                 skill.repoOwner || '',
@@ -354,16 +359,16 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
                 publicCache
               ),
               RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
-              { waitUntil, staleWhileRevalidate: 120 }
+              { waitUntil, staleWhileRevalidate: 120, revision: licenseRevision }
             );
-            return filterQualityEligibleSkills(env.DB, data);
+            return filterQualityEligibleSkills(env.DB, data, waitUntil);
           }
 
           const shouldUseRecommendSignals = shouldLoadRecommendSignals(realtimeRecommendMode);
           const { data } = await getCached(
             buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
             () => getRecommendedSkills(
-              env,
+              recommendEnv,
               skill.id,
               shouldUseRecommendSignals ? (skill.categories || []) : [],
               skill.repoOwner || '',
@@ -375,9 +380,10 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
               shouldUseRecommendSignals ? null : [],
               publicCache
             ),
-            RECOMMEND_ONLINE_CACHE_TTL_SECONDS
+            RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
+            { waitUntil, revision: licenseRevision }
           );
-          return filterQualityEligibleSkills(env.DB, data);
+          return filterQualityEligibleSkills(env.DB, data, waitUntil);
         },
         'secondary'
       );

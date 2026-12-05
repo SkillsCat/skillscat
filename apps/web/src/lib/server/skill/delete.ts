@@ -1,3 +1,6 @@
+import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
+import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
+import { getPublicSkillDownloadCacheKey, getPublicSkillFileCacheKey } from '$lib/server/cache/keys';
 import { TRENDING_SNAPSHOT_KEY } from '$lib/server/ranking/trending-snapshot';
 import {
   buildGithubSkillR2Key,
@@ -28,6 +31,7 @@ import { buildTouchOrganizationStatement } from '$lib/server/org/mutations';
 export interface DeleteSkillArtifactsInput {
   db: D1Database;
   r2: R2Bucket | undefined;
+  upstreamRemoval?: boolean;
   indexNow?: {
     env:
       | {
@@ -37,6 +41,7 @@ export interface DeleteSkillArtifactsInput {
           INDEXNOW_KEY_LOCATION?: string;
           INDEXNOW_API_URL?: string;
           INDEXNOW_DEDUPE_TTL_SECONDS?: string;
+          CACHE_VERSION?: string;
           KV?: KVNamespace;
         }
       | undefined;
@@ -137,6 +142,25 @@ function buildSkillR2DeletePlan(
   };
 }
 
+// Old GitHub cache keys share the skills/<slug>/ prefix with uploads. A
+// separately uploaded bundle can occupy that prefix even if its DB id differs.
+async function excludeUploadKeys(db: D1Database, keys: string[]): Promise<string[]> {
+  const prefixes = new Set<string>();
+  for (const key of keys) {
+    const segments = key.slice('skills/'.length).split('/');
+    for (let length = 2; length < segments.length; length++) prefixes.add(segments.slice(0, length).join('/'));
+  }
+  const candidates = [...prefixes];
+  const protectedPrefixes: string[] = [];
+  for (let offset = 0; offset < candidates.length; offset += 80) {
+    const batch = candidates.slice(offset, offset + 80);
+    const uploads = await db.prepare(`SELECT slug FROM skills WHERE slug IN (${batch.map(() => '?').join(',')})
+      AND source_type = 'upload'`).bind(...batch).all<{ slug: string }>();
+    protectedPrefixes.push(...uploads.results.map(row => buildUploadSkillR2Prefix(row.slug)));
+  }
+  return keys.filter(key => !protectedPrefixes.some(prefix => key.startsWith(prefix)));
+}
+
 async function listAllObjects(r2: R2Bucket, prefix: string): Promise<R2Object[]> {
   const objects: R2Object[] = [];
   let cursor: string | undefined;
@@ -173,6 +197,19 @@ async function deleteR2Artifacts(
   }
 }
 
+// Archives use predictable UTC month keys. Delete in a single R2 batch without listing other skills.
+async function deleteGithubArchives(r2: R2Bucket, id: string, createdAt: number) {
+  const now = new Date();
+  const month = new Date(Math.max(Date.UTC(2008, 0), Math.min(createdAt || 0, now.getTime())));
+  month.setUTCDate(1);
+  const keys: string[] = [];
+  while (month.getUTCFullYear() * 12 + month.getUTCMonth() <= now.getUTCFullYear() * 12 + now.getUTCMonth()) {
+    keys.push(`archive/${month.getUTCFullYear()}/${String(month.getUTCMonth() + 1).padStart(2, '0')}/${id}.json`);
+    month.setUTCMonth(month.getUTCMonth() + 1);
+  }
+  await r2.delete(keys);
+}
+
 async function deleteOpenClawArtifacts(r2: R2Bucket | undefined, nativeSlug: string): Promise<void> {
   if (!r2) return;
   const compatSlug = encodeClawHubCompatSlug(nativeSlug);
@@ -186,9 +223,12 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
   input: DeleteSkillArtifactsInput
 ): Promise<void> {
   const { db, r2, skill, indexNow } = input;
+  if (input.upstreamRemoval && !r2) throw new Error('R2 is required for repository cleanup');
   let skillRow:
     | {
         file_structure: string | null;
+        created_at: number;
+        updated_at: number;
         visibility: string | null;
         org_id: string | null;
         repo_owner: string | null;
@@ -200,7 +240,8 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
     skillRow = await db.prepare(`
       SELECT
         s.file_structure AS file_structure,
-        s.visibility AS visibility,
+        COALESCE(s.github_hidden_visibility, s.visibility) AS visibility,
+        s.created_at AS created_at, s.updated_at AS updated_at,
         s.org_id AS org_id,
         s.repo_owner AS repo_owner,
         o.slug AS org_slug,
@@ -214,6 +255,8 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
       .bind(skill.id)
       .first<{
         file_structure: string | null;
+        created_at: number;
+        updated_at: number;
         visibility: string | null;
         org_id: string | null;
         repo_owner: string | null;
@@ -221,8 +264,10 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
         owner_username: string | null;
       }>();
   } catch (error) {
+    if (input.upstreamRemoval) throw error;
     console.error(`Failed to load IndexNow metadata for deleted skill ${skill.id}:`, error);
   }
+  if (input.upstreamRemoval && !skillRow) return;
   const categoryResult = await db
     .prepare('SELECT category_slug FROM skill_categories WHERE skill_id = ?')
     .bind(skill.id)
@@ -249,10 +294,18 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
     // Clear mutable objects while the authoritative slug still exists. The
     // shared publish lock serializes concurrent hard deletes and OpenClaw
     // publishes, preventing old cleanup from deleting a newly recreated skill.
+    const plan = buildSkillR2DeletePlan(skill, skillRow?.file_structure || null);
+    if (input.upstreamRemoval) {
+      const pending = await db.prepare('SELECT 1 FROM skills WHERE id = ? AND github_hidden_visibility IS NOT NULL')
+        .bind(skill.id).first();
+      if (!pending) return;
+      plan.keys = await excludeUploadKeys(db, plan.keys);
+    }
     const cleanupResults = await Promise.allSettled([
-      deleteR2Artifacts(r2, buildSkillR2DeletePlan(skill, skillRow?.file_structure || null)),
+      deleteR2Artifacts(r2, plan),
       // Derived highlighted README HTML (all versions) for this skill.
       deleteR2Artifacts(r2, { prefixes: [buildHighlightedReadmeR2Prefix(skill.id)], keys: [] }),
+      ...(input.upstreamRemoval && r2 && skillRow ? [deleteGithubArchives(r2, skill.id, skillRow.created_at)] : []),
       ...(skill.sourceType === 'upload' ? [deleteOpenClawArtifacts(r2, skill.slug)] : []),
     ]);
     let cleanupFailure: unknown = null;
@@ -268,14 +321,28 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
 
     const deletedAt = Date.now();
     const deleteStatement = db.prepare('DELETE FROM skills WHERE id = ?').bind(skill.id);
-    if (skillRow?.org_id) {
-      await db.batch([
-        deleteStatement,
-        buildTouchOrganizationStatement(db, skillRow.org_id, deletedAt),
-      ]);
-    } else {
-      await deleteStatement.run();
+    const statements = [
+      ...revokePublicDiscoveryStatements(
+        db,
+        "SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status = 'redistributable'",
+        [skill.id]
+      ),
+      deleteStatement,
+    ];
+    if (input.upstreamRemoval) {
+      // Keep immutable fingerprints/version history, but discard references that
+      // would skip a fresh index if the same public commit is discovered later.
+      statements.push(
+        db.prepare(`UPDATE skill_sources SET visible_skill_id = NULL, current_commit_sha = NULL,
+          latest_version_id = NULL, current_snapshot_id = NULL WHERE visible_skill_id = ?`).bind(skill.id),
+        db.prepare(`UPDATE skill_snapshots SET canonical_skill_id = NULL, canonical_source_id = NULL,
+          canonical_slug = NULL, canonical_repo_owner = NULL, canonical_repo_name = NULL, canonical_skill_path = NULL,
+          canonical_version_id = NULL, canonical_commit_sha = NULL, canonical_commit_at = NULL WHERE canonical_skill_id = ?`).bind(skill.id),
+      );
     }
+    if (skillRow?.org_id) statements.push(buildTouchOrganizationStatement(db, skillRow.org_id, deletedAt));
+    if (statements.length > 1) await db.batch(statements);
+    else await deleteStatement.run();
   } finally {
     if (r2 && mutationLock) {
       try {
@@ -295,18 +362,25 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
   }
 
   try {
-    const categoryCacheKeys = new Set<string>();
+    const cacheKeys = new Set<string>();
 
     for (const categorySlug of categorySlugs) {
       for (const cacheKey of getCategoryPageCacheInvalidationKeys(categorySlug)) {
-        categoryCacheKeys.add(cacheKey);
+        cacheKeys.add(cacheKey);
       }
     }
 
+    if (input.upstreamRemoval && skillRow) {
+      cacheKeys.add(getPublicSkillDownloadCacheKey(skill.slug, skillRow.updated_at));
+      for (const path of parseCachedFilePaths(skillRow.file_structure)) {
+        cacheKeys.add(getPublicSkillFileCacheKey(skill.slug, path, skillRow.updated_at));
+      }
+    }
     await Promise.all([
       r2?.delete(TRENDING_SNAPSHOT_KEY),
-      invalidateCache('lists:trending:snapshot:v3'),
-      ...Array.from(categoryCacheKeys, (cacheKey) => invalidateCache(cacheKey)),
+      r2?.delete(getHomeSnapshotR2Key(indexNow?.env?.CACHE_VERSION)),
+      invalidateCache('lists:trending:snapshot:v4'),
+      ...Array.from(cacheKeys, (cacheKey) => invalidateCache(cacheKey)),
       invalidateOpenClawSkillCaches(skill.id, skill.slug, skillRow?.org_slug, {
         owner: skill.repoOwner,
         name: skill.repoName,

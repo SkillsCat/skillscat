@@ -14,7 +14,7 @@ type WaitUntilFn = (promise: Promise<unknown>) => void;
 declare const caches: CacheStorage & { default: Cache };
 
 let activeCacheVersion = DEFAULT_CACHE_VERSION;
-const pendingJsonFetches = new Map<string, Promise<unknown>>();
+const pendingJsonFetches = new Map<string, { promise: Promise<unknown>; revision?: number }>();
 const pendingJsonWrites = new Map<string, Promise<void>>();
 const pendingTextFetches = new Map<string, Promise<string>>();
 const pendingBinaryFetches = new Map<string, Promise<Uint8Array>>();
@@ -96,6 +96,8 @@ export async function getCached<T>(
     /** Keys introduced after cache namespacing have no unversioned entry to promote. */
     allowLegacyFallback?: boolean;
     shouldCache?: (data: T) => boolean;
+    /** Only reuse entries (including in-flight refreshes) from this catalog revision. */
+    revision?: number;
   }
 ): Promise<{ data: T; hit: boolean; stale?: boolean }> {
   const versionedKey = getVersionedCacheKey(cacheKey);
@@ -103,43 +105,54 @@ export async function getCached<T>(
   const request = buildCacheRequest(versionedKey);
 
   const refresh = (): Promise<T> => {
-    const inFlight = pendingJsonFetches.get(versionedKey) as Promise<T> | undefined;
-    if (inFlight) return inFlight;
+    const inFlight = pendingJsonFetches.get(versionedKey);
+    if (inFlight && inFlight.revision === options?.revision) return inFlight.promise as Promise<T>;
+    // Never let an older revision lease overwrite a newer in-flight refresh or
+    // write stale data over a newer catalog revision.
+    const olderThanInFlight = inFlight !== undefined
+      && typeof inFlight.revision === 'number'
+      && typeof options?.revision === 'number'
+      && options.revision < inFlight.revision;
 
     // Defer execution until the promise has been registered for coalescing.
     const pending = Promise.resolve().then(fetcher).then((data) => {
       let write: Promise<void> = Promise.resolve();
       try {
-        // An explicit invalidation also cancels publication of an older refresh.
-        if (pendingJsonFetches.get(versionedKey) === pending && (options?.shouldCache?.(data) ?? true)) {
+        // An explicit invalidation or newer revision cancels publication of an older refresh.
+        if (!olderThanInFlight && pendingJsonFetches.get(versionedKey)?.promise === pending && (options?.shouldCache?.(data) ?? true)) {
           write = caches.default.put(request, new Response(JSON.stringify(data), {
             headers: {
               'Cache-Control': `public, max-age=${ttl + staleSeconds}`,
               'Content-Type': 'application/json',
+              ...(options?.revision === undefined ? {} : { 'X-Discovery-Revision': String(options.revision) }),
               'X-Cache-Fresh-Until': String(Date.now() + ttl * 1000),
             },
           }));
         }
       } catch { /* Cache failures must not fail a successful fetch. */ }
-      pendingJsonWrites.set(versionedKey, write);
-      const completion = write.catch(() => undefined).finally(() => {
-        if (pendingJsonFetches.get(versionedKey) === pending) pendingJsonFetches.delete(versionedKey);
-        if (pendingJsonWrites.get(versionedKey) === write) pendingJsonWrites.delete(versionedKey);
-      });
-      scheduleCacheWrite(completion, options?.waitUntil);
+      if (!olderThanInFlight) {
+        pendingJsonWrites.set(versionedKey, write);
+        const completion = write.catch(() => undefined).finally(() => {
+          if (pendingJsonFetches.get(versionedKey)?.promise === pending) pendingJsonFetches.delete(versionedKey);
+          if (pendingJsonWrites.get(versionedKey) === write) pendingJsonWrites.delete(versionedKey);
+        });
+        scheduleCacheWrite(completion, options?.waitUntil);
+      }
       return data;
     }, (error: unknown) => {
-      if (pendingJsonFetches.get(versionedKey) === pending) pendingJsonFetches.delete(versionedKey);
+      if (!olderThanInFlight && pendingJsonFetches.get(versionedKey)?.promise === pending) pendingJsonFetches.delete(versionedKey);
       throw error;
     });
-    pendingJsonFetches.set(versionedKey, pending);
+    if (!olderThanInFlight) {
+      pendingJsonFetches.set(versionedKey, { promise: pending, revision: options?.revision });
+    }
     return pending;
   };
 
   try {
     const cache = caches.default;
     const cached = await cache.match(request);
-    if (cached) {
+    if (cached && (options?.revision === undefined || cached.headers.get('X-Discovery-Revision') === String(options.revision))) {
       const freshUntilHeader = cached.headers.get('X-Cache-Fresh-Until');
       const freshUntil = Number(freshUntilHeader);
       const now = Date.now();
@@ -151,15 +164,19 @@ export async function getCached<T>(
         options.waitUntil(refresh().catch(() => undefined));
         return { data, hit: true, stale: true };
       }
-    } else if (staleSeconds === 0 && options?.allowLegacyFallback !== false) {
-      // Retain legacy compatibility for existing callers; SWR uses only its
-      // versioned entry so invalidation never revives a legacy stale payload.
-      const legacy = await cache.match(buildCacheRequest(cacheKey));
-      if (legacy) {
-        const promoted = legacy.clone();
-        const data = await legacy.json() as T;
-        scheduleCacheWrite(cache.put(request, promoted), options?.waitUntil);
-        return { data, hit: true };
+      void cached.body?.cancel().catch(() => undefined);
+    } else {
+      void cached?.body?.cancel().catch(() => undefined);
+      if (options?.revision === undefined && staleSeconds === 0 && options?.allowLegacyFallback !== false) {
+        // Retain legacy compatibility for existing callers; SWR uses only its
+        // versioned entry so invalidation never revives a legacy stale payload.
+        const legacy = await cache.match(buildCacheRequest(cacheKey));
+        if (legacy) {
+          const promoted = legacy.clone();
+          const data = await legacy.json() as T;
+          scheduleCacheWrite(cache.put(request, promoted), options?.waitUntil);
+          return { data, hit: true };
+        }
       }
     }
   } catch { /* Cache unavailable or corrupt: fetch normally. */ }

@@ -52,7 +52,9 @@ function createCategoryStatsDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
 
   sqlite.exec(`
+    CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       visibility TEXT NOT NULL,
       classification_method TEXT,
@@ -81,6 +83,8 @@ function createCategoryStatsDb(): DatabaseSync {
     );
 
     CREATE TABLE category_public_stats (
+      license_sync_token TEXT,
+      license_reviewed INTEGER NOT NULL DEFAULT 0,
       category_slug TEXT PRIMARY KEY NOT NULL,
       public_skill_count INTEGER NOT NULL DEFAULT 0,
       top_skill_ids_json TEXT,
@@ -95,10 +99,10 @@ function createCategoryStatsDb(): DatabaseSync {
       ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_public_trending_id_idx
+    CREATE INDEX skills_licensed_public_rank_idx
       ON skills (trending_score DESC, id)
-      WHERE visibility = 'public';
-    CREATE INDEX skills_public_category_rank_idx
+      WHERE visibility = 'public' AND license_status = 'redistributable';
+    CREATE INDEX skills_licensed_category_rank_idx
       ON skills (
         CASE
           WHEN classification_method = 'direct' THEN 0
@@ -109,7 +113,7 @@ function createCategoryStatsDb(): DatabaseSync {
         trending_score DESC,
         id
       )
-      WHERE visibility = 'public';
+      WHERE visibility = 'public' AND license_status = 'redistributable';
   `);
 
   return sqlite;
@@ -279,14 +283,14 @@ describe('category public stats', () => {
     const db = new SqliteD1Database(sqlite);
     await syncCategoryPublicStats(db as never, ['broad'], 5000);
 
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_public_trending_id_idx'))).toBe(true);
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_public_category_rank_idx'))).toBe(true);
+    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_licensed_public_rank_idx'))).toBe(true);
+    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_licensed_category_rank_idx'))).toBe(true);
 
     const trendingPlan = sqlite.prepare(`
       EXPLAIN QUERY PLAN
       SELECT s.id
-      FROM skills s INDEXED BY skills_public_trending_id_idx
-      WHERE s.visibility = 'public'
+      FROM skills s INDEXED BY skills_licensed_public_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -296,15 +300,15 @@ describe('category public stats', () => {
       LIMIT 96
     `).all() as { detail: string }[];
     expect(trendingPlan.some((row) => (
-      row.detail.includes('COVERING INDEX skills_public_trending_id_idx')
+      row.detail.includes('COVERING INDEX skills_licensed_public_rank_idx')
     ))).toBe(true);
     expect(trendingPlan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);
 
     const plan = sqlite.prepare(`
       EXPLAIN QUERY PLAN
       SELECT s.id
-      FROM skills s INDEXED BY skills_public_category_rank_idx
-      WHERE s.visibility = 'public'
+      FROM skills s INDEXED BY skills_licensed_category_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -320,7 +324,7 @@ describe('category public stats', () => {
       LIMIT 96
     `).all() as { detail: string }[];
 
-    expect(plan.some((row) => row.detail.includes('skills_public_category_rank_idx'))).toBe(true);
+    expect(plan.some((row) => row.detail.includes('skills_licensed_category_rank_idx'))).toBe(true);
     expect(plan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);
   });
 
@@ -367,5 +371,21 @@ describe('category public stats', () => {
         public_skill_count: 1,
       },
     ]);
+  });
+
+  it('resyncs predefined category snapshot rows that exist with license_reviewed = 0', async () => {
+    const sqlite = createCategoryStatsDb();
+    sqlite.exec(`
+      INSERT INTO skills (id, visibility, classification_method, trending_score, updated_at, indexed_at)
+      VALUES ('skill-1', 'public', 'direct', 50, 2000, 2000);
+      INSERT INTO skill_categories (skill_id, category_slug) VALUES ('skill-1', 'git');
+      INSERT INTO category_public_stats (category_slug, public_skill_count, license_reviewed, updated_at)
+      VALUES ('git', 99, 0, 1000);
+    `);
+    const db = new SqliteD1Database(sqlite);
+    const stats = await getCategoryStats({ DB: db as never, R2: undefined });
+    expect(stats.git).toBe(1);
+    expect(sqlite.prepare("SELECT license_reviewed, public_skill_count FROM category_public_stats WHERE category_slug = 'git'").get())
+      .toEqual({ license_reviewed: 1, public_skill_count: 1 });
   });
 });

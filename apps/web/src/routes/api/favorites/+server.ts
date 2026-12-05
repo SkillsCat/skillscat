@@ -91,6 +91,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
       JOIN skills s ON f.skill_id = s.id
       LEFT JOIN authors a ON s.repo_owner = a.username
       WHERE f.user_id = ?
+        AND s.github_hidden_visibility IS NULL
         AND (
           s.visibility = 'public'
           OR s.visibility = 'unlisted'
@@ -133,6 +134,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
         FROM favorites f
         JOIN skills s ON f.skill_id = s.id
         WHERE f.user_id = ?
+          AND s.github_hidden_visibility IS NULL
           AND (
             s.visibility = 'public'
             OR s.visibility = 'unlisted'

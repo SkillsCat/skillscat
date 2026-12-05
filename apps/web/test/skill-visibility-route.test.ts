@@ -126,6 +126,9 @@ function createDb(skillOverrides: Partial<SkillRow> = {}, accountId: string | nu
             updates.push(bindings);
             return { meta: { changes: 1 } };
           }
+          if (sql.includes('INSERT INTO github_visibility_preferences')) return { meta: { changes: 1 } };
+          if (sql.includes('INSERT INTO license_discovery_state')) return { meta: { changes: 1 } };
+          if (sql.includes('UPDATE category_public_stats')) return { meta: { changes: 1 } };
           if (sql.includes('UPDATE skill_security_state')) {
             securityUpdates.push({ sql, bindings });
             return { meta: { changes: 1 } };
@@ -236,6 +239,7 @@ describe('uploaded skill visibility transitions', () => {
     mocks.getRepo.mockResolvedValue(new Response(JSON.stringify({
       owner: { id: 999, type: 'User' },
       fork: false,
+      private: false,
     }), { status: 200 }));
     const { db, updates } = createDb();
     const { PUT } = await import('../src/routes/api/skills/[id]/visibility/+server');
@@ -253,6 +257,7 @@ describe('uploaded skill visibility transitions', () => {
     mocks.getRepo.mockResolvedValue(new Response(JSON.stringify({
       owner: { id: 123, type: 'User' },
       fork: false,
+      private: false,
     }), { status: 200 }));
     const { db, updates } = createDb();
     const { PUT } = await import('../src/routes/api/skills/[id]/visibility/+server');
@@ -375,9 +380,9 @@ describe('uploaded skill visibility transitions', () => {
       expect(securityUpdates[0].sql).toContain("vt_status = 'skipped'");
       expect(securityUpdates[0].sql).toContain('vt_next_attempt_at = NULL');
       expect(securityUpdates[0].bindings[1]).toBe('skill-1');
-      // Visibility flip and VT reset must land in one atomic batch.
+      // Revoke discovery snapshots, update visibility, save preference, and reset VT in the same transaction.
       expect(db.batch).toHaveBeenCalledTimes(1);
-      expect(db.batch.mock.calls[0][0]).toHaveLength(2);
+      expect(db.batch.mock.calls[0][0]).toHaveLength(5);
     }
   );
 
@@ -385,6 +390,7 @@ describe('uploaded skill visibility transitions', () => {
     mocks.getRepo.mockResolvedValue(new Response(JSON.stringify({
       owner: { id: 123, type: 'User' },
       fork: false,
+      private: false,
     }), { status: 200 }));
     const { db, updates, securityUpdates } = createDb({ visibility: 'private' });
     const { PUT } = await import('../src/routes/api/skills/[id]/visibility/+server');

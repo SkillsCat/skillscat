@@ -28,6 +28,13 @@ function createMutationDb() {
         },
       };
     },
+    batch: async (statements: Array<{ run: () => Promise<unknown> }>) => {
+      const results = [];
+      for (const statement of statements) {
+        results.push(await statement.run());
+      }
+      return results;
+    },
   };
 }
 
@@ -104,7 +111,7 @@ describe('OpenClaw IndexNow mutation routes', () => {
     const { DELETE } = await import('../src/routes/openclaw/api/v1/skills/[slug]/+server');
     const response = await DELETE({
       params: { slug: 'acme~demo-skill' },
-      platform: { env: { DB: db, R2: {} }, context: { waitUntil } },
+      platform: { env: { DB: db, R2: { delete: vi.fn(async () => undefined) } }, context: { waitUntil } },
       request: new Request('https://skills.cat/openclaw/api/v1/skills/acme~demo-skill', { method: 'DELETE' }),
       locals: {},
     } as never);
@@ -141,7 +148,7 @@ describe('OpenClaw IndexNow mutation routes', () => {
     const { POST } = await import('../src/routes/openclaw/api/v1/skills/[slug]/undelete/+server');
     const response = await POST({
       params: { slug: 'acme~demo-skill' },
-      platform: { env: { DB: db, R2: {} }, context: { waitUntil } },
+      platform: { env: { DB: db, R2: { delete: vi.fn(async () => undefined) } }, context: { waitUntil } },
       request: new Request('https://skills.cat/openclaw/api/v1/skills/acme~demo-skill/undelete', { method: 'POST' }),
       locals: {},
     } as never);

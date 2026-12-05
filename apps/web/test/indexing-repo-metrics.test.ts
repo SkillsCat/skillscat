@@ -9,7 +9,7 @@ describe('GitHub repository metrics', () => {
   it('indexes a first skill and shows the same refreshed count on a later sibling and both detail pages', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
-      const repo = { id: 3, owner: { login: 'Owner' }, name: 'Repo', html_url: 'https://github.com/Owner/Repo',
+      const repo = { id: 3, owner: { login: 'Owner', id: 17, type: 'User' }, name: 'Repo', html_url: 'https://github.com/Owner/Repo',
         stargazers_count: 80, forks_count: 8 } as Parameters<typeof createSkill>[0];
       const create = (path: string) => createSkill(repo, { name: path, description: null },
         { DB: db } as Parameters<typeof createSkill>[2],

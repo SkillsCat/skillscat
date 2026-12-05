@@ -1,4 +1,5 @@
-import type { PageServerLoad } from './$types';
+import { getGithubIndexDefault, githubManagementActions } from '$lib/server/skill/github-management';
+import type { Actions, PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 
 const ITEMS_PER_PAGE = 20;
@@ -51,9 +52,9 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
     const queryLimit = offset === 0 ? ITEMS_PER_PAGE + 1 : ITEMS_PER_PAGE;
 
     const results = await db.prepare(`
-    SELECT id, name, slug, description, visibility, stars
+    SELECT id, name, slug, description, visibility, stars, source_type AS sourceType
     FROM skills INDEXED BY skills_org_stars_created_idx
-    WHERE org_id = ?
+    WHERE org_id = ? AND github_hidden_visibility IS NULL
     ORDER BY stars DESC, created_at DESC
     LIMIT ? OFFSET ?
   `)
@@ -64,6 +65,7 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
             slug: string;
             description: string | null;
             visibility: string;
+            sourceType: string;
             stars: number;
         }>();
 
@@ -75,7 +77,7 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
         const count = await db.prepare(`
         SELECT COUNT(*) as count
         FROM skills INDEXED BY skills_org_stars_created_idx
-        WHERE org_id = ?
+        WHERE org_id = ? AND github_hidden_visibility IS NULL
       `)
             .bind(org.id)
             .first<{ count: number }>();
@@ -83,6 +85,7 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
     }
 
     return {
+        indexDefault: await getGithubIndexDefault(db, session.user.id, slug),
         org: {
             userRole: 'owner' as const,
         },
@@ -91,6 +94,7 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
             name: s.name,
             slug: s.slug,
             description: s.description ?? '',
+            sourceType: s.sourceType,
             visibility: s.visibility as 'public' | 'private' | 'unlisted',
             stars: s.stars,
         })),
@@ -99,3 +103,5 @@ export const load: PageServerLoad = async ({ locals, platform, params, url }) =>
         currentPage,
     };
 };
+
+export const actions: Actions = githubManagementActions;

@@ -154,7 +154,7 @@ describe('account deletion organization ownership', () => {
       && bindings[3] === 'org-transfer'
     ))).toBe(true);
     expect(runs.some(({ sql, bindings }) => (
-      sql.includes("WHERE org_id = ? AND visibility = 'public'")
+      sql.includes("WHERE org_id = ? AND (visibility = 'public' OR github_hidden_visibility IS NOT NULL)")
       && bindings[0] === 'org-delete'
     ))).toBe(true);
     expect(runs.some(({ sql, bindings }) => (

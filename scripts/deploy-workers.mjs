@@ -19,7 +19,9 @@ const SKILLSCAT_NAME_PATTERN = /^skillscat(?:-|$)/;
 const STATE_DEPENDENT_WORKERS = new Set([
   'github-events',
   'indexing',
+  'resurrection',
   'security-analysis',
+  'trending',
   'virustotal'
 ]);
 const WRONG_ENV_SUFFIXES = ['-local', '-dev', '-development', '-staging', '-preview', '-test'];

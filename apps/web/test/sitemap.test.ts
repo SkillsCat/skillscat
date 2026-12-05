@@ -124,7 +124,7 @@ describe('getExpandedCoreSitemapPages', () => {
     expect(pages.some((page) => page.url === '/recent?page=2')).toBe(true);
     expect(pages.some((page) => page.url === '/top?page=2')).toBe(true);
     expect(pages.some((page) => page.url === '/category/seo')).toBe(false);
-    expect(db.queries[0]).toContain('INDEXED BY skills_public_seo_freshness_idx');
+    expect(db.queries[0]).toContain('INDEXED BY skills_licensed_recent_idx');
     expect(db.queries[0]).toContain('LIMIT ?');
   });
 

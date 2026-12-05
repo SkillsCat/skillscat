@@ -1,3 +1,4 @@
+import { observeRepositoryAvailability } from './shared/repository-removal';
 /**
  * Resurrection Worker
  *
@@ -63,6 +64,7 @@ async function batchFetchGitHubRepos(
 
   try {
     const batch = await graphqlBatchRepoMetadata(repos, {
+      onUnavailable: observeRepositoryAvailability(env.DB, undefined, { maxChecks: 25 }),
       ...getGitHubRequestAuthFromEnv(env),
       userAgent: 'SkillsCat-Resurrection-Worker/1.0',
       includeExtendedMetadata: false,

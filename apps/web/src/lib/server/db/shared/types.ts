@@ -1,6 +1,7 @@
 import type { SkillCardData } from '$lib/types';
 
 export interface DbEnv {
+  licenseRevision?: number;
   DB?: D1Database;
   R2?: R2Bucket;
   KV?: KVNamespace;

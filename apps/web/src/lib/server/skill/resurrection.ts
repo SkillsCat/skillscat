@@ -73,33 +73,44 @@ export async function restoreArchivedSkillFromR2(params: {
   const skillLocation = await db.prepare(`
     SELECT slug, source_type, repo_owner, repo_name, skill_path
     FROM skills
-    WHERE id = ?
+    WHERE id = ? AND github_hidden_visibility IS NULL
     LIMIT 1
   `)
     .bind(skillId)
     .first<SkillStorageLocation>();
 
-  if (archiveData.skillMdContent) {
-    const skillMdPath = getSkillReadmeKey(skillLocation);
-    if (skillMdPath) {
-      await r2.put(skillMdPath, archiveData.skillMdContent, {
-        httpMetadata: { contentType: 'text/markdown' },
-      });
-    }
+  if (!skillLocation) return false;
+  if (skillLocation.source_type === 'github' && skillLocation.repo_owner && skillLocation.repo_name) {
+    const excluded = await db.prepare('SELECT 1 FROM github_index_exclusions WHERE repository = ? LIMIT 1')
+      .bind(`${skillLocation.repo_owner}/${skillLocation.repo_name}`.toLowerCase())
+      .first();
+    if (excluded) return false;
+  }
+  const skillMdPath = archiveData.skillMdContent ? getSkillReadmeKey(skillLocation) : null;
+  if (archiveData.skillMdContent && skillMdPath) {
+    await r2.put(skillMdPath, archiveData.skillMdContent, {
+      httpMetadata: { contentType: 'text/markdown' },
+    });
   }
 
-  if (stars !== null && skillLocation?.source_type === 'github' && skillLocation.repo_owner && skillLocation.repo_name) {
-    await prepareGithubRepoMetricSync(db, skillLocation.repo_owner, skillLocation.repo_name, stars).run();
-  }
-  await db.prepare(`
+  const updated = await db.prepare(`
     UPDATE skills
     SET tier = ?,
         last_accessed_at = ?,
         updated_at = ?
-    WHERE id = ?
+    WHERE id = ? AND github_hidden_visibility IS NULL
   `)
     .bind(nextTier, now, now, skillId)
     .run();
+
+  if (updated?.meta?.changes === 0) {
+    if (skillMdPath) await r2.delete(skillMdPath).catch(() => undefined);
+    return false;
+  }
+
+  if (stars !== null && skillLocation.source_type === 'github' && skillLocation.repo_owner && skillLocation.repo_name) {
+    await prepareGithubRepoMetricSync(db, skillLocation.repo_owner, skillLocation.repo_name, stars).run();
+  }
 
   for (const categorySlug of categorySlugs) {
     await db.prepare(`

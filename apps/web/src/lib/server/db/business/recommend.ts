@@ -61,7 +61,7 @@ const MAX_RECOMMEND_CATEGORY_PAIRS = 3;
 const MAX_RECOMMEND_PAIR_TRENDING_POOL = 2048;
 // Category-pair intersection results are shared across every skill in the same
 // pair, so they are cached per pair instead of re-scanned per recommend compute.
-const RECOMMEND_PAIR_CACHE_KEY_VERSION = 'v1';
+const RECOMMEND_PAIR_CACHE_KEY_VERSION = 'v2';
 const RECOMMEND_PAIR_CACHE_TTL_SECONDS = 6 * 60 * 60;
 // Pairs only run when seeds left < MIN_CANDIDATES exclusions, so a modest margin
 // over perPairLimit absorbs the exclusions that are filtered out after the read.
@@ -73,7 +73,7 @@ const SKILL_CARD_COLUMNS = `
   COALESCE(s.last_commit_at, s.updated_at) as updatedAt`;
 const SKILL_COLUMNS_BASE = `${SKILL_CARD_COLUMNS}, s.last_commit_at as lastCommitAt`;
 
-type PublicCandidateCache = { waitUntil?: (task: Promise<unknown>) => void };
+type PublicCandidateCache = { waitUntil?: (task: Promise<unknown>) => void; revision?: number };
 
 async function findFreshRelatedIds(
   db: D1Database, categories: string[], publicCache?: PublicCandidateCache
@@ -85,8 +85,8 @@ async function findFreshRelatedIds(
   const findIds = async () => {
     const matches = await db.prepare(`
       WITH recent AS (
-        SELECT id, trending_score, origin_relation_type FROM skills INDEXED BY skills_discovery_recent_idx
-        WHERE visibility = 'public' AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
+        SELECT id, trending_score, origin_relation_type FROM skills INDEXED BY skills_licensed_recent_idx
+        WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
         ORDER BY (${firstPublishedSql()}) DESC, id LIMIT 48
       )
       SELECT r.id FROM recent r
@@ -98,7 +98,7 @@ async function findFreshRelatedIds(
     return matches.results.map((row) => row.id);
   };
   const ids = publicCache
-    ? (await getCached(`recommend:fresh-ids:v1:${encodeURIComponent(categoryJson)}`, findIds, 300,
+    ? (await getCached(`recommend:fresh-ids:v2:${encodeURIComponent(categoryJson)}`, findIds, 300,
       { ...publicCache, allowLegacyFallback: false })).data
     : await findIds();
   return { ids, cutoff, categoryJson };
@@ -108,7 +108,7 @@ async function findFreshRelatedIds(
 // recency and the source exclusion before taking the best twelve.
 const FRESH_RELATED_FROM = `
     FROM json_each(?) candidate CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-    WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
       AND s.id = candidate.value AND s.id <> ?
       AND (${firstPublishedSql('s')}) >= ? AND EXISTS (
       SELECT 1 FROM skill_categories sc WHERE sc.skill_id = s.id
@@ -283,7 +283,7 @@ async function loadRecommendDiscoveryCategories(
           public_skill_count as publicSkillCount,
           top_skill_ids_json as topSkillIdsJson
         FROM category_public_stats
-        WHERE category_slug IN (${placeholders})
+        WHERE license_reviewed = 1 AND category_slug IN (${placeholders})
       `).bind(...normalizedCategories).all<CategoryStatRow>(),
       'category rarity'
     );
@@ -363,8 +363,8 @@ async function loadRecommendPairSkillIds(
     ? await db.prepare(`
         WITH trending_pool AS MATERIALIZED (
           SELECT id, trending_score as trendingScore
-          FROM skills INDEXED BY skills_discovery_trending_idx
-          WHERE visibility = 'public' AND quality_status = 'eligible'
+          FROM skills INDEXED BY skills_licensed_trending_idx
+          WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
           ORDER BY trending_score DESC
           LIMIT ?
         )
@@ -399,7 +399,7 @@ async function loadRecommendPairSkillIds(
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE sc1.category_slug = ?
           AND s.id = sc1.skill_id
-          AND s.visibility = 'public' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
         ORDER BY s.trending_score DESC
         LIMIT ?
       `).bind(pair.secondCategory, pair.firstCategory, RECOMMEND_PAIR_CACHE_FETCH_LIMIT).all<{ id: string }>();
@@ -416,7 +416,8 @@ async function loadRecommendMultiCategoryCandidates(
   excludeIds: string[],
   skillColumnsBase: string,
   limit: number,
-  timingCollector?: TimingCollector
+  timingCollector?: TimingCollector,
+  publicCache?: PublicCandidateCache
 ): Promise<RecommendSkillCandidateRow[]> {
   if (orderedCategories.length < 2 || limit <= 0) return [];
 
@@ -442,7 +443,8 @@ async function loadRecommendMultiCategoryCandidates(
         const { data } = await getCached<string[]>(
           buildRecommendPairCacheKey(pair.firstCategory, pair.secondCategory),
           () => loadRecommendPairSkillIds(db, pair, publicSkillCounts),
-          RECOMMEND_PAIR_CACHE_TTL_SECONDS
+          RECOMMEND_PAIR_CACHE_TTL_SECONDS,
+          { ...publicCache, allowLegacyFallback: false }
         );
         const pairIds = Array.isArray(data) ? data : [];
         const neededIds = pairIds
@@ -457,7 +459,7 @@ async function loadRecommendMultiCategoryCandidates(
           SELECT
             ${skillColumnsBase}
           FROM skills s INDEXED BY skills_visibility_id_idx
-          WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+          WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
             AND s.id IN (${idPh})
         `).bind(...neededIds).all<RecommendSkillCandidateRow>();
         return hydrated.results;
@@ -524,9 +526,12 @@ export async function getLightweightRecommendedSkills(
 
   void repoOwner;
   if (!normalizedCategories.length) return [];
+  const candidateCache = publicCache
+    ? { ...publicCache, revision: publicCache.revision ?? env.licenseRevision }
+    : env.licenseRevision === undefined ? undefined : { revision: env.licenseRevision };
   const [discovery, fresh] = await Promise.all([
     loadRecommendDiscoveryCategories(db, normalizedCategories, timingCollector),
-    findFreshRelatedIds(db, normalizedCategories, publicCache),
+    findFreshRelatedIds(db, normalizedCategories, candidateCache),
   ]);
   const seedIds = discovery.seedSkillIds.filter((id) => id !== skillId)
     .slice(0, Math.min(Math.max(limit * 4, 24), D1_SAFE_VARIABLE_LIMIT));
@@ -539,7 +544,7 @@ export async function getLightweightRecommendedSkills(
     WITH seed_ids(priority, id) AS (VALUES ${rankedIdValues(seedIds)}), seeds AS (
       SELECT ${LIGHTWEIGHT_RANK_COLUMNS}
       FROM seed_ids seed CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-      WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.id = seed.id
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible' AND s.id = seed.id
       ${seedIds.length > seedLimit ? 'ORDER BY seed.priority LIMIT ?' : ''}
     ), fresh AS (
       SELECT ${LIGHTWEIGHT_RANK_COLUMNS} ${FRESH_RELATED_FROM}
@@ -574,7 +579,7 @@ export async function getLightweightRecommendedSkills(
       ORDER BY a.rowid DESC LIMIT 1
     ) AS authorAvatar
     FROM ranked CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.id = ranked.id
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible' AND s.id = ranked.id
     ORDER BY ranked.priority
   `).bind(...topIds).all<SkillListRow>(), 'hydrate selected cards and avatars');
 
@@ -698,7 +703,7 @@ export async function getRecommendedSkills(
         FROM matched_ids matched
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE s.id = matched.skillId
-          AND s.visibility = 'public' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
         ORDER BY matched.sharedCategoryCount DESC, s.trending_score DESC
         LIMIT ?
       `).bind(...discovery.orderedCategories, ...excludeIds, tier1Limit).all<RecommendSkillCandidateRow>(),
@@ -720,7 +725,7 @@ export async function getRecommendedSkills(
           ${SKILL_COLUMNS_BASE}
         , NULL as authorAvatar
         FROM skills s INDEXED BY skills_visibility_id_idx
-        WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
           AND s.id IN (${seedPh})
           AND s.id NOT IN (${exPh})
         ORDER BY s.trending_score DESC
@@ -749,7 +754,10 @@ export async function getRecommendedSkills(
           excludeIds,
           SKILL_COLUMNS_BASE,
           multiCategoryLimit,
-          timingCollector
+          timingCollector,
+          publicCache
+            ? { ...publicCache, revision: publicCache.revision ?? env.licenseRevision }
+            : env.licenseRevision === undefined ? undefined : { revision: env.licenseRevision }
         );
         addCandidates(multiCategoryRows, 1);
       }
@@ -783,7 +791,7 @@ export async function getRecommendedSkills(
         FROM matched_ids matched
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE s.id = matched.skillId
-          AND s.visibility = 'public' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
         ORDER BY matched.sharedCategoryCount DESC, s.trending_score DESC
         LIMIT ?
       `).bind(...discovery.fallbackCategories, ...excludeIds, tier1SupplementLimit).all<RecommendSkillCandidateRow>(),
@@ -802,8 +810,8 @@ export async function getRecommendedSkills(
         SELECT
           ${SKILL_COLUMNS_BASE}
         , NULL as authorAvatar
-        FROM skills s INDEXED BY skills_discovery_trending_idx
-        WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+        FROM skills s INDEXED BY skills_licensed_trending_idx
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
           AND s.id NOT IN (${exPh})
           AND EXISTS (
             SELECT 1
@@ -847,7 +855,7 @@ export async function getRecommendedSkills(
       FROM matched_ids matched
       CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
       WHERE s.id = matched.skillId
-        AND s.visibility = 'public' AND s.quality_status = 'eligible'
+        AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
       ORDER BY matched.sharedTagCount DESC, s.trending_score DESC
       LIMIT ?
     `).bind(...skillTags, ...excludeIds, tier2Limit).all<RecommendSkillCandidateRow>(),
@@ -856,7 +864,14 @@ export async function getRecommendedSkills(
     addCandidates(result.results, 2);
   }
 
-  addCandidates(await loadFreshRelatedCandidates(db, skillId, recommendCategories, publicCache), 1);
+  addCandidates(await loadFreshRelatedCandidates(
+    db,
+    skillId,
+    recommendCategories,
+    publicCache
+      ? { ...publicCache, revision: publicCache.revision ?? env.licenseRevision }
+      : env.licenseRevision === undefined ? undefined : { revision: env.licenseRevision }
+  ), 1);
   if (candidateMap.size === 0) return [];
 
   const allCandidates = Array.from(candidateMap.values())

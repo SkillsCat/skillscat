@@ -3,6 +3,7 @@ import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { ApiResponse, SkillCardData } from '$lib/types';
 import { getCached, invalidateCache } from '$lib/server/cache';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
 import { getLightweightRecommendedSkills, getRecommendedSkills } from '$lib/server/db/business/recommend';
@@ -34,13 +35,6 @@ import {
 
 const RECOMMEND_RESPONSE_LIMIT = 6;
 const RECOMMEND_CACHE_LIMIT = 10;
-const PUBLIC_RECOMMEND_MAX_AGE_SECONDS = 4 * 60 * 60; // 4 hours
-const PUBLIC_RECOMMEND_STALE_WHILE_REVALIDATE_SECONDS = 86400; // 1 day
-
-function buildPublicRecommendCacheControl(): string {
-  return `public, max-age=${PUBLIC_RECOMMEND_MAX_AGE_SECONDS}, stale-while-revalidate=${PUBLIC_RECOMMEND_STALE_WHILE_REVALIDATE_SECONDS}`;
-}
-
 function shouldSuppressRealtimeFallback(request: Request, tier: string | null | undefined): boolean {
   if (!isCrawlerLikeRequest(request)) {
     return false;
@@ -184,7 +178,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
         rs.last_fallback_at as recommendLastFallbackAt
       FROM skills s
       LEFT JOIN skill_recommend_state rs ON rs.skill_id = s.id
-      WHERE s.slug = ?
+      WHERE s.slug = ? AND s.github_hidden_visibility IS NULL
       LIMIT 1
     `)
         .bind(slug)
@@ -261,11 +255,17 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
       useOnlineCache: boolean,
       mode: RealtimeRecommendMode
     ): Promise<SkillCardData[]> => {
+      const licenseRevision = skill.visibility === 'public'
+        ? await getLicenseDiscoveryRevision(db, request)
+        : undefined;
+      const recommendEnv = licenseRevision !== undefined ? { DB: db, licenseRevision } : { DB: db };
       const runCompute = async () => {
-        const publicCache = skill.visibility === 'public' && !forceRefresh ? { waitUntil } : undefined;
+        const publicCache = skill.visibility === 'public' && !forceRefresh
+          ? { waitUntil, revision: licenseRevision }
+          : undefined;
         if (mode === 'lightweight') {
           return getLightweightRecommendedSkills(
-            { DB: db },
+            recommendEnv,
             skill.id,
             lightweightCategoryHints,
             skill.repoOwner || '',
@@ -282,7 +282,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
           ? await loadSkillSignals()
           : { categories: [], tags: [] };
         return getRecommendedSkills(
-          { DB: db },
+          recommendEnv,
           skill.id,
           signals.categories,
           skill.repoOwner || '',
@@ -303,7 +303,8 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
       const { data } = await getCached(
         buildOnlineRecommendCacheKey(skill.id, mode),
         runCompute,
-        RECOMMEND_ONLINE_CACHE_TTL_SECONDS
+        RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
+        { waitUntil, revision: licenseRevision }
       );
       return data;
     };
@@ -427,7 +428,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
           },
         } satisfies ApiResponse<{ recommendSkills: SkillCardData[] }>, {
           headers: {
-            'Cache-Control': buildPublicRecommendCacheControl(),
+            'Cache-Control': 'private, no-cache',
             'X-Cache': precomputedCacheHit ? 'HIT' : 'MISS',
             'Server-Timing': buildServerTimingHeader(),
           },
@@ -440,7 +441,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
 
       if (isOpenClawRequest || suppressRealtimeFallback) {
         const headers: Record<string, string> = {
-          'Cache-Control': buildPublicRecommendCacheControl(),
+          'Cache-Control': 'private, no-cache',
           'X-Cache': precomputedCacheHit ? 'HIT' : 'MISS',
           'Server-Timing': buildServerTimingHeader(),
         };
@@ -530,9 +531,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
     }
 
     const responseHeaders: Record<string, string> = {
-      'Cache-Control': skill.visibility === 'private'
-        ? 'private, no-cache'
-        : buildPublicRecommendCacheControl(),
+      'Cache-Control': 'private, no-cache',
       'X-Cache': 'MISS',
       'Server-Timing': buildServerTimingHeader(),
     };
@@ -544,7 +543,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
     return json({
       success: true,
       data: {
-        recommendSkills: await filterQualityEligibleSkills(db, recommendSkills.slice(0, RECOMMEND_RESPONSE_LIMIT)),
+        recommendSkills: await filterQualityEligibleSkills(db, recommendSkills.slice(0, RECOMMEND_RESPONSE_LIMIT), waitUntil),
       },
     } satisfies ApiResponse<{ recommendSkills: SkillCardData[] }>, {
       headers: responseHeaders,

@@ -64,6 +64,10 @@ queue = "skillscat-metrics"
 
 # Environment Variables (set via Cloudflare dashboard or wrangler secret)
 [vars]
+# Optional OnFire customer portal origin (paired with the ONFIRE_PRODUCT_API_KEY secret).
+# ONFIRE_PORTAL_ORIGIN = "https://support.example.com"
+# ONFIRE_SUPPORT_TYPE_ID = "dedicated-ticket-type-id"
+# ONFIRE_TURNSTILE_SITE_KEY = "public-site-key-if-enabled"
 PUBLIC_APP_URL = "http://localhost:3000"
 # Set this to your Cloudflare Access team-domain/OIDC issuer in deployments
 # that use the default *.cloudflareaccess.com authorization server.
@@ -125,6 +129,10 @@ binding = "METRICS_QUEUE"
 queue = "skillscat-metrics"
 
 [env.production.vars]
+# Optional OnFire customer portal origin (paired with the ONFIRE_PRODUCT_API_KEY secret).
+# ONFIRE_PORTAL_ORIGIN = "https://support.example.com"
+# ONFIRE_SUPPORT_TYPE_ID = "dedicated-ticket-type-id"
+# ONFIRE_TURNSTILE_SITE_KEY = "public-site-key-if-enabled"
 PUBLIC_APP_URL = "https://your-domain.com"
 # CLOUDFLARE_ACCESS_ISSUER = "https://<your-team-name>.cloudflareaccess.com"
 CACHE_VERSION = "v2"

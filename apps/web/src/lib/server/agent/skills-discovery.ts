@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getCached, getCachedText } from '$lib/server/cache';
 import { AGENT_SKILLS_DISCOVERY_INDEX_CACHE_KEY } from '$lib/server/cache/keys';
 import {
@@ -138,7 +139,7 @@ async function fetchDiscoverySkillRows(db: D1Database): Promise<DiscoverySkillRo
       description,
       content_hash AS contentHash
     FROM skills INDEXED BY skills_visibility_slug_idx
-    WHERE visibility = 'public'
+    WHERE visibility = 'public' AND license_status = 'redistributable'
       AND tier != 'archived'
     ORDER BY slug ASC
   `).all<DiscoverySkillRow>();
@@ -166,7 +167,7 @@ export async function resolveAgentSkillsDiscoveryIndex({
     AGENT_SKILLS_DISCOVERY_INDEX_CACHE_KEY,
     async () => buildAgentSkillsDiscoveryIndex(await fetchDiscoverySkillRows(db)),
     INDEX_CACHE_TTL_SECONDS,
-    { waitUntil }
+    { waitUntil, revision: await getLicenseDiscoveryRevision(db) }
   );
 
   return {
@@ -189,6 +190,7 @@ async function fetchArtifactSkill(db: D1Database, slug: string): Promise<Artifac
       content_hash AS contentHash
     FROM skills INDEXED BY skills_visibility_slug_idx
     WHERE visibility = 'public'
+      AND license_status = 'redistributable'
       AND slug = ?
       AND tier != 'archived'
     LIMIT 1
@@ -229,6 +231,7 @@ async function loadArtifactContent(
     FROM skills
     WHERE id = ?
       AND visibility = 'public'
+      AND license_status = 'redistributable'
     LIMIT 1
   `)
     .bind(skill.id)

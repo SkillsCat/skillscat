@@ -78,19 +78,19 @@ export const GET: RequestHandler = async ({ locals, platform, request, params, u
 
   if (isMember) {
     query = `
-      SELECT id, name, slug, description, visibility, stars,
+      SELECT id, name, slug, description, visibility, stars, source_type AS sourceType,
              CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END AS updatedAt
       FROM skills INDEXED BY skills_org_stars_created_idx
-      WHERE org_id = ?
+      WHERE org_id = ? AND github_hidden_visibility IS NULL
       ORDER BY stars DESC, created_at DESC
       LIMIT ? OFFSET ?
     `;
     bindings = [org.id, queryLimit, offset];
-    countQuery = `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_stars_created_idx WHERE org_id = ?`;
+    countQuery = `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_stars_created_idx WHERE org_id = ? AND github_hidden_visibility IS NULL`;
     countBindings = [org.id];
   } else {
     query = `
-      SELECT id, name, slug, description, visibility, stars,
+      SELECT id, name, slug, description, visibility, stars, source_type AS sourceType,
              CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END AS updatedAt
       FROM skills INDEXED BY skills_org_visibility_stars_created_idx
       WHERE org_id = ? AND visibility = 'public'
@@ -110,6 +110,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, params, u
       slug: string;
       description: string | null;
       visibility: string;
+      sourceType: string;
       stars: number;
       updatedAt: number | null;
     }>();
@@ -137,6 +138,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, params, u
       slug: s.slug,
       description: s.description,
       visibility: s.visibility,
+      sourceType: s.sourceType,
       stars: s.stars,
       updatedAt: s.updatedAt ?? undefined,
     })),

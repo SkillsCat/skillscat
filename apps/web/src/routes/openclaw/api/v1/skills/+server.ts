@@ -1,3 +1,5 @@
+import { licenseChangeStatements } from '$lib/server/cache/license-discovery';
+import { assessUploadLicense } from '$lib/server/skill/license';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import {
@@ -90,6 +92,7 @@ interface ExistingSkillRow {
   ownerId: string | null;
   orgId: string | null;
   sourceType: string;
+  visibility?: string;
   createdAt: number;
 }
 
@@ -275,7 +278,7 @@ async function fetchOpenClawSkillListPage(input: {
         s.created_at as createdAt,
         COALESCE(s.last_commit_at, s.updated_at) as updatedAt
       FROM skills s INDEXED BY ${indexHint}
-      WHERE s.visibility = 'public'
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       ORDER BY ${orderBySql}
       LIMIT ? OFFSET ?
     `)
@@ -399,7 +402,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     throw error(400, 'Invalid publish payload');
   }
 
-  if (!payload.acceptLicenseTerms) {
+  if (payload.acceptLicenseTerms !== true) {
     throw error(400, 'acceptLicenseTerms must be true');
   }
   if (!isValidOpenClawSemver(payload.version)) {
@@ -442,6 +445,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
   }
 
   const compatSlug = encodeClawHubCompatSlug(nativeSlug);
+  const license = assessUploadLicense(readme.content, files, 'MIT-0');
   const fingerprint = await buildClawHubCompatFingerprint(files);
   const now = Date.now();
   const repoName = parsedSlug.name.split('/')[0] || parsedSlug.name;
@@ -472,6 +476,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           owner_id as ownerId,
           org_id as orgId,
           source_type as sourceType,
+          visibility,
           created_at as createdAt
         FROM skills
         WHERE slug = ?
@@ -538,7 +543,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           createdAt: now,
           changelog: payload.changelog?.trim() || `Published from SkillsCat's ClawHub compatibility endpoint.`,
           changelogSource: payload.changelog?.trim() ? 'user' : 'auto',
-          license: 'MIT-0',
+          license: license.status === 'redistributable' && license.label === 'MIT-0' ? 'MIT-0' : null,
           fingerprint,
         },
         ...(manifest?.versions || []),
@@ -563,7 +568,8 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
             content_hash = ?,
             last_commit_at = ?,
             updated_at = ?,
-            indexed_at = ?
+            indexed_at = ?,
+            license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = NULL
           WHERE id = ?
         `).bind(
           displayName,
@@ -579,6 +585,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           now,
           now,
           now,
+          license.status, license.label, license.source, now,
           existing.id
         )
       : db.prepare(`
@@ -604,8 +611,8 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
             content_hash,
             created_at,
             updated_at,
-            indexed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?, ?, 'public', ?, ?, 'upload', ?, ?, ?, ?)
+            indexed_at, license_status, license_label, license_source, license_checked_at, license_next_check_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?, ?, 'public', ?, ?, 'upload', ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         `).bind(
           skillId,
           displayName,
@@ -622,14 +629,26 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           hashes.fullHash,
           now,
           now,
-          now
+          now,
+          license.status, license.label, license.source, now
         );
 
     try {
       await snapshotOpenClawVersionFiles(r2, compatSlug, payload.version, files);
       await replaceOpenClawCurrentFiles(r2, nativeSlug, files);
       await writeOpenClawManifest(r2, nextManifest);
+      const existingBecamePublicRedistributable = Boolean(
+        existing && existing.visibility !== 'public' && license.status === 'redistributable'
+      );
       await db.batch([
+        ...(existing ? licenseChangeStatements(db, existing.id, license.status) : []),
+        ...(existingBecamePublicRedistributable
+          ? [db.prepare(`
+              UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
+              WHERE category_slug IN (SELECT category_slug FROM skill_categories WHERE skill_id = ?)
+                AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)
+            `).bind(existing!.id)]
+          : []),
         skillStatement,
         ...buildSkillHashStatements(db, skillId, hashes, now),
         ...(ownerContext.orgId

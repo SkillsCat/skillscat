@@ -48,7 +48,7 @@ const MAX_SUBMIT_BODY_BYTES = 16 * 1024;
 /** Fast-fail policy for submit-route GitHub calls (POST submit + GET /check) */
 const GITHUB_SUBMIT_FAST_FAIL_MAX_RETRIES = 0;
 const GITHUB_SUBMIT_FAST_FAIL_MAX_DELAY_MS = 2_000;
-const SUBMIT_CHECK_CACHE_TTL_SECONDS = 60;
+const SUBMIT_CHECK_CACHE_TTL_SECONDS = 300;
 const SUBMIT_RATE_LIMIT_STATE_CACHE_MS = 30_000;
 const SUBMIT_RATE_LIMIT_SNAPSHOT_MAX_AGE_MS = 10 * 60 * 1000;
 const SUBMIT_REST_RESERVE_PER_TOKEN = 50;
@@ -239,6 +239,20 @@ function normalizeSubmitRefreshTier(tier: string | null | undefined): SubmitRefr
   return 'cold';
 }
 
+async function isReviewedExcludedRepository(
+  db: D1Database | undefined,
+  owner: string,
+  repo: string
+): Promise<boolean> {
+  if (!db || typeof db.prepare !== 'function') return false;
+  const row = await db.prepare(`
+    SELECT reason FROM github_index_exclusions WHERE repository = ? LIMIT 1
+  `)
+    .bind(`${owner}/${repo}`.toLowerCase())
+    .first<{ reason: string }>();
+  return row?.reason === 'reviewed';
+}
+
 async function loadExistingSkillStatesByPath(
   db: D1Database,
   owner: string,
@@ -261,6 +275,7 @@ async function loadExistingSkillStatesByPath(
       COALESCE(skill_path, '') AS normalizedSkillPath
     FROM skills
     WHERE repo_owner = ? AND repo_name = ?
+      AND github_hidden_visibility IS NULL
       AND COALESCE(skill_path, '') IN (${placeholders})
   `)
     .bind(owner, repo, ...normalizedPaths)
@@ -486,7 +501,7 @@ async function createSubmitGitHubRateLimitState(
     ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
     : sharedRateLimitKV;
   try {
-    const tokenIds = await resolveGitHubTokenIds(getGitHubTokenInputFromEnv(platform?.env));
+    const tokenIds = await resolveGitHubTokenIds(getGitHubTokenInputFromEnv(platform?.env, { interactive: true }));
     const tokenKey = tokenIds.join(',');
     const nowMs = Date.now();
 
@@ -646,6 +661,7 @@ async function githubRequestForSubmit(
     userAgent: 'SkillsCat/1.0',
     rateLimitKV: rateLimitState?.rateLimitKV,
     rateLimitWritePolicy: 'rate_limit_only',
+    publicCatalog: true,
   };
 
   if (mode === 'submit_fast_fail') {
@@ -1486,7 +1502,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   try {
     const db = platform?.env?.DB;
     const queue = platform?.env?.INDEXING_QUEUE;
-    const githubToken = getGitHubRequestAuthFromEnv(platform?.env).token as string | undefined;
+    const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
 
     if (!db) {
       throw new SubmitRouteError({
@@ -1537,6 +1553,13 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     }
 
     const { owner, repo } = repoInfo;
+    if (await isReviewedExcludedRepository(db, owner, repo)) {
+      throw new SubmitRouteError({
+        status: 403,
+        code: 'repository_excluded',
+        descriptor: { key: 'repositoryNotFound' },
+      });
+    }
     const publicReader = createSubmitPublicReader(owner, repo, platform);
     const rateLimitState = await createSubmitGitHubRateLimitState(platform);
 
@@ -1726,6 +1749,7 @@ async function submitMultipleSkills({
           : await db.prepare(`
               SELECT id, slug, tier, next_update_at, indexed_at FROM skills
               WHERE repo_owner = ? AND repo_name = ?
+              AND github_hidden_visibility IS NULL
               AND COALESCE(skill_path, '') = ?
             `)
               .bind(owner, repo, skillPath || '')
@@ -1856,6 +1880,7 @@ async function submitSingleSkill({
     const existing = await db.prepare(`
       SELECT id, slug, tier, next_update_at, indexed_at FROM skills
       WHERE repo_owner = ? AND repo_name = ?
+      AND github_hidden_visibility IS NULL
       AND COALESCE(skill_path, '') = ?
     `)
       .bind(owner, repo, path || '')
@@ -2000,6 +2025,7 @@ async function refreshSubmitCheckExistingState(
   const existing = await db.prepare(`
     SELECT slug, tier FROM skills
     WHERE repo_owner = ? AND repo_name = ?
+    AND github_hidden_visibility IS NULL
     AND COALESCE(skill_path, '') = ?
   `)
     .bind(payload.owner, payload.repo, payload.path || '')
@@ -2089,7 +2115,14 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
         const rateLimitState = await createSubmitGitHubRateLimitState(platform);
 
         const db = platform?.env?.DB;
-        const githubToken = getGitHubRequestAuthFromEnv(platform?.env).token as string | undefined;
+        if (await isReviewedExcludedRepository(db, owner, repo)) {
+          return {
+            valid: false,
+            code: 'repository_excluded',
+            errorDescriptor: { key: 'repositoryNotFound' },
+          } satisfies SubmitCheckPayload;
+        }
+        const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
 
         // Fetch repository info first
         const repoData = await fetchGitHubRepo(owner, repo, githubToken, 'submit_fast_fail', undefined, rateLimitState);
@@ -2141,6 +2174,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
             const existing = await db.prepare(`
               SELECT slug, tier FROM skills
               WHERE repo_owner = ? AND repo_name = ?
+              AND github_hidden_visibility IS NULL
               AND COALESCE(skill_path, '') = ?
             `)
               .bind(owner, repo, path || '')
@@ -2231,6 +2265,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
           const existing = await db.prepare(`
             SELECT slug, tier FROM skills
             WHERE repo_owner = ? AND repo_name = ?
+            AND github_hidden_visibility IS NULL
             AND COALESCE(skill_path, '') = ?
           `)
             .bind(owner, repo, singlePath || '')

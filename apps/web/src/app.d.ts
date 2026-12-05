@@ -10,6 +10,10 @@ declare global {
         KV: KVNamespace;
         STATE_DO?: DurableObjectNamespace;
         PUBLIC_APP_URL?: string;
+        ONFIRE_PORTAL_ORIGIN?: string;
+        ONFIRE_PRODUCT_API_KEY?: string;
+        ONFIRE_SUPPORT_TYPE_ID?: string;
+        ONFIRE_TURNSTILE_SITE_KEY?: string;
         /** Cloudflare Access team-domain/OIDC issuer for protected-resource metadata. */
         CLOUDFLARE_ACCESS_ISSUER?: string;
         CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
@@ -28,6 +32,8 @@ declare global {
         VIRUSTOTAL_API_KEY?: string;
         GITHUB_TOKEN?: string;
         GITHUB_TOKENS?: string;
+        /** Optional dedicated GitHub token pool for user-facing web requests (submit, org verify, file fetch). */
+        GITHUB_INTERACTIVE_TOKENS?: string;
         /** Enables public ZIP-first, HTML-recursive GitHub fallback for submit. */
         GITHUB_HTML_SUBMIT_FALLBACK_ENABLED?: string;
         WORKER_SECRET?: string;
@@ -44,6 +50,7 @@ declare global {
         AI_MODEL?: string;
         CLASSIFICATION_PAID_MODEL?: string;
         FREE_MODELS?: string;
+        SECURITY_DECISION_MODEL?: string;
         SECURITY_FREE_MODEL?: string;
         SECURITY_FREE_MODELS?: string;
         SECURITY_PREMIUM_MODEL?: string;

@@ -53,6 +53,7 @@ function createCategoryListDb(): DatabaseSync {
 
   sqlite.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL,
@@ -86,6 +87,7 @@ function createCategoryListDb(): DatabaseSync {
       ON skill_categories (category_slug, skill_id);
 
     CREATE TABLE category_public_stats (
+      license_reviewed INTEGER NOT NULL DEFAULT 1,
       category_slug TEXT PRIMARY KEY NOT NULL,
       public_skill_count INTEGER NOT NULL DEFAULT 0,
       top_ranked_skill_ids_json TEXT,

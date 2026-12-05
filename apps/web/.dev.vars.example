@@ -25,6 +25,8 @@ GITHUB_CLIENT_SECRET=your-github-client-secret
 # 单 token 用 GITHUB_TOKEN；多 token 池可用 GITHUB_TOKENS，推荐逗号分隔或单行 JSON 数组
 GITHUB_TOKEN=your-github-token
 # GITHUB_TOKENS=["ghp_token_a","ghp_token_b"]
+# 可选：主站交互请求专用 Token 池（与后台 Workers 隔离配额）
+# GITHUB_INTERACTIVE_TOKENS=["ghp_interactive_token"]
 
 # ========== GitHub Public Repository Fallback ==========
 # API/GraphQL 受限时，公开仓库先下载固定 commit ZIP；ZIP 超限时递归解析 HTML。
@@ -60,6 +62,7 @@ CLASSIFICATION_PAID_MODEL=deepseek/deepseek-v4-flash-0731
 
 # ========== Security Analysis (可选调参) ==========
 # 免费分析依次使用 DeepSeek V4 Flash 0731、OpenRouter Free;premium 显式使用付费模型
+# SECURITY_DECISION_MODEL=perplexity/pplx-decider-v1.3:free
 SECURITY_FREE_MODEL=deepseek/deepseek-v4-flash-0731
 SECURITY_FREE_MODELS=openrouter/free
 SECURITY_PREMIUM_MODEL=deepseek/deepseek-v4-flash-0731
@@ -86,3 +89,11 @@ VIRUSTOTAL_API_KEY=
 # RATE_LIMIT_PENALTY_TTL_LEVEL_1_SECONDS=300
 # RATE_LIMIT_PENALTY_TTL_LEVEL_2_SECONDS=900
 # RATE_LIMIT_PENALTY_TTL_LEVEL_3_SECONDS=1800
+
+# Optional OnFire customer portal (server-side product key)
+# ONFIRE_PORTAL_ORIGIN=https://support.example.com
+# ONFIRE_PRODUCT_API_KEY=
+# Dedicated OnFire ticket type with a published form and no custom fields.
+# ONFIRE_SUPPORT_TYPE_ID=
+# Required when the OnFire instance enforces Turnstile; allow the SkillsCat hostname.
+# ONFIRE_TURNSTILE_SITE_KEY=

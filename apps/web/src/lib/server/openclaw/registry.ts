@@ -4,6 +4,7 @@ import { buildClawHubCompatVersion } from '$lib/server/openclaw/clawhub-compat';
 export const OPENCLAW_REGISTRY_BASE_PATH = '/openclaw';
 export const OPENCLAW_DEFAULT_LIMIT = 25;
 export const OPENCLAW_MAX_LIMIT = 200;
+export const OPENCLAW_MAX_OFFSET = 2000;
 const OPENCLAW_SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -52,12 +53,13 @@ export function parseOpenClawCursor(raw: string | null | undefined): number {
   if (!Number.isFinite(parsed) || parsed < 0) {
     return 0;
   }
-  return parsed;
+  return Math.min(parsed, OPENCLAW_MAX_OFFSET);
 }
 
 export function buildOpenClawNextCursor(offset: number, limit: number, hasMore: boolean): string | null {
   if (!hasMore) return null;
-  return String(offset + limit);
+  const next = offset + limit;
+  return next <= OPENCLAW_MAX_OFFSET ? String(next) : null;
 }
 
 export function normalizeOpenClawSort(raw: string | null | undefined): OpenClawSort {
@@ -115,16 +117,16 @@ export function getOpenClawIndexHint(sort: OpenClawSort): string {
   switch (sort) {
     case 'downloads':
     case 'installsAllTime':
-      return 'skills_public_openclaw_downloads_rank_idx';
+      return 'skills_licensed_openclaw_downloads_rank_idx';
     case 'installsCurrent':
-      return 'skills_public_openclaw_installs_current_rank_idx';
+      return 'skills_licensed_openclaw_installs_current_rank_idx';
     case 'stars':
-      return 'skills_public_openclaw_stars_rank_idx';
+      return 'skills_licensed_openclaw_stars_rank_idx';
     case 'trending':
-      return 'skills_public_openclaw_trending_rank_idx';
+      return 'skills_licensed_openclaw_trending_rank_idx';
     case 'updated':
     default:
-      return 'skills_public_openclaw_updated_slug_idx';
+      return 'skills_licensed_openclaw_updated_slug_idx';
   }
 }
 

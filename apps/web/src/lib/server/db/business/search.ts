@@ -35,7 +35,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_name_idx
-        WHERE visibility = 'public'
+        WHERE visibility = 'public' AND license_status = 'redistributable'
           AND LOWER(name) >= ?
           ${prefixRange.end ? 'AND LOWER(name) < ?' : ''}
           AND LOWER(name) LIKE ?
@@ -45,7 +45,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_slug_idx
-        WHERE visibility = 'public'
+        WHERE visibility = 'public' AND license_status = 'redistributable'
           AND LOWER(slug) >= ?
           ${prefixRange.end ? 'AND LOWER(slug) < ?' : ''}
           AND LOWER(slug) LIKE ?
@@ -55,7 +55,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE visibility = 'public'
+        WHERE visibility = 'public' AND license_status = 'redistributable'
           AND LOWER(repo_owner) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_owner) < ?' : ''}
           AND LOWER(repo_owner) LIKE ?
@@ -65,7 +65,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE visibility = 'public'
+        WHERE visibility = 'public' AND license_status = 'redistributable'
           AND LOWER(repo_name) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_name) < ?' : ''}
           AND LOWER(repo_name) LIKE ?
@@ -163,9 +163,9 @@ export async function searchSkills(
         s.trending_score as trendingScore,
         COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
         a.avatar_url as authorAvatar
-      FROM skills s
+      FROM skills s INDEXED BY skills_licensed_public_rank_idx
       LEFT JOIN authors a ON s.repo_owner = a.username
-      WHERE s.visibility = 'public'
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
         ${exclusionSql}
       ORDER BY s.trending_score DESC
       LIMIT ?
@@ -224,9 +224,9 @@ export async function searchSkills(
           s.trending_score as trendingScore,
           COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
           a.avatar_url as authorAvatar
-        FROM skills s
+        FROM skills s INDEXED BY skills_licensed_public_rank_idx
         LEFT JOIN authors a ON s.repo_owner = a.username
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND (
             LOWER(s.name) LIKE ?
             OR LOWER(s.slug) LIKE ?

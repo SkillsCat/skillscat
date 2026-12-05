@@ -11,8 +11,8 @@ vi.mock('$lib/server/cache', () => ({
 function fixture() {
   const { sqlite, db, queries } = createMigratedDb();
   for (let i = 0; i < 3; i++) {
-    sqlite.prepare(`INSERT INTO skills(id, name, slug, repo_owner, repo_name, description, quality_status)
-      VALUES (?, ?, ?, 'fixture', ?, 'A local test skill', 'eligible')`).run(String(i), `Skill ${i}`, `fixture/${i}`, String(i));
+    sqlite.prepare(`INSERT INTO skills(id, name, slug, repo_owner, repo_name, description, quality_status, license_status)
+      VALUES (?, ?, ?, 'fixture', ?, 'A local test skill', 'eligible', 'redistributable')`).run(String(i), `Skill ${i}`, `fixture/${i}`, String(i));
     sqlite.prepare(`INSERT INTO skill_categories(skill_id, category_slug) VALUES (?, 'testing')`).run(String(i));
   }
   return { sqlite, db, queries };

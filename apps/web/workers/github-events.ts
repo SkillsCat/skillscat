@@ -1,3 +1,4 @@
+import { auditSkillLicenses } from './shared/license-audit';
 import { reserveDiscoveryAllowance, releaseDiscoveryAllowance } from './shared/discovery-budget';
 import { DiscoveryBudgetExhausted, withDiscoveryQueueBudget, recordDiscoveryStats, nextDiscoveryChannelState, type DiscoveryChannelState } from './shared/discovery-budget';
 /**
@@ -23,6 +24,7 @@ import { getRateLimit, listPublicEvents, searchCode, searchRepositories } from '
 import {
   isRateLimitSnapshotStale,
   readAggregatedRateLimitSnapshot,
+  reserveGitHubRateLimitBudget,
   type GitHubRateLimitSnapshot,
 } from '../src/lib/server/github-client/rate-limit-kv';
 import {
@@ -744,9 +746,9 @@ async function fetchGitHubEvents(
   const response = await listPublicEvents({
     page,
     perPage,
-    // Budget snapshots are refreshed explicitly via /rate_limit.
-    // Keep discovery requests themselves write-free for KV cost control.
-    ...getGitHubRequestAuthFromEnv(env, { rateLimitMode: 'read_only' }),
+    // Budget snapshots are refreshed explicitly via /rate_limit, while 403/429
+    // responses persist immediately so other workers stop hitting exhausted tokens.
+    ...getGitHubRequestAuthFromEnv(env, { rateLimitMode: 'rate_limit_only' }),
     userAgent: 'SkillsCat-Worker/1.0',
   });
   if (!response.ok) {
@@ -1032,7 +1034,7 @@ async function setCodeSearchHeadCursor(env: GithubEventsEnv, fingerprint: string
 
 async function readGitHubRateLimitBudget(
   env: GithubEventsEnv,
-  bucket: 'rest' | 'search' | 'graphql',
+  bucket: 'rest' | 'search' | 'repo_search' | 'graphql',
   options: { maxAgeMs?: number; includeStale?: boolean } = {}
 ): Promise<GitHubRateLimitSnapshot | null> {
   const tokenIds = await resolveGitHubTokenIds(getGitHubTokenInputFromEnv(env));
@@ -1050,7 +1052,8 @@ async function readGitHubRateLimitBudget(
 
 async function readOrRefreshRateLimitSnapshot(
   env: GithubEventsEnv,
-  bucket: 'rest' | 'search'
+  bucket: 'rest' | 'search' | 'repo_search',
+  fetchImpl?: typeof fetch
 ): Promise<GitHubRateLimitSnapshot | null> {
   let snapshot = await readGitHubRateLimitBudget(env, bucket, {
     maxAgeMs: RATE_LIMIT_SNAPSHOT_MAX_AGE_MS,
@@ -1066,6 +1069,7 @@ async function readOrRefreshRateLimitSnapshot(
     for (const candidate of tokenCandidates) {
       const response = await getRateLimit({
         token: candidate.value,
+        ...(fetchImpl ? { fetch: fetchImpl, maxRetries: 0 } : {}),
         userAgent: 'SkillsCat-Worker/1.0',
         rateLimitKV: getGitHubRateLimitKVFromEnv(env),
       });
@@ -1520,7 +1524,7 @@ export async function processCodeSearchBackfill(
   if (!config.enabled) return { ...base, skippedReason: 'disabled' };
   if (!shouldRunSearchDiscoveryThisTick(nowMs, config.cronIntervalSeconds, config.intervalSeconds)) return { ...base, skippedReason: 'interval_throttled' };
   const snapshot = initialSearchSnapshot && !isRateLimitSnapshotStale(initialSearchSnapshot, RATE_LIMIT_SNAPSHOT_MAX_AGE_MS)
-    ? initialSearchSnapshot : await readOrRefreshRateLimitSnapshot(env, 'search');
+    ? initialSearchSnapshot : await readOrRefreshRateLimitSnapshot(env, 'repo_search');
   if (!snapshot || snapshot.remaining < config.minRemaining) return { ...base, skippedReason: 'insufficient_remaining' };
   const pages = Math.min(pageBudgetOverride ?? config.maxPages,
     computeAllowedSearchPages(config.maxPages, snapshot.remaining, snapshot.resetAtEpochSec, config.cronIntervalSeconds, config.reserve, nowMs));
@@ -1542,7 +1546,7 @@ export async function processCodeSearchBackfill(
     const range = `${new Date(cursor.start).toISOString()}..${new Date(cursor.end).toISOString()}`;
     const response = await searchRepositories(`${BACKFILL_QUERIES[cursor.query]} created:${range}`, {
       page: cursor.page, perPage: config.perPage,
-      ...getGitHubRequestAuthFromEnv(env, { rateLimitMode: 'read_only' }),
+      ...getGitHubRequestAuthFromEnv(env, { rateLimitMode: 'rate_limit_only' }),
       userAgent: 'SkillsCat-Worker/1.0',
     });
     result.pagesFetched++;
@@ -1557,10 +1561,21 @@ export async function processCodeSearchBackfill(
       await save(); continue;
     }
     const items = payload.items ?? [];
+    const pageCandidates: RepoIdentity[] = [];
     for (const item of items) {
       result.scanned++;
       const repo = parseRepoFullName(item.full_name);
       if (!repo || wasRepoQueuedRecently(repoDedupeState, repo.owner, repo.name, undefined, nowMs)) continue;
+      pageCandidates.push(repo);
+    }
+    const known = env.DB && pageCandidates.length > 0
+      ? await loadKnownGitHubRepoIdentities(env.DB, pageCandidates).catch(() => new Set<string>())
+      : new Set<string>();
+    for (const repo of pageCandidates) {
+      if (known.has(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`)) {
+        markRepoQueued(repoDedupeState, repo.owner, repo.name, undefined, nowMs, getRepoQueueDedupTtlSeconds(env));
+        continue;
+      }
       // A send failure leaves this page pending; the persisted cross-source
       // dedupe window prevents repeats on the next run.
       await env.INDEXING_QUEUE.send({ type: 'check_skill', repoOwner: repo.owner, repoName: repo.name, discoverySource: 'github-repo-search' });
@@ -1635,6 +1650,7 @@ async function processHtmlRepoSearchDiscovery(
         continue;
       }
 
+      const pageCandidates: RepoIdentity[] = [];
       for (const repo of results) {
         scanned++;
 
@@ -1650,6 +1666,18 @@ async function processHtmlRepoSearchDiscovery(
         }
 
         if (wasRepoQueuedRecently(repoDedupeState, repo.owner, repo.name, undefined, nowMs)) {
+          continue;
+        }
+        pageCandidates.push({ owner: repo.owner, name: repo.name });
+      }
+
+      const known = env.DB && pageCandidates.length > 0
+        ? await loadKnownGitHubRepoIdentities(env.DB, pageCandidates).catch(() => new Set<string>())
+        : new Set<string>();
+
+      for (const repo of pageCandidates) {
+        if (known.has(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`)) {
+          markRepoQueued(repoDedupeState, repo.owner, repo.name, undefined, nowMs, dedupTtlSeconds);
           continue;
         }
 
@@ -2208,6 +2236,24 @@ export default {
     const startedAt = Date.now();
     let reserved = 0;
     try {
+      // The audit shares this tick and lock even when discovery cannot enqueue.
+      // Without a token, use just one tick per hour for the anonymous GitHub pool.
+      if (getGitHubTokenInputFromEnv(env) || new Date(_controller.scheduledTime).getUTCMinutes() === 0) {
+        try {
+          const audit = await auditSkillLicenses(baseEnv, startedAt, env.STATE_DO ? async (requestCost, fetchImpl) => {
+            const ids = await resolveGitHubTokenIds(getGitHubTokenInputFromEnv(env));
+            const options = { namespace: env.STATE_DO, tokenIds: ids, requestCost,
+              reservePerToken: parsePositiveInt(env.GITHUB_EVENTS_REST_RESERVE, DEFAULT_EVENTS_REST_RESERVE), maxAgeMs: RATE_LIMIT_SNAPSHOT_MAX_AGE_MS };
+            let reservation = await reserveGitHubRateLimitBudget('rest', options);
+            if (reservation.status === 'missing' || reservation.status === 'stale') {
+              await readOrRefreshRateLimitSnapshot(baseEnv, 'rest', fetchImpl);
+              reservation = await reserveGitHubRateLimitBudget('rest', options);
+            }
+            return reservation.allowed;
+          } : undefined);
+          if (audit.reviewed || audit.deferred || audit.githubRequests) console.log('License audit', JSON.stringify(audit));
+        } catch (error) { console.error('License audit failed', error); }
+      }
       const today = new Date(startedAt).toISOString().slice(0, 10);
       const since = new Date(startedAt - 86400000).toISOString().slice(0, 10);
       const stats = await env.DB.prepare(`SELECT source, SUM(queued) AS queued, SUM(completed) AS completed,
@@ -2267,7 +2313,7 @@ export default {
       const rotation = Math.floor(startedAt / 300000) % newSources.length;
       for (const source of [...newSources.slice(rotation), ...newSources.slice(0, rotation)]) await source();
       await runChannel('github-events', 900000, async (e) => processEvents(e, await readOrRefreshRateLimitSnapshot(e, 'rest'), dedupe!, Date.now()));
-      await runChannel('github-repo-search', 3600000, async (e) => processCodeSearchBackfill(e, dedupe!, searchBudget ?? await readGitHubRateLimitBudget(e, 'search', { includeStale: true })));
+      await runChannel('github-repo-search', 3600000, async (e) => processCodeSearchBackfill(e, dedupe!, await readGitHubRateLimitBudget(e, 'repo_search', { includeStale: true })));
       // Paid X and unauthenticated Bluesky discovery intentionally remain disabled.
       console.log(JSON.stringify({ event: 'discovery_run', allowance, pending, queued: Object.fromEntries(counts), elapsedMs: Date.now() - startedAt }));
     } finally {

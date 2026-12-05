@@ -99,6 +99,8 @@ async function loadSkillFilePayload(
       const response = await githubRequest(contentUrl, {
         token: githubToken,
         rateLimitKV: githubRateLimitKV,
+        rateLimitWritePolicy: 'rate_limit_only',
+        publicCatalog: true,
         userAgent: 'SkillsCat/1.0',
       });
 
@@ -138,7 +140,7 @@ async function loadSkillFilePayload(
  */
 export const GET: RequestHandler = async ({ params, platform, request, url, locals }) => {
   const r2 = platform?.env?.R2;
-  const githubToken = getGitHubRequestAuthFromEnv(platform?.env).token as string | undefined;
+  const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
   const githubRateLimitKV = getGitHubRateLimitKVFromEnv(platform?.env);
   const waitUntil = platform?.context?.waitUntil?.bind(platform.context);
 

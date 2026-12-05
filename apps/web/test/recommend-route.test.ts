@@ -63,11 +63,20 @@ vi.mock('$lib/server/ranking/recommend-precompute', () => ({
 function createDb(firstResults: unknown[]) {
   const queue = [...firstResults];
   return {
-    prepare: vi.fn(() => ({
-      bind: vi.fn(() => ({
+    prepare: vi.fn((sql?: string) => {
+      if (sql?.includes('license_discovery_state')) {
+        return {
+          first: vi.fn(async () => ({ revision: 1 })),
+          bind: vi.fn(() => ({ first: vi.fn(async () => ({ revision: 1 })) })),
+        };
+      }
+      return {
         first: vi.fn(async () => queue.shift() ?? null),
-      })),
-    })),
+        bind: vi.fn(() => ({
+          first: vi.fn(async () => queue.shift() ?? null),
+        })),
+      };
+    }),
   };
 }
 
@@ -447,7 +456,7 @@ describe('recommend route crawler fallback policy', () => {
     expect(payload.data.recommendSkills).toHaveLength(1);
     expect(getLightweightRecommendedSkills).toHaveBeenCalledTimes(1);
     expect(getLightweightRecommendedSkills.mock.calls[0]?.[2]).toEqual([]);
-    expect(db.prepare).toHaveBeenCalledTimes(1);
+    expect(db.prepare).toHaveBeenCalledTimes(2);
     expect(markRecommendDirty).toHaveBeenCalledWith(db, 'skill_1');
     expect(markRecommendFallbackServed).toHaveBeenCalledWith(db, 'skill_1');
     expect(writeRecommendPrecomputedPayload).not.toHaveBeenCalled();

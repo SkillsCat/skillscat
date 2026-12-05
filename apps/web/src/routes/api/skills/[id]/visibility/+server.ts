@@ -1,3 +1,6 @@
+import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
+import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
+import { ACTIVE_GITHUB_SOURCE_SQL, saveSkillVisibilityPreference } from '$lib/server/skill/github-index-policy';
 import { TRENDING_SNAPSHOT_KEY } from '$lib/server/ranking/trending-snapshot';
 import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
@@ -15,7 +18,6 @@ import {
 import { isSeoIndexableSkill } from '$lib/seo/indexability';
 import { syncCategoryPublicStats } from '$lib/server/db/business/stats';
 import { invalidateOpenClawSkillCaches } from '$lib/server/openclaw/cache';
-import { buildTouchOrganizationStatement } from '$lib/server/org/mutations';
 
 async function readVisibilityBody(request: Request): Promise<{
   visibility?: unknown;
@@ -38,20 +40,25 @@ async function readVisibilityBody(request: Request): Promise<{
 async function runVisibilityUpdate(
   db: D1Database,
   statement: D1PreparedStatement,
+  skillId: string,
   orgId: string | null,
   now: number,
-  extraStatements: D1PreparedStatement[] = []
+  extraStatements: D1PreparedStatement[] = [],
+  preStatements: D1PreparedStatement[] = []
 ): Promise<void> {
-  const statements = [statement, ...extraStatements];
+  // Keep all visibility mutations in one atomic D1 batch, while guarding every
+  // follow-up statement with ACTIVE_GITHUB_SOURCE_SQL so a 409 conflict never
+  // commits side-effect mutations.
+  const statements = [...preStatements, statement, ...extraStatements];
   if (orgId) {
-    statements.push(buildTouchOrganizationStatement(db, orgId, now));
+    statements.push(db.prepare(`
+      UPDATE organizations SET updated_at = ?
+      WHERE EXISTS (SELECT 1 FROM skills WHERE id = ? AND ${ACTIVE_GITHUB_SOURCE_SQL}) AND id = ?
+    `).bind(now, skillId, orgId));
   }
-  if (statements.length === 1) {
-    await statement.run();
-    return;
-  }
-
-  await db.batch(statements);
+  const updateIndex = preStatements.length;
+  const result = statements.length === 1 ? await statement.run() : (await db.batch(statements))[updateIndex];
+  if (result?.meta?.changes === 0) throw error(409, 'This source is no longer available.');
 }
 
 /**
@@ -76,7 +83,8 @@ function buildVirusTotalStateStatement(
           vt_next_attempt_at = NULL,
           updated_at = ?
       WHERE skill_id = ?
-    `).bind(now, skillId);
+        AND EXISTS (SELECT 1 FROM skills WHERE id = ? AND ${ACTIVE_GITHUB_SOURCE_SQL})
+    `).bind(now, skillId, skillId);
   }
 
   if (previousVisibility !== 'public' && nextVisibility === 'public') {
@@ -88,7 +96,8 @@ function buildVirusTotalStateStatement(
           vt_next_attempt_at = NULL,
           updated_at = ?
       WHERE skill_id = ?
-    `).bind(now, skillId);
+        AND EXISTS (SELECT 1 FROM skills WHERE id = ? AND ${ACTIVE_GITHUB_SOURCE_SQL})
+    `).bind(now, skillId, skillId);
   }
 
   return null;
@@ -136,6 +145,8 @@ async function verifyGitHubRepo(
   const response = await getRepo(owner, repo, {
     token: githubToken,
     rateLimitKV: githubRateLimitKV,
+    rateLimitWritePolicy: 'rate_limit_only',
+    publicCatalog: true,
     userAgent: 'SkillsCat/1.0',
   });
 
@@ -146,7 +157,13 @@ async function verifyGitHubRepo(
   const data = await response.json() as {
     owner: { id: number; type: string };
     fork: boolean;
+    private: boolean;
+    visibility?: string;
   };
+
+  if (data.private !== false || (data.visibility && data.visibility !== 'public')) {
+    return { valid: false, error: 'Repository must be public' };
+  }
 
   // Check if repo is owned by the user (not an org)
   if (data.owner.type !== 'User') {
@@ -228,7 +245,7 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
     FROM skills s
     LEFT JOIN organizations o ON o.id = s.org_id
     LEFT JOIN authors a ON a.user_id = s.owner_id
-    WHERE s.id = ?
+    WHERE s.id = ? AND s.github_hidden_visibility IS NULL
   `)
     .bind(skillId)
     .first<{
@@ -261,9 +278,31 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
     ownerHandle: skill.org_slug ? null : resolveIndexNowOwnerHandle(skill.repo_owner, skill.owner_username),
   }, platform?.env);
   const becamePublic = skill.visibility !== 'public' && visibility === 'public';
+  const leftPublic = skill.visibility === 'public' && visibility !== 'public';
   const now = Date.now();
   const vtStateStatement = buildVirusTotalStateStatement(db, skillId, skill.visibility, visibility, now);
   const vtExtraStatements = vtStateStatement ? [vtStateStatement] : [];
+  const preStatements: D1PreparedStatement[] = leftPublic
+    ? revokePublicDiscoveryStatements(
+        db,
+        `SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status = 'redistributable' AND ${ACTIVE_GITHUB_SOURCE_SQL}`,
+        [skillId]
+      )
+    : becamePublic
+      ? [
+          db.prepare(`
+            UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
+            WHERE category_slug IN (
+              SELECT category_slug FROM skill_categories WHERE skill_id IN (
+                SELECT id FROM skills WHERE id = ? AND visibility <> 'public' AND license_status = 'redistributable' AND ${ACTIVE_GITHUB_SOURCE_SQL}
+              )
+            )
+              AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)
+          `).bind(skillId),
+        ]
+      : [];
+
+  if (skill.source_type === 'github') vtExtraStatements.push(saveSkillVisibilityPreference(db, skillId));
 
   // Every transition into public requires verification for uploaded skills.
   if (becamePublic && skill.source_type === 'upload') {
@@ -275,7 +314,7 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       await runVisibilityUpdate(db, db.prepare(`
         UPDATE skills SET first_published_at = COALESCE(first_published_at, CASE WHEN visibility = 'public' THEN COALESCE(created_at, indexed_at) WHEN ? = 'public' THEN ? ELSE NULL END), visibility = ?, updated_at = ?, indexed_at = ? WHERE id = ?
       `)
-        .bind(visibility, now, visibility, now, now, skillId), skill.org_id, now, vtExtraStatements);
+        .bind(visibility, now, visibility, now, now, skillId), skillId, skill.org_id, now, vtExtraStatements, preStatements);
     } else {
       if (!auth.userId) {
         throw error(400, 'A user account is required to verify this uploaded skill');
@@ -296,7 +335,7 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       if (!Number.isSafeInteger(userGithubId) || userGithubId <= 0) {
         throw error(400, 'GitHub account not linked. Please sign in with GitHub first.');
       }
-      const githubToken = getGitHubRequestAuthFromEnv(platform?.env).token as string | undefined;
+      const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
 
       const verification = await verifyGitHubRepo(
         repoUrl,
@@ -314,15 +353,15 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
         SET first_published_at = COALESCE(first_published_at, CASE WHEN visibility = 'public' THEN COALESCE(created_at, indexed_at) WHEN ? = 'public' THEN ? ELSE NULL END), visibility = ?, verified_repo_url = ?, updated_at = ?, indexed_at = ?
         WHERE id = ?
       `)
-        .bind(visibility, now, visibility, verification.normalizedUrl, now, now, skillId), skill.org_id, now, vtExtraStatements);
+        .bind(visibility, now, visibility, verification.normalizedUrl, now, now, skillId), skillId, skill.org_id, now, vtExtraStatements, preStatements);
     }
   } else {
     // GitHub-sourced skills and transitions away from public do not need
     // upload ownership verification.
     await runVisibilityUpdate(db, db.prepare(`
-      UPDATE skills SET first_published_at = COALESCE(first_published_at, CASE WHEN visibility = 'public' THEN COALESCE(created_at, indexed_at) WHEN ? = 'public' THEN ? ELSE NULL END), visibility = ?, updated_at = ?, indexed_at = ? WHERE id = ?
+      UPDATE skills SET first_published_at = COALESCE(first_published_at, CASE WHEN visibility = 'public' THEN COALESCE(created_at, indexed_at) WHEN ? = 'public' THEN ? ELSE NULL END), visibility = ?, updated_at = ?, indexed_at = ? WHERE id = ? AND ${ACTIVE_GITHUB_SOURCE_SQL}
     `)
-      .bind(visibility, now, visibility, now, becamePublic ? now : skill.indexed_at, skillId), skill.org_id, now, vtExtraStatements);
+      .bind(visibility, now, visibility, now, becamePublic ? now : skill.indexed_at, skillId), skillId, skill.org_id, now, vtExtraStatements, preStatements);
   }
 
   const categoryRows = await db.prepare(`
@@ -354,7 +393,8 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
   try {
     await Promise.all([
       platform?.env?.R2?.delete(TRENDING_SNAPSHOT_KEY),
-      invalidateCache('lists:trending:snapshot:v3'),
+      platform?.env?.R2?.delete(getHomeSnapshotR2Key(platform?.env?.CACHE_VERSION)),
+      invalidateCache('lists:trending:snapshot:v4'),
       ...Array.from(categoryCacheKeys, (cacheKey) => invalidateCache(cacheKey)),
       invalidateOpenClawSkillCaches(skillId, skill.slug, skill.org_slug, {
         owner: skill.repo_owner,

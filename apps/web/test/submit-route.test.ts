@@ -96,6 +96,14 @@ function buildDbMock(existingByPath: Record<string, MockExistingSkill> = {}) {
         };
       }
 
+      if (sql.includes('FROM github_index_exclusions')) {
+        return {
+          bind: () => ({
+            first: vi.fn(async () => null),
+          }),
+        };
+      }
+
       if (sql.includes('INSERT INTO user_actions')) {
         return {
           bind: () => ({

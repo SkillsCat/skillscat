@@ -44,6 +44,8 @@ interface SkillDetailRow {
   origin_commit_sha: string | null;
   origin_relation_type: SkillDetail['originRelationType'] | null;
   quality_status: string;
+  license_label: string | null;
+  license_status: SkillDetail['licenseStatus'];
   tier: string | null;
   owner_id: string | null;
   org_id: string | null;
@@ -154,7 +156,7 @@ export async function getSkillBySlug(
         s.origin_skill_path,
         s.origin_commit_sha,
         s.origin_relation_type,
-        s.quality_status,
+        s.quality_status, s.license_label, s.license_status,
         s.tier,
         s.owner_id,
         s.org_id,
@@ -196,7 +198,7 @@ export async function getSkillBySlug(
       LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
       LEFT JOIN skill_security_scans scan
         ON scan.id = COALESCE(ss.current_premium_scan_id, ss.current_free_scan_id)
-      WHERE s.slug = ?
+      WHERE s.slug = ? AND s.github_hidden_visibility IS NULL
       LIMIT 1
     `)
       .bind(...(forPageRender ? [SUMMARY_GENERATION_VERSION, slug] : [slug]))
@@ -371,6 +373,8 @@ export async function getSkillBySlug(
     originCommitSha: skillData.origin_commit_sha,
     originRelationType: skillData.origin_relation_type,
     qualityStatus: skillData.quality_status,
+    license: skillData.license_label,
+    licenseStatus: skillData.license_status,
     tier: skillData.tier,
     ownerId: skillData.owner_id,
     ownerName: skillData.ownerName,

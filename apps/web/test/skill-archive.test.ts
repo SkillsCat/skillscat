@@ -76,6 +76,7 @@ describe('skill archive helpers', () => {
   it('restores archived skill content and categories back into active storage', async () => {
     const sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`
+      CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
       CREATE TABLE skills (
         id TEXT PRIMARY KEY NOT NULL,
         slug TEXT,
@@ -84,6 +85,8 @@ describe('skill archive helpers', () => {
         repo_name TEXT,
         skill_path TEXT,
         visibility TEXT,
+        github_hidden_visibility TEXT,
+        license_status TEXT DEFAULT 'redistributable',
         tier TEXT,
         stars INTEGER,
         last_commit_at INTEGER,
@@ -111,9 +114,16 @@ describe('skill archive helpers', () => {
         updated_at INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE github_index_exclusions (
+        repository TEXT PRIMARY KEY NOT NULL,
+        reason TEXT NOT NULL DEFAULT 'reviewed'
+      );
+
       CREATE TABLE category_public_stats (
+      license_sync_token TEXT,
         category_slug TEXT PRIMARY KEY NOT NULL,
         public_skill_count INTEGER NOT NULL DEFAULT 0,
+        license_reviewed INTEGER NOT NULL DEFAULT 0,
         max_freshness_ts INTEGER,
         updated_at INTEGER NOT NULL DEFAULT 0
       );

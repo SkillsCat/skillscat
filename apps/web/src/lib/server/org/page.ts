@@ -338,7 +338,7 @@ async function applyMemberOverlay(
     db.prepare(`
       SELECT COUNT(*) as count
       FROM skills INDEXED BY skills_org_stars_created_idx
-      WHERE org_id = ?
+      WHERE org_id = ? AND github_hidden_visibility IS NULL
     `)
       .bind(payload.org.id)
       .first<{ count: number }>(),
@@ -356,7 +356,7 @@ async function applyMemberOverlay(
         access_count_30d,
         CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END as updated_at
       FROM skills INDEXED BY skills_org_stars_created_idx
-      WHERE org_id = ?
+      WHERE org_id = ? AND github_hidden_visibility IS NULL
       ORDER BY stars DESC, created_at DESC
       LIMIT ?
     `)

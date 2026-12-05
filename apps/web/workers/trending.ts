@@ -1,3 +1,7 @@
+import { buildListCacheKeys } from '../src/lib/server/db/shared/cache';
+import { readLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
+import { observeRepositoryAvailability } from './shared/repository-removal';
+import { reconcileRepositoryVisibility } from './shared/trending/repo-visibility';
 import { writeHomeSnapshot } from '../src/lib/server/cache/home-snapshot';
 import { GITHUB_REPO_FILTER, prepareGithubRepoMetricSync } from '../src/lib/server/skill/repo-metrics';
 import { findDivergentGithubRepos } from './shared/trending/repo-metrics-repair';
@@ -30,7 +34,7 @@ import type {
   ClassificationMessage,
 } from './shared/types';
 import { TIER_CONFIG } from './shared/types';
-import { getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from './shared/trending/refresh';
+import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from './shared/trending/refresh';
 import { buildGithubSkillR2Key } from '../src/lib/skill-path';
 import {
   loadPublicStatsLive,
@@ -54,7 +58,6 @@ import {
 import { getGitHubRequestAuthFromEnv, hasGitHubAuthConfigured } from '../src/lib/server/github-client/env';
 
 const MAX_SKILLS_PER_RUN = 500; // Limit per cron run to control costs
-const CACHE_VERSION_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const SKILL_REFRESH_SELECT_COLUMNS = getSkillRefreshSelectColumns();
 const DAILY_METRICS_RETENTION_DAYS = 95;
 const D1_SAFE_IN_CLAUSE_BATCH_SIZE = 90;
@@ -77,21 +80,6 @@ function getTrendingStateStore(env: TrendingEnv): KVNamespace {
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   const parsed = Number.parseInt(raw || '', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function getListCachePaths(listName: string, cacheVersion?: string): string[] {
-  if (listName === 'top') listName = 'top-quality-v1';
-  if (listName === 'recent') listName = 'recent-quality-v1';
-  const normalizedVersion = (cacheVersion || '').trim();
-  const paths: string[] = [];
-
-  if (normalizedVersion && CACHE_VERSION_PATTERN.test(normalizedVersion)) {
-    paths.push(`cache/lists/${normalizedVersion}/${listName}.json`);
-  }
-
-  // Keep writing legacy key for backward compatibility / smooth rollouts.
-  paths.push(`cache/${listName}.json`);
-  return paths;
 }
 
 export function calculateTrendingScore(skill: {
@@ -227,7 +215,8 @@ async function batchFetchGitHubRepos(
     const batch = await graphqlBatchRepoMetadata(repos, {
       ...getGitHubRequestAuthFromEnv(env),
       userAgent: 'SkillsCat-Trending-Worker/2.0',
-      includeExtendedMetadata: false,
+      includeExtendedMetadata: false, includePublicHead: true, includeLicenseHints: true,
+      onUnavailable: observeRepositoryAvailability(env.DB, undefined, { maxChecks: 25 }),
       continueOnChunkError: true,
     });
     batch.forEach((value, key) => {
@@ -244,6 +233,7 @@ async function batchFetchGitHubRepos(
 }
 
 interface SkillRefreshUpdate {
+  changedLicenseHead?: string;
   id: string;
   stars: number;
   forks: number;
@@ -353,6 +343,7 @@ function buildSkillRefreshUpdate(
   });
 
   return {
+    changedLicenseHead: changedLicenseHead(skill, ghData),
     id: skill.id,
     stars: repoMetrics.stars,
     forks: repoMetrics.forks,
@@ -477,9 +468,13 @@ export async function applySkillRefreshUpdates(
     for (let i = 0; i < allUpdates.length; i += D1_SKILL_UPDATE_BATCH_SIZE) {
       const chunk = allUpdates.slice(i, i + D1_SKILL_UPDATE_BATCH_SIZE);
       await env.DB.batch(
-        chunk.map((u) =>
-          statement.bind(u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id)
-        )
+        chunk.flatMap(u => {
+          const score = statement.bind(u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id);
+          return u.changedLicenseHead ? [score, env.DB.prepare(`
+            UPDATE skills SET license_next_check_at = 1 WHERE id = ? AND source_type = 'github'
+              AND license_checked_head IS NOT NULL AND license_checked_head <> ? AND license_next_check_at > ?
+          `).bind(u.id, u.changedLicenseHead, Date.now())] : [score];
+        })
       );
     }
   }
@@ -1058,24 +1053,25 @@ async function flushDownloadCounts(env: TrendingEnv): Promise<number> {
 }
 
 async function regenerateListCaches(env: TrendingEnv): Promise<void> {
+  const licenseRevision = await readLicenseDiscoveryRevision(env.DB);
   const total = await countQualityEligibleSkills(env.DB);
-  await env.R2.put(QUALITY_DISCOVERY_COUNT_KEY, JSON.stringify({ total, generatedAt: Date.now() }), {
+  await env.R2.put(QUALITY_DISCOVERY_COUNT_KEY, JSON.stringify({ total, licenseRevision, generatedAt: Date.now() }), {
     httpMetadata: { contentType: 'application/json' },
   });
   const now = Date.now();
   const topRatedSortScoreSql = buildTopRatedSortScoreSql('stars', 'download_count_90d', 'trending_score');
   const recentActivitySortSql = buildRecentActivitySortSql('last_commit_at', 'updated_at');
 
-  const snapshot = await buildTrendingSnapshot(env.DB, now);
+  const snapshot = await buildTrendingSnapshot(env.DB, now, licenseRevision);
   const previous = await env.R2.get(TRENDING_SNAPSHOT_KEY);
-  const old = previous ? await previous.json<{ data: unknown }>() : null;
-  if (JSON.stringify(old?.data) !== JSON.stringify(snapshot.data)) {
+  const old = previous ? await previous.json<{ data: unknown; licenseRevision?: number }>() : null;
+  if (old?.licenseRevision !== licenseRevision || JSON.stringify(old.data) !== JSON.stringify(snapshot.data)) {
     await env.R2.put(TRENDING_SNAPSHOT_KEY, JSON.stringify(snapshot), { httpMetadata: { contentType: 'application/json' } });
-    await invalidateCache('lists:trending:snapshot:v3');
+    await invalidateCache('lists:trending:snapshot:v4');
   }
 
   const publicStats = await loadPublicStatsLive(env.DB);
-  await writeCachedPublicStats(env.R2, publicStats, env.CACHE_VERSION, now);
+  await writeCachedPublicStats(env.R2, publicStats, env.CACHE_VERSION, now, licenseRevision);
 
   const top = await env.DB.prepare(`
     WITH ranked AS (
@@ -1085,8 +1081,8 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
              stars, forks,
              trending_score as trendingScore,
              COALESCE(last_commit_at, updated_at) as updatedAt
-      FROM skills INDEXED BY skills_discovery_top_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible'
+      FROM skills INDEXED BY skills_licensed_top_idx
+      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status = 'redistributable'
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
@@ -1097,9 +1093,9 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
     LEFT JOIN authors a ON ranked.repoOwner = a.username
   `).all<SkillListItem>();
 
-  const topPayload = JSON.stringify({ data: top.results, generatedAt: now });
+  const topPayload = JSON.stringify({ data: top.results, generatedAt: now, licenseRevision });
   await Promise.all(
-    getListCachePaths('top', env.CACHE_VERSION).map((path) =>
+    buildListCacheKeys('top', env.CACHE_VERSION).map((path) =>
       env.R2.put(path, topPayload, { httpMetadata: { contentType: 'application/json' } })
     )
   );
@@ -1112,21 +1108,21 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
            s.trending_score as trendingScore,
            COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
            a.avatar_url as authorAvatar
-    FROM skills s INDEXED BY skills_discovery_recent_idx
+    FROM skills s INDEXED BY skills_licensed_recent_idx
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public' AND s.quality_status = 'eligible'
+    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.license_status = 'redistributable'
     ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
     LIMIT 100
   `).all<SkillListItem>();
 
-  const recentPayload = JSON.stringify({ data: recent.results, generatedAt: now });
+  const recentPayload = JSON.stringify({ data: recent.results, generatedAt: now, licenseRevision });
   await Promise.all(
-    getListCachePaths('recent', env.CACHE_VERSION).map((path) =>
+    buildListCacheKeys('recent', env.CACHE_VERSION).map((path) =>
       env.R2.put(path, recentPayload, { httpMetadata: { contentType: 'application/json' } })
     )
   );
 
-  await writeHomeSnapshot(env, { stats: publicStats, trending: snapshot.data, recent: recent.results || [], top: top.results || [] }, now);
+  await writeHomeSnapshot({ ...env, licenseRevision }, { stats: publicStats, trending: snapshot.data, recent: recent.results || [], top: top.results || [] }, now);
 
   console.log('Cache lists regenerated');
 }
@@ -1287,7 +1283,14 @@ export default {
       await markSearchDirtyBatch(env.DB, uniqueUpdatedIds);
     }
 
+    // Dirty categories share the existing hourly maintenance tick. Initial
+    // grants can accumulate for an hour without rebuilding the same category.
+    const dirtyLicenseCategories = await env.DB.prepare(`
+      SELECT category_slug FROM category_public_stats WHERE license_reviewed = 0 ORDER BY updated_at, category_slug LIMIT 4
+    `).all<{ category_slug: string }>();
     const syncedCategories = await syncUpdatedSkillCategoryStatsOncePerDay(env, uniqueUpdatedIds);
+    const remaining = dirtyLicenseCategories.results.map(row => row.category_slug).filter(slug => !syncedCategories.includes(slug));
+    if (remaining.length) await syncCategoryPublicStats(env.DB, remaining);
     if (syncedCategories.length > 0) {
       console.log(`Refreshed category stats for ${syncedCategories.length} categories`);
     }
@@ -1305,17 +1308,35 @@ export default {
     }
 
     // Reuse the existing hourly cron; the repair has fixed I/O limits.
+    const visibilityChanges = await reconcileRepositoryVisibility(env);
     const qualityUpdates = await backfillSkillQuality(env);
 
     // 7. Regenerate list caches
     const repoRepair = await repairStoredRepoMetrics(env);
-    if (qualityUpdates > 0 || repoRepair.repaired > 0 || shouldRegenerateTrendingListCaches({
-      markedUpdates: markedResult.count,
-      hotUpdates: hotResult.count,
-      warmUpdates: warmResult.count,
-      coolUpdates: coolResult.count,
-      downloadsFlushed,
-    })) {
+    let shouldRegenerate = visibilityChanges > 0
+      || qualityUpdates > 0
+      || repoRepair.repaired > 0
+      || dirtyLicenseCategories.results.length > 0
+      || shouldRegenerateTrendingListCaches({
+        markedUpdates: markedResult.count,
+        hotUpdates: hotResult.count,
+        warmUpdates: warmResult.count,
+        coolUpdates: coolResult.count,
+        downloadsFlushed,
+      });
+    if (!shouldRegenerate) {
+      const [currentRevision, previousSnapshotObj] = await Promise.all([
+        readLicenseDiscoveryRevision(env.DB),
+        env.R2.get(TRENDING_SNAPSHOT_KEY),
+      ]);
+      const previousSnapshot = previousSnapshotObj
+        ? await previousSnapshotObj.json<{ licenseRevision?: number }>().catch(() => null)
+        : null;
+      if (!previousSnapshot || previousSnapshot.licenseRevision !== currentRevision) {
+        shouldRegenerate = true;
+      }
+    }
+    if (shouldRegenerate) {
       await regenerateListCaches(env);
     } else {
       console.log('Skipped list cache regeneration: no trending or download changes');

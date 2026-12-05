@@ -1,3 +1,8 @@
+import { buildProcessedCandidateKey } from './shared/indexing-candidate';
+import { fetchRawGitHubText } from '../src/lib/server/github-client/raw-file';
+import { getRepositoryExclusion, reopenPublicRepository, markRepositoryUnavailable, confirmMissingIndexedRepository } from './shared/repository-removal';
+import { GITHUB_INDEX_VISIBILITY_SQL, githubVisibilityBindings } from '../src/lib/server/skill/github-index-policy';
+import { licenseChangeStatements } from '../src/lib/server/cache/license-discovery';
 import { getReadmeOpeningSource } from '../src/lib/markdown/readme-opening';
 import { CURRENT_REPO_METRICS_CTE, prepareGithubRepoMetricSync } from '../src/lib/server/skill/repo-metrics';
 import { TRENDING_SNAPSHOT_KEY } from '../src/lib/server/ranking/trending-snapshot';
@@ -95,6 +100,8 @@ import {
   buildGithubSkillR2Prefix,
 } from '../src/lib/skill-path';
 import { canonicalizeCategorySlug } from './shared/classification/categories';
+import { GithubLicenseReader } from './shared/github-license';
+import { GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
 import { assessSkillQuality, type SkillQualityAssessment } from '../src/lib/server/skill/quality';
 import {
   isGitHubPublicFallbackEnabled,
@@ -312,6 +319,8 @@ interface ResolvedSkillMetadata {
 }
 
 interface IndexingBatchContext {
+  startedAt: number;
+  licenseReaders: Map<string, GithubLicenseReader>;
   repoInfoByRepo: Map<string, Promise<GitHubRepo | null>>;
   syncedRepoMetrics: Map<string, Promise<void>>;
   latestCommitByRepoRef: Map<string, Promise<{ sha: string; branch: string } | null>>;
@@ -393,7 +402,7 @@ export function computeIndexingRateLimitAdmission(
 
 async function reserveIndexingRateLimitBudget(
   env: IndexingEnv,
-  messageCount: number
+  messageCount: number,
 ): Promise<IndexingRateLimitAdmission> {
   const config = getIndexingRateLimitConfig(env);
   const candidates = await resolveGitHubTokenCandidates(getGitHubTokenInputFromEnv(env));
@@ -524,6 +533,8 @@ interface RepositoryTreeData extends GitHubTreeResponse {
 
 function createIndexingBatchContext(): IndexingBatchContext {
   return {
+    startedAt: Date.now(),
+    licenseReaders: new Map(),
     repoInfoByRepo: new Map(),
     syncedRepoMetrics: new Map(),
     latestCommitByRepoRef: new Map(),
@@ -955,10 +966,12 @@ async function checkAndConvertPrivateSkill(
   commitSha: string,
   fileStructure: FileStructure,
   skillPath: string | null,
-  env: IndexingEnv
+  env: IndexingEnv,
+  license: LicenseAssessment
 ): Promise<{ converted: boolean; skillId?: string; slug?: string }> {
   const [existingPrivate] = await findSkillsByExactHashGroup(env.DB, fullHash, exactBundleFingerprint, {
     visibility: 'private',
+    sourceType: 'upload',
     limit: 1,
   });
 
@@ -968,8 +981,9 @@ async function checkAndConvertPrivateSkill(
 
   const now = Date.now();
 
-  await convertPrivateSkillToPublicGithub(env.DB, {
+  const converted = await convertPrivateSkillToPublicGithub(env.DB, {
     skillId: existingPrivate.id,
+    githubOwnerId: repo.owner.id,
     name: skillMetadata.name,
     description: skillMetadata.description,
     repoOwner: repo.owner.login,
@@ -984,9 +998,11 @@ async function checkAndConvertPrivateSkill(
     lastCommitAt: persistenceMetadata.lastCommitAt,
     skillMdFirstCommitAt: persistenceMetadata.skillMdFirstCommitAt,
     repoCreatedAt: persistenceMetadata.repoCreatedAt,
-    indexedAt: now,
+    indexedAt: now, license,
     updatedAt: persistenceMetadata.lastCommitAt ?? now,
   });
+
+  if (!converted) return { converted: false };
 
   log.log(`Converted private skill to public: ${existingPrivate.slug} (${existingPrivate.id})`);
 
@@ -1125,7 +1141,8 @@ export async function getSkillCommitDates(
   skillMdPath: string,
   commitSha: string,
   env: IndexingEnv,
-  publicReader?: PublicGitHubRepositoryReader
+  publicReader?: PublicGitHubRepositoryReader,
+  options?: { skipFirstCommit?: boolean }
 ): Promise<{ lastCommitAt: number | null; firstCommitAt: number | null }> {
   const commitsUrl = `https://api.github.com/repos/${owner}/${name}/commits?sha=${encodeURIComponent(commitSha)}&per_page=1&path=${encodeURIComponent(skillMdPath)}`;
   let newestResponse: Response;
@@ -1167,7 +1184,7 @@ export async function getSkillCommitDates(
     ? null
     : (getGitHubPathCommitCreatedAt(newestCommits[0]) ?? lastCommitAt);
 
-  const lastPageUrl = extractLastLinkUrl(newestResponse.headers.get('link'));
+  const lastPageUrl = options?.skipFirstCommit ? null : extractLastLinkUrl(newestResponse.headers.get('link'));
   if (lastPageUrl) {
     const oldestResponse = await githubRequest(lastPageUrl, {
       ...getGitHubRequestAuthFromEnv(env),
@@ -1320,6 +1337,7 @@ async function scanRepositorySkillPaths(
  * Get stored commit SHA from database
  */
 export interface ExistingSkillSnapshot {
+  inheritedLicenseSource?: string | null;
   id: string;
   slug: string;
   sourceType: string;
@@ -1449,6 +1467,7 @@ export async function getExistingSkillSnapshot(
       id,
       slug,
       source_type AS sourceType,
+      CASE WHEN license_status = 'redistributable' THEN license_source END AS inheritedLicenseSource,
       visibility,
       repo_owner AS repoOwner,
       repo_name AS repoName,
@@ -2115,6 +2134,7 @@ async function updateVisibleSkillLineageMetadata(
     currentVersionId: string;
     origin: SkillOriginMetadata;
     quality: SkillQualityAssessment;
+    commitSha: string;
   }
 ): Promise<void> {
   await db.prepare(`
@@ -2131,7 +2151,7 @@ async function updateVisibleSkillLineageMetadata(
       origin_commit_sha = ?,
       origin_relation_type = ?,
       quality_status = ?, quality_reason = ?, quality_version = ?, quality_next_review_at = ?
-    WHERE id = ?
+    WHERE id = ? AND commit_sha = ?
   `)
     .bind(
       input.sourceId,
@@ -2148,7 +2168,7 @@ async function updateVisibleSkillLineageMetadata(
       input.quality.reason,
       input.quality.version,
       input.quality.status === 'pending' ? Date.now() + 86_400_000 : 0,
-      input.skillId
+      input.skillId, input.commitSha
     )
     .run();
 }
@@ -2190,7 +2210,9 @@ async function fetchDirectoryFiles(
   treeData: RepositoryTreeData,
   env: IndexingEnv,
   previousFileShas?: Map<string, string>,
-  publicReader?: PublicGitHubRepositoryReader
+  publicReader?: PublicGitHubRepositoryReader,
+  commitSha?: string,
+  prefetchedSkillMd?: { path: string; content: string } | null
 ): Promise<{ files: DirectoryFile[]; textContents: Map<string, string> }> {
   const files: DirectoryFile[] = [];
   const textContents = new Map<string, string>();
@@ -2301,11 +2323,27 @@ async function fetchDirectoryFiles(
     fileCount++;
     totalSize += fileSize;
 
-    // Fetch content for text files only. Public fallback bytes are already
-    // pinned and authenticated-free; API responses retain the old path.
+    // Fetch content for text files only. Reuse already-fetched SKILL.md,
+    // public fallback bytes, or commit-pinned raw.githubusercontent.com (0 API quota)
+    // before falling back to the GitHub REST /git/blobs endpoint.
     if (isText) {
+      if (prefetchedSkillMd && item.path.toLowerCase() === prefetchedSkillMd.path.toLowerCase()) {
+        textContents.set(relativePath, prefetchedSkillMd.content);
+        continue;
+      }
+
       if (publicFile) {
         textContents.set(relativePath, new TextDecoder().decode(publicFile.bytes));
+        continue;
+      }
+
+      const rawContent = await fetchRawGitHubText(owner, name, commitSha, item.path, {
+        maxBytes: MAX_FILE_SIZE,
+        expectedBlobSha: fileSha,
+        userAgent: 'SkillsCat-Indexing-Worker/1.0',
+      });
+      if (rawContent !== null) {
+        textContents.set(relativePath, rawContent);
         continue;
       }
 
@@ -2406,17 +2444,24 @@ async function getRepoInfo(
   name: string,
   env: IndexingEnv,
   publicReader?: PublicGitHubRepositoryReader
-): Promise<GitHubRepo | null> {
+): Promise<{ repo: GitHubRepo | null; markedUnavailable?: boolean }> {
   try {
-    return await githubFetch<GitHubRepo>(getRepoApiUrl(owner, name), {
-      ...getGitHubRequestAuthFromEnv(env),
-      apiVersion: env.GITHUB_API_VERSION,
-      userAgent: 'SkillsCat-Indexing-Worker/1.0',
-    });
+    return {
+      repo: await githubFetch<GitHubRepo>(getRepoApiUrl(owner, name), {
+        ...getGitHubRequestAuthFromEnv(env),
+        apiVersion: env.GITHUB_API_VERSION,
+        userAgent: 'SkillsCat-Indexing-Worker/1.0',
+      }),
+    };
   } catch (error) {
     if (!publicReader) throw error;
     const metadata = await publicReader.getMetadata();
-    return metadata ? publicRepoToGitHubRepo(metadata) : null;
+    if (!metadata) {
+      // The anonymous repository page returned 404 (timeouts and throttling throw).
+      await markRepositoryUnavailable(env.DB, owner, name);
+      return { repo: null, markedUnavailable: true };
+    }
+    return { repo: publicRepoToGitHubRepo(metadata) };
   }
 }
 
@@ -2430,7 +2475,19 @@ async function getRepoInfoCached(
   return getOrCreateBatchPromise(
     batchContext.repoInfoByRepo,
     getRepoCacheKey(owner, name),
-    () => getRepoInfo(owner, name, env, publicReader)
+    async () => {
+      const excluded = await getRepositoryExclusion(env.DB, owner, name);
+      if (excluded && (excluded.reason !== 'upstream' || !await reopenPublicRepository(env.DB, owner, name))) return null;
+      const { repo, markedUnavailable } = await getRepoInfo(owner, name, env, publicReader);
+      if (!repo) {
+        if (!markedUnavailable) await confirmMissingIndexedRepository(env.DB, owner, name);
+      } else if (repo.private === true || repo.visibility === 'private' || repo.visibility === 'internal') {
+        await markRepositoryUnavailable(env.DB, owner, name);
+        return null;
+      }
+      if (repo?.visibility && repo.visibility !== 'public') throw new Error('Unknown repository visibility');
+      return repo;
+    }
   );
 }
 
@@ -2601,11 +2658,12 @@ async function upsertAuthor(
   const now = Date.now();
 
   await env.DB.prepare(`
-    INSERT INTO authors (id, github_id, username, avatar_url, type, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO authors (id, github_id, username, avatar_url, type, created_at, updated_at, user_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT user_id FROM account WHERE provider_id = 'github' AND account_id = ? LIMIT 1))
     ON CONFLICT(id) DO UPDATE SET
       username = excluded.username,
       avatar_url = excluded.avatar_url,
+      user_id = COALESCE(authors.user_id, excluded.user_id),
       updated_at = excluded.updated_at
   `)
     .bind(
@@ -2615,7 +2673,8 @@ async function upsertAuthor(
       repo.owner.avatar_url,
       repo.owner.type,
       now,
-      now
+      now,
+      repo.owner.type === 'User' ? String(repo.owner.id) : null
     )
     .run();
 
@@ -2630,7 +2689,8 @@ export async function createSkill(
   commitSha: string,
   fileStructure: FileStructure,
   skillPath?: string,
-  frontmatter?: SkillFrontmatter | null
+  frontmatter?: SkillFrontmatter | null,
+  license: LicenseAssessment = { status: 'pending', label: null, source: 'unreviewed' }
 ): Promise<{ id: string; slug: string; createdAt: number; existingSnapshot?: ExistingSkillSnapshot }> {
   const skillId = generateId();
   const now = Date.now();
@@ -2660,15 +2720,21 @@ export async function createSkill(
     seen.add(candidateSlug);
 
     try {
-      await env.DB.prepare(`
+      const inserted = await env.DB.prepare(`
         WITH ${CURRENT_REPO_METRICS_CTE}
         INSERT INTO skills (
           id, name, slug, description, repo_owner, repo_name, skill_path, github_url,
           stars, forks, trending_score, content_hash, commit_sha, file_structure,
-          last_commit_at, skill_md_first_commit_at, repo_created_at, created_at, updated_at, indexed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+          last_commit_at, skill_md_first_commit_at, repo_created_at, created_at, updated_at, indexed_at, github_owner_id, owner_id, org_id, visibility,
+          license_status, license_label, license_source, license_checked_at, license_next_check_at, license_checked_head, license_checked_commit
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?,
           COALESCE((SELECT stars FROM repo_metrics), ?), COALESCE((SELECT forks FROM repo_metrics), ?),
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          (SELECT user_id FROM account WHERE provider_id = 'github' AND account_id = ? LIMIT 1),
+          (SELECT id FROM organizations WHERE github_org_id = ? AND verified_at IS NOT NULL LIMIT 1),
+          ${GITHUB_INDEX_VISIBILITY_SQL}, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
+          AND (? <> 'redistributable' OR ${GITHUB_LICENSE_GRANT_SQL})
       `)
         .bind(
           repo.owner.login, repo.name,
@@ -2691,10 +2757,17 @@ export async function createSkill(
           persistenceMetadata.repoCreatedAt,
           now,
           updatedAt,
-          now
+          now,
+          repo.owner.id,
+          repo.owner.type === 'User' ? String(repo.owner.id) : null,
+          repo.owner.type === 'Organization' ? repo.owner.id : null,
+          ...githubVisibilityBindings(repo.owner.id, repo.owner.login, repo.name, normalizedPath),
+          license.status, license.label, license.source, now, nextLicenseCheck(license, 'github', now), commitSha, commitSha,
+          `${repo.owner.login}/${repo.name}`.toLowerCase(), license.status, `${repo.owner.login}/${repo.name}`.toLowerCase(), commitSha
         )
         .run();
 
+      if (inserted.meta?.changes === 0) throw new Error('Repository excluded from indexing');
       return {
         id: skillId,
         slug: candidateSlug,
@@ -2738,17 +2811,28 @@ async function updateSkill(
   persistenceMetadata: SkillPersistenceMetadata,
   commitSha: string,
   fileStructure: FileStructure,
-  env: IndexingEnv
+  env: IndexingEnv,
+  license: LicenseAssessment,
+  repository: string
 ): Promise<string | null> {
   const now = Date.now();
   const updatedAt = persistenceMetadata.lastCommitAt ?? now;
   const serializedFileStructure = JSON.stringify(fileStructure);
 
-  const result = await env.DB.prepare(`
+  const updateGuard = {
+    sql: `github_hidden_visibility IS NULL
+      AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
+      AND (? <> 'redistributable' OR ${GITHUB_LICENSE_GRANT_SQL})`,
+    values: [repository, license.status, repository, commitSha],
+  };
+
+  const update = env.DB.prepare(`
     UPDATE skills SET
       name = ?,
       description = ?,
       quality_status = 'pending',
+      license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = ?,
+      license_checked_head = ?, license_checked_commit = ?,
       summary = CASE WHEN content_hash IS NOT ? THEN NULL ELSE summary END,
       content_updated_at = CASE WHEN content_hash IS NOT ? THEN ? ELSE content_updated_at END,
       content_hash = ?,
@@ -2759,12 +2843,12 @@ async function updateSkill(
       repo_created_at = ?,
       indexed_at = COALESCE(indexed_at, ?),
       updated_at = COALESCE(?, updated_at)
-    WHERE id = ?
-    RETURNING id
+    WHERE id = ? AND ${updateGuard.sql}
   `)
     .bind(
       skillMetadata.name,
       skillMetadata.description,
+      license.status, license.label, license.source, now, nextLicenseCheck(license, 'github', now), commitSha, commitSha,
       persistenceMetadata.contentHash,
       persistenceMetadata.contentHash,
       now,
@@ -2776,11 +2860,10 @@ async function updateSkill(
       persistenceMetadata.repoCreatedAt,
       now,
       updatedAt,
-      skillId,
-    )
-    .first<{ id: string }>();
-
-  return result?.id || null;
+      skillId, ...updateGuard.values,
+    );
+  const results = await env.DB.batch([...licenseChangeStatements(env.DB, skillId, license.status, updateGuard), update]);
+  return results.at(-1)?.meta.changes ? skillId : null;
 }
 
 export async function syncRepoMetricsForGithubSkills(
@@ -2890,15 +2973,6 @@ function shouldProcessDuplicateBatchMessage(
   }
 
   return false;
-}
-
-function buildProcessedCandidateKey(
-  owner: string,
-  repo: string,
-  skillPath: string | null | undefined,
-  headSha: string
-): string {
-  return `indexing:processed:${owner.toLowerCase()}/${repo.toLowerCase()}:${(skillPath || '').toLowerCase()}:${headSha.toLowerCase()}`;
 }
 
 function buildPendingCandidateKey(
@@ -3073,6 +3147,13 @@ async function processMessage(
 
   if (canonicalRepoOwner !== repoOwner || canonicalRepoName !== repoName) {
     log.log(`Canonicalized repository identity: ${repoOwner}/${repoName} -> ${canonicalRepoOwner}/${canonicalRepoName}`);
+    if (canonicalRepoOwner.toLowerCase() !== repoOwner.toLowerCase() || canonicalRepoName.toLowerCase() !== repoName.toLowerCase()) {
+      const canonicalExcluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+      if (canonicalExcluded && (canonicalExcluded.reason !== 'upstream' || !await reopenPublicRepository(env.DB, canonicalRepoOwner, canonicalRepoName))) {
+        log.log(`Skipping excluded canonical repository: ${canonicalRepoOwner}/${canonicalRepoName}`);
+        return;
+      }
+    }
   }
 
   log.log(`Repo info fetched: ${canonicalRepoOwner}/${canonicalRepoName}, stars: ${repo.stargazers_count}, fork: ${repo.fork}`);
@@ -3301,6 +3382,18 @@ async function processMessage(
         publicReader,
         skillPath || null
       );
+      repositoryTree = treeForDirectory;
+      let prefetchedSkillMd: { path: string; content: string } | null = null;
+      if (skillMd.content) {
+        try {
+          prefetchedSkillMd = {
+            path: skillMd.path,
+            content: decodeLimitedGitHubBase64Text(skillMd.content, skillMd.path, MAX_FILE_SIZE),
+          };
+        } catch {
+          prefetchedSkillMd = null;
+        }
+      }
       const result = await fetchDirectoryFiles(
         canonicalRepoOwner,
         canonicalRepoName,
@@ -3308,7 +3401,9 @@ async function processMessage(
         treeForDirectory,
         env,
         previousFileShas,
-        publicReader
+        publicReader,
+        latestCommit.sha,
+        prefetchedSkillMd
       );
       directoryFiles = result.files;
       textContents = result.textContents;
@@ -3403,7 +3498,8 @@ async function processMessage(
         skillMd.path,
         latestCommit.sha,
         env,
-        publicReader
+        publicReader,
+        { skipFirstCommit: existingSkill?.skillMdFirstCommitAt != null }
       )
     );
     const persistenceMetadata: SkillPersistenceMetadata = {
@@ -3528,6 +3624,24 @@ async function processMessage(
       return;
     }
 
+    const repoKey = getRepoCacheKey(canonicalRepoOwner, canonicalRepoName);
+    let reader = batchContext.licenseReaders.get(repoKey);
+    if (!reader) {
+      reader = new GithubLicenseReader(canonicalRepoOwner, canonicalRepoName, { ...getGitHubRequestAuthFromEnv(env), maxRetries: 0 });
+      batchContext.licenseReaders.set(repoKey, reader);
+    }
+    const licenseTree = repositoryTree?.publicSnapshot ? null : repositoryTree;
+    const license = await reader.review(latestCommit.sha, skillPath || '', licenseTree ? {
+      tree: licenseTree, markdown: skillMdContent, contents: textContents,
+    } : undefined).catch((error): LicenseAssessment => {
+      log.warn(`License review deferred for ${repoKey}`, error);
+      return { status: 'pending', label: null, source: 'github_unavailable' };
+    });
+
+    if (license.status !== 'pending') {
+      await reader.observeCurrentRoot(env.DB, latestCommit.sha, batchContext.startedAt, existingSkill?.inheritedLicenseSource, licenseTree);
+    }
+
     let skillId: string | null = existingSkill?.id ?? null;
     let skillSlug: string | null = existingSkill?.slug ?? null;
 
@@ -3538,17 +3652,21 @@ async function processMessage(
         mergedPersistenceMetadata,
         latestCommit.sha,
         fileStructure,
-        env
+        env, license, repoKey
       );
       if (!updatedId) {
-        log.error(`Failed to update skill: ${canonicalRepoOwner}/${canonicalRepoName}`);
-        return;
+        const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+        if (excluded) {
+          log.log(`Skipping excluded skill update: ${canonicalRepoOwner}/${canonicalRepoName}`);
+          return;
+        }
+        throw new Error(`Deferred skill update for ${canonicalRepoOwner}/${canonicalRepoName} after concurrent license or visibility change`);
       }
       skillId = updatedId;
       skillSlug = existingSkill.slug;
       log.log(`Updated canonical skill: ${skillId}`);
     } else {
-      const curationResult = await checkAndConvertPrivateSkill(
+      const curationResult = license.status === 'redistributable' ? await checkAndConvertPrivateSkill(
         fullHash,
         exactBundleFingerprint,
         repo,
@@ -3557,8 +3675,8 @@ async function processMessage(
         latestCommit.sha,
         fileStructure,
         skillPath || null,
-        env
-      );
+        env, license
+      ) : { converted: false };
 
       if (curationResult.converted && curationResult.skillId) {
         skillId = curationResult.skillId;
@@ -3573,16 +3691,28 @@ async function processMessage(
       } else {
         const authorId = await upsertAuthor(repo, env);
         log.log(`Author upserted: ${authorId}`);
-        const createResult = await createSkill(
-          repo,
-          skillMetadata,
-          env,
-          persistenceMetadata,
-          latestCommit.sha,
-          fileStructure,
-          skillPath,
-          frontmatter
-        );
+        let createResult;
+        try {
+          createResult = await createSkill(
+            repo,
+            skillMetadata,
+            env,
+            persistenceMetadata,
+            latestCommit.sha,
+            fileStructure,
+            skillPath,
+            frontmatter, license
+          );
+        } catch (err) {
+          if (err instanceof Error && err.message === 'Repository excluded from indexing') {
+            const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+            if (excluded) {
+              log.log(`Skipping excluded skill creation: ${canonicalRepoOwner}/${canonicalRepoName}`);
+              return;
+            }
+          }
+          throw err;
+        }
         skillId = createResult.id;
         skillSlug = createResult.slug;
 
@@ -3597,11 +3727,15 @@ async function processMessage(
             createMergedPersistenceMetadata,
             latestCommit.sha,
             fileStructure,
-            env
+            env, license, repoKey
           );
           if (!updatedId) {
-            log.error(`Failed to update raced skill after create fallback: ${canonicalRepoOwner}/${canonicalRepoName}`);
-            return;
+            const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+            if (excluded) {
+              log.log(`Skipping excluded raced skill update: ${canonicalRepoOwner}/${canonicalRepoName}`);
+              return;
+            }
+            throw new Error(`Deferred raced skill update for ${canonicalRepoOwner}/${canonicalRepoName} after concurrent license or visibility change`);
           }
           skillId = updatedId;
           skillSlug = createResult.existingSnapshot.slug;
@@ -3643,6 +3777,7 @@ async function processMessage(
       currentSnapshotId: snapshot.id,
       currentVersionId: versionRecord.id,
       origin: originMetadata,
+      commitSha: latestCommit.sha,
       quality: assessSkillQuality(skillMdContent, directoryFiles.map((file) => file.path)),
     });
     await updateSkillSourceState(env.DB, {

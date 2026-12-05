@@ -1,0 +1,274 @@
+import { observeRepositoryAvailability } from './repository-removal';
+import { licenseChangeStatements } from '../../src/lib/server/cache/license-discovery';
+import { buildUploadSkillR2Key, buildUploadSkillR2Prefix } from '../../src/lib/skill-path';
+import { PublicGitHubRepositoryReader } from '../../src/lib/server/github-client/public-web';
+import { getGitHubRequestAuthFromEnv, hasGitHubAuthConfigured } from '../../src/lib/server/github-client/env';
+import { graphqlBatchRepoMetadata } from '../../src/lib/server/github-client/queries';
+import { getOpenClawManifestLatestVersion, readOpenClawManifest } from '../../src/lib/server/openclaw/compat-store';
+import { encodeClawHubCompatSlug } from '../../src/lib/server/openclaw/clawhub-compat';
+import { flattenFileTree } from '../../src/lib/server/skill/r2-bundle';
+import { computeSha256Hex } from '../../src/lib/server/skill/dedup';
+import type { FileNode } from '../../src/lib/types';
+import {
+  assessLicenseFile, assessSkillLicense, assessLicenseDeclaration, isLicenseFile, LICENSE_TEXT_LIMIT,
+  GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, unknownLicense, type LicenseAssessment,
+} from '../../src/lib/server/skill/license';
+import { GithubLicenseReader } from './github-license';
+import type { IndexingEnv } from './types';
+
+export const LICENSE_AUDIT_BATCH = 16;
+export const LICENSE_AUDIT_GITHUB_REQUESTS = 24;
+class LicenseBudgetExhausted extends Error {}
+
+interface AuditRow {
+  id: string; slug: string; source_type: 'github' | 'upload'; repo_owner: string | null; repo_name: string | null;
+  skill_path: string | null; commit_sha: string | null; content_hash: string | null; last_commit_at: number | null;
+  license_source: string | null; license_checked_head: string | null; license_checked_commit: string | null;
+  license_status: LicenseAssessment['status']; license_checked_at: number | null; license_next_check_at: number; readme: string | null;
+  file_structure: string | null; tier: string | null; updated_at: number | null;
+}
+
+async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessment> {
+  if (row.readme) {
+    const declared = assessSkillLicense(row.readme, []);
+    if (declared.status === 'restricted') return declared;
+  }
+  const prefix = buildUploadSkillR2Prefix(row.slug);
+  if (!prefix) return unknownLicense('invalid_upload_path');
+  // List the actual stored bundle. Legacy uploads may not have a file manifest.
+  const listed = await r2.list({ prefix, limit: 256 });
+  if (listed.truncated) return unknownLicense('incomplete_bundle');
+  const notices: LicenseAssessment[] = [];
+  const files = listed.objects.filter(file => isLicenseFile(file.key.slice(prefix.length)));
+  if (row.file_structure) {
+    try {
+      const manifest = JSON.parse(row.file_structure) as { files?: Array<{ path: string }>; fileTree?: FileNode[] } | FileNode[];
+      const paths = Array.isArray(manifest) ? flattenFileTree(manifest) : [
+        ...(manifest.files ?? []).map(file => file.path), ...flattenFileTree(manifest.fileTree),
+      ];
+      const available = new Set(files.map(file => file.key.slice(prefix.length)));
+      if (paths.some(path => isLicenseFile(path) && !available.has(path))) return unknownLicense('missing_license_file');
+    } catch {
+      return unknownLicense('incomplete_bundle');
+    }
+  }
+  if (files.length > 4) return unknownLicense('multiple_license_files');
+  for (const file of files) {
+    const path = file.key.slice(prefix.length);
+    if (file.size > LICENSE_TEXT_LIMIT) return unknownLicense(path);
+    const object = await r2.get(file.key);
+    if (!object) return unknownLicense(path);
+    notices.push(assessLicenseFile(await object.text(), path));
+  }
+  let markdown = row.readme;
+  if (!markdown) {
+    const listedSkillMd = listed.objects.find(file => file.key.slice(prefix.length).toLowerCase() === 'skill.md');
+    const object = await r2.get(listedSkillMd?.key ?? buildUploadSkillR2Key(row.slug, 'SKILL.md'), { range: { offset: 0, length: LICENSE_TEXT_LIMIT } });
+    markdown = object ? await object.text() : null;
+  }
+  if (!markdown && row.tier === 'archived' && row.updated_at && row.content_hash) {
+    const month = new Date(row.updated_at).toISOString().slice(0, 7).replace('-', '/');
+    const object = await r2.get(`archive/${month}/${row.id}.json`);
+    if (object && object.size <= 1024 * 1024) {
+      const archive = await object.json<{ slug?: string; skillMdContent?: string }>();
+      if (archive.slug === row.slug && archive.skillMdContent && await computeSha256Hex(archive.skillMdContent) === row.content_hash) {
+        markdown = archive.skillMdContent;
+      }
+    }
+  }
+  if (!markdown) return unknownLicense('missing_skill');
+
+  const bundle = assessSkillLicense(markdown, notices, notices.find(file => !file.source.includes('/')));
+  if (bundle.status !== 'unknown' || bundle.source !== 'SKILL.md' || bundle.label) return bundle;
+  const manifest = await readOpenClawManifest(r2, encodeClawHubCompatSlug(row.slug));
+  const latest = getOpenClawManifestLatestVersion(manifest);
+  const grant = manifest?.nativeSlug === row.slug && !manifest.deleted && latest?.createdAt === row.last_commit_at && latest?.license
+    ? assessLicenseDeclaration(latest.license, 'OpenClaw publish') : notices.find(file => !file.source.includes('/'));
+  return assessSkillLicense(markdown, notices, grant);
+}
+
+export async function auditSkillLicenses(
+  env: Pick<IndexingEnv, 'DB' | 'R2' | 'GITHUB_TOKEN' | 'GITHUB_TOKENS' | 'KV' | 'STATE_DO'>,
+  now = Date.now(),
+  reserveRequests?: (maxRequests: number, fetchImpl: typeof fetch) => Promise<boolean>
+) {
+  const columns = `id, slug, source_type, repo_owner, repo_name, skill_path, commit_sha, content_hash, last_commit_at,
+      license_status, license_source, license_checked_at, license_checked_head, license_checked_commit, license_next_check_at,
+      tier, updated_at, CASE WHEN source_type = 'upload' THEN substr(readme, 1, 16385) END AS readme,
+      CASE WHEN source_type = 'upload' THEN substr(file_structure, 1, 65537) END AS file_structure`;
+  const page = await env.DB.prepare(`
+    SELECT ${columns} FROM skills INDEXED BY skills_license_review_idx
+    WHERE license_next_check_at <= ? AND github_hidden_visibility IS NULL
+    ORDER BY license_next_check_at, repo_owner, repo_name, id LIMIT ?
+  `).bind(now, LICENSE_AUDIT_BATCH).all<AuditRow>();
+  let candidates = page.results;
+  // If initial reviews take the whole page, reserve four slots for rechecks.
+  if (candidates.length === LICENSE_AUDIT_BATCH && candidates[LICENSE_AUDIT_BATCH - 4].license_next_check_at === 0) {
+    const due = await env.DB.prepare(`
+      SELECT ${columns} FROM skills INDEXED BY skills_license_review_idx
+      WHERE license_next_check_at > 0 AND license_next_check_at <= ? AND github_hidden_visibility IS NULL
+      ORDER BY license_next_check_at, repo_owner, repo_name, id LIMIT 4
+    `).bind(now).all<AuditRow>();
+    candidates = [...due.results, ...candidates.slice(0, LICENSE_AUDIT_BATCH - due.results.length)];
+  }
+  const counts = { reviewed: 0, redistributable: 0, restricted: 0, unknown: 0, pending: 0, deferred: 0,
+    eligibilityChanges: 0, repositoryWithdrawals: 0, unchanged: 0, githubRequests: 0 };
+  if (!candidates.length) return counts;
+  const repositories = candidates.flatMap(row => row.source_type === 'github' && row.repo_owner && row.repo_name
+    ? [{ id: row.id, owner: row.repo_owner, name: row.repo_name }] : []);
+  const authenticated = hasGitHubAuthConfigured(env);
+  let restAdmission: Promise<boolean> | undefined;
+  const canReviewEvidence = () => restAdmission ??= authenticated && reserveRequests
+    ? reserveRequests(LICENSE_AUDIT_GITHUB_REQUESTS, limitedFetch) : Promise.resolve(true);
+  const deadline = Date.now() + 20_000;
+  let exhausted = false;
+  const limitedFetch: typeof fetch = (input, init) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || counts.githubRequests >= LICENSE_AUDIT_GITHUB_REQUESTS) {
+      exhausted = true;
+      throw new LicenseBudgetExhausted();
+    }
+    counts.githubRequests++;
+    const timeout = AbortSignal.timeout(Math.min(5000, remaining));
+    return fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+  };
+  const options = { ...getGitHubRequestAuthFromEnv(env), fetch: limitedFetch, maxRetries: 0,
+    graphqlFallback: 'off' as const, userAgent: 'SkillsCat-License-Audit' };
+  const heads = authenticated && repositories.length ? await graphqlBatchRepoMetadata(repositories, {
+    onUnavailable: observeRepositoryAvailability(env.DB, limitedFetch),
+    ...options, includeExtendedMetadata: false, includePublicHead: true, continueOnChunkError: true,
+  }) : null;
+  // Process each repository contiguously so large Git trees from the previous
+  // repository can be collected before fetching the next one.
+  const grouped = new Map<string, AuditRow[]>();
+  for (const row of candidates) {
+    const key = (row.repo_owner + '/' + row.repo_name).toLowerCase();
+    const rows = grouped.get(key);
+    if (rows) rows.push(row);
+    else grouped.set(key, [row]);
+  }
+  let repository: string | undefined;
+  let reader: GithubLicenseReader | undefined;
+  let publicReader: PublicGitHubRepositoryReader | undefined;
+  const writes: D1PreparedStatement[] = [];
+  const outcomes: Array<{ index: number; status: LicenseAssessment['status']; changed: boolean; renewal: boolean }> = [];
+  for (const row of [...grouped.values()].flat()) {
+    let license: LicenseAssessment;
+    let head: string | null = null;
+    try {
+      if (row.source_type === 'upload') {
+        license = await auditUpload(env.R2, row);
+      } else {
+        const key = ((row.repo_owner ?? '') + '/' + (row.repo_name ?? '')).toLowerCase();
+        const meta = heads?.get(row.id);
+        if (!row.repo_owner || !row.repo_name) {
+          repository = undefined;
+          reader = undefined;
+          publicReader = undefined;
+        } else if (key !== repository) {
+          repository = key;
+          reader = new GithubLicenseReader(row.repo_owner, row.repo_name, options);
+          publicReader = authenticated ? undefined : new PublicGitHubRepositoryReader(row.repo_owner, row.repo_name, { cache: false, fetch: limitedFetch });
+        }
+        const publicRepo = await publicReader?.getMetadata();
+        head = publicRepo?.headSha ?? meta?.defaultBranchRef?.target?.oid ?? null;
+        const canonicalName = publicRepo ? publicRepo.ownerLogin + '/' + publicRepo.name : meta?.nameWithOwner;
+        if (!meta && !publicRepo) {
+          // Never revoke an already-granted skill on a transient GitHub failure
+          // or unconfirmed missing lookup; defer to avoid head-of-line starvation.
+          if (row.license_status === 'redistributable') {
+            counts.deferred++;
+            writes.push(env.DB.prepare(`
+              UPDATE skills SET license_next_check_at = ?
+              WHERE id = ? AND license_status = 'redistributable' AND license_next_check_at = ? AND github_hidden_visibility IS NULL
+            `).bind(now + 3_600_000, row.id, row.license_next_check_at));
+            continue;
+          }
+          license = { status: 'pending', label: null, source: 'github_unavailable' };
+        } else if (!reader || !row.repo_owner || !row.repo_name || (!publicRepo && meta?.visibility !== 'PUBLIC')
+          || canonicalName?.toLowerCase() !== key) {
+          license = unknownLicense('source_unavailable');
+          head = null;
+        } else if (!head || !row.commit_sha) {
+          license = unknownLicense('missing_revision');
+        } else if (row.license_status !== 'pending' && head === row.license_checked_head && row.commit_sha === row.license_checked_commit) {
+          // Both proofs are immutable. Renew only the schedule, avoiding writes to
+          // every partial discovery index that references license_status.
+          outcomes.push({ index: writes.length, status: row.license_status, changed: false, renewal: true });
+          writes.push(env.DB.prepare(`
+            UPDATE skills SET license_checked_at = ?, license_next_check_at = ?
+            WHERE id = ? AND commit_sha = ? AND license_checked_head = ? AND license_checked_commit = commit_sha
+              AND license_checked_at IS ? AND license_next_check_at = ? AND license_status = ?
+          `).bind(now, nextLicenseCheck({ status: row.license_status, label: null, source: '' }, 'github', now),
+            row.id, row.commit_sha, head, row.license_checked_at, row.license_next_check_at, row.license_status));
+          continue;
+        } else {
+          if (counts.githubRequests >= LICENSE_AUDIT_GITHUB_REQUESTS || !await canReviewEvidence()) throw new LicenseBudgetExhausted();
+          let reviewedRevision = head;
+          license = await reader.review(head, row.skill_path || '');
+          const root = await reader.observeCurrentRoot(env.DB, head, now, row.license_status === 'redistributable' ? row.license_source : null);
+          counts.repositoryWithdrawals += root.withdrawn;
+          if (root.coversPreviousGrant && row.license_status === 'redistributable') continue;
+          const provenIndexedGrant = row.license_status === 'redistributable' && row.license_checked_commit === row.commit_sha;
+          if (license.status === 'redistributable' && head !== row.commit_sha && !provenIndexedGrant) {
+            reviewedRevision = row.commit_sha;
+            license = await reader.review(row.commit_sha, row.skill_path || '');
+          }
+          license = { ...license, source: reviewedRevision + ':' + license.source };
+        }
+      }
+    } catch (error) {
+      if (error instanceof LicenseBudgetExhausted || exhausted) {
+        counts.deferred++;
+        // Hold a previously granted skill if we actually saw a different head.
+        // Untouched legacy rows retain their place for the next time slice.
+        if (row.license_status !== 'redistributable' || !head || head === row.license_checked_head) continue;
+      } else {
+        console.warn('License audit deferred for', row.id, error);
+        // If no upstream head change was observed, keep an existing grant intact
+        // and retry in an hour instead of revoking and busting sitewide caches.
+        if (row.license_status === 'redistributable' && (!head || head === row.license_checked_head)) {
+          counts.deferred++;
+          writes.push(env.DB.prepare(`
+            UPDATE skills SET license_next_check_at = ?
+            WHERE id = ? AND license_status = 'redistributable' AND license_next_check_at = ?
+          `).bind(now + 3_600_000, row.id, row.license_next_check_at));
+          continue;
+        }
+      }
+      license = { status: 'pending', label: null, source: 'evidence_unavailable' };
+    }
+    const grant = license.status === 'redistributable' && row.source_type === 'github';
+    const expected = {
+      sql: `source_type = ? AND slug = ? AND repo_owner IS ? AND repo_name IS ? AND skill_path IS ?
+        AND commit_sha IS ? AND content_hash IS ? AND last_commit_at IS ?
+        AND license_checked_at IS ? AND license_next_check_at = ? ${grant ? 'AND ' + GITHUB_LICENSE_GRANT_SQL : ''}`,
+      values: [row.source_type, row.slug, row.repo_owner, row.repo_name, row.skill_path, row.commit_sha,
+        row.content_hash, row.last_commit_at, row.license_checked_at, row.license_next_check_at,
+        ...(grant ? [(row.repo_owner + '/' + row.repo_name).toLowerCase(), head] : [])],
+    };
+    const update = env.DB.prepare(`
+      UPDATE skills SET license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = ?,
+        license_checked_head = ?, license_checked_commit = ?
+      WHERE id = ? AND ${expected.sql}
+    `).bind(license.status, license.label, license.source, now, nextLicenseCheck(license, row.source_type, now),
+      head, head ? row.commit_sha : null, row.id, ...expected.values);
+    const changed = (row.license_status === 'redistributable') !== (license.status === 'redistributable');
+    if (changed) writes.push(...licenseChangeStatements(env.DB, row.id, license.status, expected));
+    outcomes.push({ index: writes.length, status: license.status, changed, renewal: false });
+    writes.push(update);
+  }
+  // At most three statements per selected skill. Other isolates see all ordinary
+  // withdrawals at one commit, even when several unrelated sources changed.
+  if (writes.length) {
+    const results = await env.DB.batch(writes);
+    for (const outcome of outcomes) {
+      if (!results[outcome.index].meta.changes) continue;
+      counts.reviewed++;
+      counts[outcome.status]++;
+      if (outcome.renewal) counts.unchanged++;
+      if (outcome.changed) counts.eligibilityChanges++;
+    }
+  }
+  return counts;
+}

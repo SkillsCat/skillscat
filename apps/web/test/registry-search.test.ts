@@ -51,7 +51,9 @@ function createRegistrySearchDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
 
   sqlite.exec(`
+    CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL,
@@ -65,7 +67,8 @@ function createRegistrySearchDb(): DatabaseSync {
       updated_at INTEGER,
       visibility TEXT NOT NULL,
       owner_id TEXT,
-      org_id TEXT
+      org_id TEXT,
+      github_hidden_visibility TEXT
     );
 
     CREATE TABLE authors (

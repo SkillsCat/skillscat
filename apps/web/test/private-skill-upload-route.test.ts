@@ -29,6 +29,8 @@ vi.mock('../src/lib/server/skill/dedup', async (importOriginal) => {
 
 vi.mock('../src/lib/server/cache', () => ({
   invalidateCache: mocks.invalidateCache,
+  putCachedText: vi.fn().mockResolvedValue(undefined),
+  peekCachedText: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('../src/lib/server/cache/categories', () => ({
@@ -339,7 +341,19 @@ describe('private skill upload', () => {
 
     expect(response.status).toBe(200);
     expect(insertedSkills[0][4]).toBe('public');
+    expect(insertedSkills[0].slice(-4, -1)).toEqual(['unknown', null, 'SKILL.md']);
     expect(mocks.invalidateCache).toHaveBeenCalled();
+  });
+
+  it('persists an explicit license independently of upload visibility', async () => {
+    const { db, insertedSkills } = createUploadDb({ org: { id: 'org-1', slug: 'acme', github_org_id: 123, verified_at: 1 } });
+    const { POST } = await import('../src/routes/api/skills/upload/+server');
+    const response = await POST({
+      locals: {}, platform: { env: { DB: db, R2: createR2() } },
+      request: uploadRequest('---\nname: Private terms\nlicense: Proprietary\n---\n# Instructions\n\nA shared skill.', { visibility: 'public' }),
+    } as never);
+    expect(response.status).toBe(200);
+    expect(insertedSkills[0].slice(-4, -1)).toEqual(['restricted', 'Proprietary', 'SKILL.md']);
   });
 
   it('rolls back the skill when hash metadata storage fails', async () => {

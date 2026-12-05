@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0 }));
+
 vi.mock('$lib/server/skill/quality-discovery', () => ({
   filterQualityEligibleSkills: vi.fn(async (_db: unknown, rows: unknown[]) => rows),
 }));

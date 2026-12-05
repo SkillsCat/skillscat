@@ -1,6 +1,6 @@
 import { getSitemapXmlCacheKey, SITEMAP_CACHE_PREFIX, SITEMAP_CACHE_VERSION } from '$lib/server/cache/keys';
 import { catalanArticles } from '$lib/content/catalan-blog';
-import { seoFreshnessSql } from './freshness';
+import { firstPublishedSql, seoFreshnessSql } from './freshness';
 import { localizeHref, isLocalizedPublicPath, getPathLocale } from '$lib/seo/locale-path';
 import { sanitizeSummary, SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
 import { CATEGORIES } from '$lib/constants/categories';
@@ -27,7 +27,7 @@ export const SITEMAP_INDEX_CACHE_TTL = 86400;
 export const SITEMAP_DYNAMIC_CACHE_TTL = 86400;
 export const SITEMAP_RECENT_CACHE_TTL = 900;
 export const SITEMAP_CORE_CACHE_TTL = 86400;
-export const SITEMAP_CORE_CACHE_KEY = getSitemapXmlCacheKey('core');
+export const SITEMAP_CORE_CACHE_KEY = getSitemapXmlCacheKey('core:licensed-v1');
 export const DEFAULT_SITEMAP_REFRESH_MIN_INTERVAL_SECONDS = 3600;
 export const SITEMAP_HOT_CACHE_TTL_BUFFER_SECONDS = 300;
 export const SITEMAP_FULL_SNAPSHOT_MAX_AGE_SECONDS = 26 * 60 * 60;
@@ -358,9 +358,11 @@ export async function getExpandedCoreSitemapPages(
   const publicSkillsRow = await db.prepare(`
     WITH bounded_skills AS (
       SELECT ${buildSkillFreshnessExpr()} AS freshness_ts
-      FROM skills s INDEXED BY skills_public_seo_freshness_idx
-      WHERE ${buildSeoIndexableSkillWhere('s')}
-      ORDER BY freshness_ts DESC
+      FROM skills s INDEXED BY skills_licensed_recent_idx
+      WHERE s.visibility = 'public'
+        AND s.license_status = 'redistributable'
+        AND s.quality_status = 'eligible'
+      ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
       LIMIT ?
     )
     SELECT COUNT(*) AS count, MAX(freshness_ts) AS max_ts
@@ -409,7 +411,7 @@ export async function getExpandedCoreSitemapPages(
       public_skill_count AS count,
       max_freshness_ts AS max_ts
     FROM category_public_stats
-    WHERE category_slug IN (${categoryPlaceholders})
+    WHERE license_reviewed = 1 AND category_slug IN (${categoryPlaceholders})
   `)
     .bind(...categorySlugs)
     .all<CategoryCountRow>();
@@ -421,7 +423,7 @@ export async function getExpandedCoreSitemapPages(
       cps.max_freshness_ts AS max_ts
     FROM categories c INDEXED BY categories_ai_suggested_skill_count_idx
     JOIN category_public_stats cps
-      ON cps.category_slug = c.slug
+      ON cps.category_slug = c.slug AND cps.license_reviewed = 1
     WHERE c.type = 'ai-suggested'
       AND c.skill_count > 0
       AND c.skill_count >= ?

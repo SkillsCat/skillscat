@@ -51,7 +51,7 @@ export async function checkSkillAccess(
       owner_id as ownerId,
       org_id as orgId
     FROM skills
-    WHERE id = ?
+    WHERE id = ? AND github_hidden_visibility IS NULL
   `)
     .bind(skillId)
     .first<SkillAccessInfo>();
@@ -152,7 +152,7 @@ export async function canWriteSkill(
 ): Promise<boolean> {
   const principal = normalizePrincipal(principalInput);
   const skill = await db.prepare(`
-    SELECT owner_id, org_id FROM skills WHERE id = ?
+    SELECT owner_id, org_id FROM skills WHERE id = ? AND github_hidden_visibility IS NULL
   `)
     .bind(skillId)
     .first<{ owner_id: string | null; org_id: string | null }>();

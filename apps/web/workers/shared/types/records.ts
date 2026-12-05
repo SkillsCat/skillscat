@@ -2,6 +2,11 @@ export type SkillTier = 'hot' | 'warm' | 'cool' | 'cold' | 'archived';
 export type ClassificationMethod = 'ai' | 'keyword' | 'direct';
 
 export interface SkillRecord {
+  license_status?: string | null;
+  license_label?: string | null;
+  license_checked_at?: number | null;
+  license_checked_head?: string | null;
+  license_next_check_at?: number | null;
   id: string;
   name: string;
   slug: string;

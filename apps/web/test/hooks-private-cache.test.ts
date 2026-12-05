@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0,
+  discoveryCdnCacheControl: () => 'public, s-maxage=30, must-revalidate' }));
+
 const mocks = vi.hoisted(() => ({
   createAuth: vi.fn(),
   getCurrentSkillVisibility: vi.fn(),
@@ -99,7 +102,7 @@ describe('skill HTML cache visibility hint', () => {
     mocks.peekCachedText.mockResolvedValue('public');
     mocks.peekCachedResponse.mockResolvedValue(new Response('<html>existing public</html>', {
       headers: {
-        'X-Skillscat-Html-Build': 'test-build',
+        'X-Skillscat-Html-Build': 'test-build:license:0',
         'X-Skillscat-Html-Refresh-After': String(Date.now() - 1000),
         'X-Skillscat-Html-Expires': String(Date.now() + 20_000),
       },
@@ -132,7 +135,7 @@ describe('skill HTML cache visibility hint', () => {
     expect(await response.text()).toContain('current assets');
     expect(resolve).toHaveBeenCalledOnce();
     const stored = mocks.putCachedResponse.mock.calls[0][1] as Response;
-    expect(stored.headers.get('X-Skillscat-Html-Build')).toBe('test-build');
+    expect(stored.headers.get('X-Skillscat-Html-Build')).toBe('test-build:license:0');
   });
 
   it('serves cached public HTML without touching D1 when the hint says public', async () => {
@@ -142,7 +145,7 @@ describe('skill HTML cache visibility hint', () => {
     });
     const link = '</_app/entry.js>; rel="modulepreload"';
     mocks.peekCachedResponse.mockImplementation(async () => new Response('<html>cached public content</html>', {
-      headers: { 'X-Skillscat-Html-Build': 'test-build', Link: link, 'Cache-Control': 'public, max-age=300' },
+      headers: { 'X-Skillscat-Html-Build': 'test-build:license:0', Link: link, 'Cache-Control': 'public, max-age=300' },
     }));
     const { handle } = await import('../src/hooks.server');
     const resolve = privateResolve();
@@ -166,7 +169,7 @@ describe('skill HTML cache visibility hint', () => {
       if (key.includes('page:skill:public')) return '1';
       return null;
     });
-    mocks.peekCachedResponse.mockImplementation(async () => new Response('<html>cached public content</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build' } }));
+    mocks.peekCachedResponse.mockImplementation(async () => new Response('<html>cached public content</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } }));
     const { handle } = await import('../src/hooks.server');
     const resolve = privateResolve();
 
@@ -261,7 +264,7 @@ describe('skill HTML cache visibility hint', () => {
 
   it.each(['private', 'unlisted', null])('rejects an otherwise valid cached page after visibility changes to %s', async (visibility) => {
     mocks.peekCachedResponse.mockResolvedValue(new Response('old public content', {
-      headers: { 'X-Skillscat-Html-Build': 'test-build' },
+      headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' },
     }));
     mocks.getCurrentSkillVisibility.mockResolvedValue(visibility);
     const { handle } = await import('../src/hooks.server');

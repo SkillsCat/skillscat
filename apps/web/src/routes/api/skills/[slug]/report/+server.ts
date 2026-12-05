@@ -129,12 +129,16 @@ export const POST: RequestHandler = async ({ params, platform, locals, request }
     throw error(400, 'Invalid skill slug');
   }
 
-  let payload: { reason?: unknown; details?: unknown };
+  let rawPayload: unknown;
   try {
-    payload = await request.json() as { reason?: unknown; details?: unknown };
+    rawPayload = await request.json();
   } catch {
     throw error(400, 'Invalid JSON body');
   }
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+    throw error(400, 'Invalid JSON body');
+  }
+  const payload = rawPayload as { reason?: unknown; details?: unknown };
 
   const reason = parseReason(payload.reason);
   const details = toOptionalDetails(payload.details);
@@ -142,7 +146,7 @@ export const POST: RequestHandler = async ({ params, platform, locals, request }
   const skill = await db.prepare(`
     SELECT id, stars, visibility
     FROM skills
-    WHERE slug = ?
+    WHERE slug = ? AND github_hidden_visibility IS NULL
     LIMIT 1
   `)
     .bind(slug)
@@ -178,6 +182,7 @@ export const POST: RequestHandler = async ({ params, platform, locals, request }
       success: true,
       reason,
       message: 'Copyright report recorded',
+      supportPath: '/support',
     });
   }
 

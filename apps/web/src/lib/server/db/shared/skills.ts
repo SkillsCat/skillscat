@@ -49,7 +49,7 @@ export async function hydrateCachedSkills(
       a.avatar_url as authorAvatar
     FROM skills s INDEXED BY skills_visibility_id_idx
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       ${requireQuality ? "AND s.quality_status = 'eligible'" : ''}
       AND s.id IN (${placeholders})
   `)

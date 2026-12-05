@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0,
+  discoveryCdnCacheControl: () => 'public, s-maxage=30, must-revalidate' }));
+
 const mocks = vi.hoisted(() => ({
   createAuth: vi.fn(),
   getCurrentSkillVisibility: vi.fn(),
@@ -113,7 +116,7 @@ describe('discovery HTML cache', () => {
     const { createPublicHtmlCacheResponse } = await import('$lib/server/cache/public-ssr');
     const now = vi.spyOn(Date, 'now').mockReturnValue(100_000);
     mocks.peekCachedResponse.mockResolvedValue(createPublicHtmlCacheResponse(
-      new Response('<html>existing</html>', { headers: { 'content-type': 'text/html', Link: '</_app/immutable/start.js>; rel=modulepreload' } }), 'test-build', 300
+      new Response('<html>existing</html>', { headers: { 'content-type': 'text/html', Link: '</_app/immutable/start.js>; rel=modulepreload' } }), 'test-build:license:0', 300
     ));
     now.mockReturnValue(370_000);
     try {
@@ -130,7 +133,7 @@ describe('discovery HTML cache', () => {
       expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
       expect(resolve).not.toHaveBeenCalled();
       expect(mocks.refreshCachedResponse).toHaveBeenCalledWith(
-        'page:discovery:html:v5:trending:en', expect.any(Function), 300, { waitUntil: expect.any(Function) }
+        'page:discovery:html:v6:trending:en', expect.any(Function), 300, { waitUntil: expect.any(Function) }
       );
       const render = mocks.refreshCachedResponse.mock.calls[0][1] as () => Promise<Response>;
       const refreshed = await render();
@@ -245,12 +248,12 @@ describe('discovery HTML cache', () => {
     expect(await response.text()).toContain('current assets');
     expect(resolve).toHaveBeenCalledOnce();
     const stored = mocks.putCachedResponse.mock.calls[0][1] as Response;
-    expect(stored.headers.get('X-Skillscat-Html-Build')).toBe('test-build');
+    expect(stored.headers.get('X-Skillscat-Html-Build')).toBe('test-build:license:0');
   });
 
   it('serves cached discovery HTML without running load or auth', async () => {
     mocks.peekCachedResponse.mockImplementation(async (key: string) =>
-      key === 'page:discovery:html:v5:trending:en' ? new Response('<html>cached trending</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build' } }) : null
+      key === 'page:discovery:html:v6:trending:en' ? new Response('<html>cached trending</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } }) : null
     );
     const { handle } = await import('../src/hooks.server');
     const { waitUntil } = createWaitUntil();
@@ -267,7 +270,7 @@ describe('discovery HTML cache', () => {
     expect(response.headers.get('Content-Language')).toBe('en');
     expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe(
-      'public, max-age=300, stale-while-revalidate=600'
+      'public, s-maxage=30, must-revalidate'
     );
     expect(response.headers.get('Vary')).toBe('Cookie, Host, Accept');
     expect(response.headers.get('set-cookie')).toBeNull();
@@ -291,13 +294,13 @@ describe('discovery HTML cache', () => {
     expect(body).toContain('fresh discovery');
     expect(response.headers.get('X-Cache')).toBe('MISS');
     expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe(
-      'public, max-age=300, stale-while-revalidate=600'
+      'public, s-maxage=30, must-revalidate'
     );
     expect(response.headers.get('Vary')).toBe('Cookie, Host, Accept');
     expect(response.headers.get('set-cookie')).toBeNull();
     expect(waitUntil).toHaveBeenCalled();
     expect(mocks.putCachedResponse).toHaveBeenCalledWith(
-      'page:discovery:html:v5:trending:en',
+      'page:discovery:html:v6:trending:en',
       expect.any(Response),
       300,
       expect.objectContaining({ waitUntil: expect.any(Function) })
@@ -324,20 +327,20 @@ describe('discovery HTML cache', () => {
     expect(response.headers.get('Link')).toContain('rel="service-doc"');
     expect(response.headers.get('Link')).toContain('rel="describedby"');
     expect(mocks.putCachedResponse).toHaveBeenCalledWith(
-      'page:home:html:v5:en',
+      'page:home:html:v6:en',
       expect.any(Response),
       60,
       expect.objectContaining({ waitUntil: expect.any(Function) })
     );
     expect(await mocks.putCachedResponse.mock.calls[0][1].text()).toBe('<html>fresh home</html>');
     expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe(
-      'public, max-age=60, stale-while-revalidate=300'
+      'public, s-maxage=30, must-revalidate'
     );
   });
 
   it('isolates cached HTML per locale', async () => {
     mocks.peekCachedResponse.mockImplementation(async (key: string) =>
-      key === 'page:discovery:html:v5:trending:zh-CN' ? new Response('<html>缓存的发现页</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build' } }) : null
+      key === 'page:discovery:html:v6:trending:zh-CN' ? new Response('<html>缓存的发现页</html>', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } }) : null
     );
     const { handle } = await import('../src/hooks.server');
     const { waitUntil } = createWaitUntil();
@@ -358,7 +361,7 @@ describe('discovery HTML cache', () => {
     expect(response.headers.get('Content-Language')).toBe('zh-CN');
     expect(response.headers.get('X-Cache')).toBe('HIT');
     expect(mocks.peekCachedResponse).toHaveBeenCalledWith(
-      'page:discovery:html:v5:trending:zh-CN',
+      'page:discovery:html:v6:trending:zh-CN',
       expect.anything()
     );
     expect(resolve).not.toHaveBeenCalled();

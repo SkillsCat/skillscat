@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { CATEGORIES, type CategoryWithCount } from '$lib/constants/categories';
@@ -19,7 +20,7 @@ interface CategoriesResponse {
   dynamicCategories: DynamicCategory[];
 }
 
-export const GET: RequestHandler = async ({ platform }) => {
+export const GET: RequestHandler = async ({ platform, request }) => {
   try {
     const db = platform?.env?.DB;
     const env = {
@@ -40,7 +41,7 @@ export const GET: RequestHandler = async ({ platform }) => {
 
         return { categories, dynamicCategories };
       },
-      3600
+      3600, { revision: await getLicenseDiscoveryRevision(db, request), waitUntil: platform?.context?.waitUntil?.bind(platform.context) }
     );
 
     return json({
@@ -48,7 +49,7 @@ export const GET: RequestHandler = async ({ platform }) => {
       data
     } satisfies ApiResponse<CategoriesResponse>, {
       headers: {
-        'Cache-Control': 'public, max-age=3600, stale-while-revalidate=21600',
+        'Cache-Control': 'private, no-cache',
         'X-Cache': hit ? 'HIT' : 'MISS'
       }
     });

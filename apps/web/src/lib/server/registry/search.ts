@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getCached, invalidateCache } from '$lib/server/cache';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { normalizeSearchText } from '$lib/server/ranking/search-precompute';
@@ -8,7 +9,7 @@ import { schedulePublicSkillVisibilityRecheck } from '$lib/server/skill/visibili
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const REGISTRY_SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const REGISTRY_SEARCH_CACHE_VERSION = 'v2';
+const REGISTRY_SEARCH_CACHE_VERSION = 'v3';
 const MAX_SHARED_CACHE_OFFSET = 80;
 const MAX_QUERY_LENGTH = 120;
 const MAX_CATEGORY_LENGTH = 64;
@@ -261,7 +262,7 @@ export async function resolveRegistrySearch(
       cacheKey,
       async () => fetchSearchResults(db, { ...input, limit: cacheLimit }, { userId: null, orgId: null, now: Date.now() }),
       REGISTRY_SEARCH_CACHE_TTL_SECONDS,
-      { waitUntil }
+      { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
     );
     const data = cached.data;
     const cacheStatus: ResolvedRegistrySearch['cacheStatus'] = cached.hit ? 'HIT' : 'MISS';
@@ -306,13 +307,13 @@ function buildVisibilityFilter(
 ): { sql: string; params: Array<string | number> } {
   if (!access.userId && !access.orgId) {
     return {
-      sql: `${tableAlias}.visibility = 'public'`,
+      sql: `${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status = 'redistributable'`,
       params: []
     };
   }
 
   const params: Array<string | number> = [];
-  const privatePredicates: string[] = [`${tableAlias}.visibility = 'public'`];
+  const privatePredicates: string[] = [`${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status = 'redistributable'`];
 
   if (access.userId) {
     privatePredicates.push(`(${tableAlias}.owner_id = ? AND ${tableAlias}.org_id IS NULL)`);
@@ -350,7 +351,7 @@ function buildVisibilityFilter(
   }
 
   return {
-    sql: `(${privatePredicates.join('\n      OR ')})`,
+    sql: `(${tableAlias}.github_hidden_visibility IS NULL AND (${privatePredicates.join('\n      OR ')}))`,
     params,
   };
 }
@@ -518,9 +519,9 @@ async function fetchSearchTermResults(
       a.avatar_url as authorAvatar
     FROM skills s
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.id IN (${idPlaceholders})
+    WHERE s.id IN (SELECT value FROM json_each(?)) AND ${visibilityFilter.sql}
   `)
-    .bind(...pageIds)
+    .bind(JSON.stringify(pageIds), ...visibilityFilter.params)
     .all<{
       id: string;
       name: string;
@@ -668,9 +669,9 @@ async function fetchSimpleSearchResults(
       a.avatar_url as authorAvatar
     FROM skills s
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.id IN (${idPlaceholders})
+    WHERE s.id IN (SELECT value FROM json_each(?)) AND ${visibilityFilter.sql}
   `)
-    .bind(...pageIds)
+    .bind(JSON.stringify(pageIds), ...visibilityFilter.params)
     .all<{
       id: string;
       name: string;

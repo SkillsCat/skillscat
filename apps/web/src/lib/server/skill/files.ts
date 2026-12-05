@@ -2,6 +2,7 @@ import { error } from '@sveltejs/kit';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
 import { getCached } from '$lib/server/cache';
+import { fetchRawGitHubText } from '$lib/server/github-client/raw-file';
 import { getBlob, getCommitByRef, getRepo, getTreeRecursive } from '$lib/server/github-client/rest';
 import {
   buildGithubSkillR2Prefix,
@@ -130,6 +131,8 @@ async function getLatestCommitSha(
       const repoRes = await getRepo(owner, repo, {
         token: githubToken,
         rateLimitKV: githubRateLimitKV,
+        rateLimitWritePolicy: 'rate_limit_only',
+        publicCatalog: true,
         userAgent: 'SkillsCat/1.0',
       });
       if (!repoRes.ok) {
@@ -142,6 +145,8 @@ async function getLatestCommitSha(
       const commitRes = await getCommitByRef(owner, repo, branch, {
         token: githubToken,
         rateLimitKV: githubRateLimitKV,
+        rateLimitWritePolicy: 'rate_limit_only',
+        publicCatalog: true,
         userAgent: 'SkillsCat/1.0',
       });
       if (!commitRes.ok) return null;
@@ -158,14 +163,16 @@ async function getLatestCommitSha(
 async function fetchGitHubFiles(
   owner: string,
   repo: string,
-  branch: string,
+  ref: string,
   skillPath: string | null,
   githubToken?: string,
   githubRateLimitKV?: KVNamespace
 ): Promise<SkillFile[]> {
-  const treeRes = await getTreeRecursive(owner, repo, branch, {
+  const treeRes = await getTreeRecursive(owner, repo, ref, {
     token: githubToken,
     rateLimitKV: githubRateLimitKV,
+    rateLimitWritePolicy: 'rate_limit_only',
+    publicCatalog: true,
     userAgent: 'SkillsCat/1.0',
   });
   if (!treeRes.ok) throw new Error(`Failed to fetch tree: ${treeRes.status}`);
@@ -186,9 +193,22 @@ async function fetchGitHubFiles(
     if (item.size && item.size > 512 * 1024) continue;
     if (!isTextFile(relativePath)) continue;
 
+    const rawContent = await fetchRawGitHubText(owner, repo, ref, item.path, {
+      maxBytes: 512 * 1024,
+      expectedBlobSha: item.sha,
+      userAgent: 'SkillsCat/1.0',
+    });
+    if (rawContent !== null) {
+      files.push({ path: relativePath, content: rawContent });
+      fileCount++;
+      continue;
+    }
+
     const blobRes = await getBlob(owner, repo, item.sha, {
       token: githubToken,
       rateLimitKV: githubRateLimitKV,
+      rateLimitWritePolicy: 'rate_limit_only',
+      publicCatalog: true,
       userAgent: 'SkillsCat/1.0',
     });
     if (!blobRes.ok) continue;
@@ -275,7 +295,7 @@ async function fetchSkillInfo(db: D1Database, slug: string): Promise<SkillInfo |
   return db.prepare(`
     SELECT id, name, slug, source_type, repo_owner, repo_name, skill_path, readme, visibility,
            file_structure
-    FROM skills WHERE slug = ?
+    FROM skills WHERE slug = ? AND github_hidden_visibility IS NULL
   `).bind(slug).first<SkillInfo>();
 }
 
@@ -353,7 +373,7 @@ async function buildSkillFilesData(
           const githubFiles = await fetchGitHubFiles(
             skill.repo_owner,
             skill.repo_name,
-            latestCommit.branch,
+            latestCommit.sha || latestCommit.branch,
             skill.skill_path,
             githubToken,
             githubRateLimitKV

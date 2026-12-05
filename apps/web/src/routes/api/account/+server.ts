@@ -92,6 +92,7 @@ async function loadPersonalSkills(
     FROM skills
     WHERE owner_id = ?
       AND org_id IS NULL
+      AND github_hidden_visibility IS NULL
   `)
     .bind(userId)
     .all<AccountSkillRow>();
@@ -120,6 +121,7 @@ async function loadOrganizationSkillsByOrg(
       org_id
     FROM skills
     WHERE org_id IN (${placeholders})
+      AND github_hidden_visibility IS NULL
   `)
     .bind(...orgIds)
     .all<AccountSkillRow>();
@@ -192,9 +194,9 @@ export const DELETE: RequestHandler = async ({ locals, platform }) => {
       UPDATE authors SET user_id = NULL WHERE user_id = ?
     `).bind(userId).run();
 
-    // Orphan public skills
+    // Orphan public skills and any GitHub skills already queued for upstream removal
     await db.prepare(`
-      UPDATE skills SET owner_id = NULL WHERE owner_id = ? AND org_id IS NULL AND visibility = 'public'
+      UPDATE skills SET owner_id = NULL WHERE owner_id = ? AND org_id IS NULL AND (visibility = 'public' OR github_hidden_visibility IS NOT NULL)
     `).bind(userId).run();
 
     for (const skill of personalSkills) {
@@ -260,13 +262,12 @@ export const DELETE: RequestHandler = async ({ locals, platform }) => {
             });
           }
 
-          // Once the organization is removed, its surviving public skills
-          // become ownerless records. Historical uploaders must not regain
-          // personal control through ON DELETE SET NULL on skills.org_id.
+          // Once the organization is removed, its surviving public skills (and any
+          // hidden GitHub rows awaiting upstream cleanup) become ownerless records.
           await db.prepare(`
             UPDATE skills
             SET owner_id = NULL
-            WHERE org_id = ? AND visibility = 'public'
+            WHERE org_id = ? AND (visibility = 'public' OR github_hidden_visibility IS NOT NULL)
           `).bind(org.id).run();
 
           // Delete org members first (explicit), then org.

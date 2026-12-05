@@ -20,6 +20,8 @@ async function getGitHubNamespace(
     const response = await getUserByLogin(name, {
       token: githubToken,
       rateLimitKV: githubRateLimitKV,
+      rateLimitWritePolicy: 'rate_limit_only',
+      publicCatalog: true,
       userAgent: 'SkillsCat/1.0',
     });
     if (!response.ok) {
@@ -111,7 +113,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
 
   // Existing GitHub namespaces are reserved. A matching organization can be
   // claimed only by an active GitHub admin and is verified during creation.
-  const githubToken = getGitHubRequestAuthFromEnv(platform?.env).token as string | undefined;
+  const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
   if (githubToken) {
     const githubNamespace = await getGitHubNamespace(
       slug,

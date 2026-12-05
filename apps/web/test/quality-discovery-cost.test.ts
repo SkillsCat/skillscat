@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { filterQualityEligibleSkills } from '../src/lib/server/skill/quality-discovery';
 import { createMigratedDb } from './helpers/migrated-db';
 
@@ -13,14 +13,15 @@ function fixture(count: number) {
     WITH RECURSIVE numbers(n) AS (
       SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ${count}
     )
-    INSERT INTO skills(id, name, slug, visibility, quality_status)
-    SELECT 'skill-' || n, 'Skill ' || n, 'owner/skill-' || n, 'public', 'eligible'
+    INSERT INTO skills(id, name, slug, visibility, quality_status, license_status)
+    SELECT 'skill-' || n, 'Skill ' || n, 'owner/skill-' || n, 'public', 'eligible', 'redistributable'
     FROM numbers;
   `);
   return context;
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   databases.splice(0).forEach(({ sqlite }) => sqlite.close());
 });
 
@@ -54,6 +55,24 @@ describe('recommendation quality lookup read cost', () => {
     expect(await filterQualityEligibleSkills(db, input)).toEqual([input[0], input[2], input[7]]);
     expect(queries).toHaveLength(1);
     expect(JSON.parse(queries[0].params[0] as string)).toHaveLength(7);
+  });
+
+  it('keeps a recommendation cache write alive and reuses one eligibility lookup across requests', async () => {
+    const { db, queries } = fixture(4);
+    const edge = new Map<string, Response>();
+    vi.stubGlobal('caches', { default: {
+      match: async (request: Request) => edge.get(request.url)?.clone(),
+      put: async (request: Request, value: Response) => { edge.set(request.url, value.clone()); },
+    } });
+    const pending: Promise<unknown>[] = [];
+    const waitUntil = (work: Promise<unknown>) => { pending.push(work); };
+    const cards = [{ id: 'skill-1' }, { id: 'skill-3' }];
+    expect(await filterQualityEligibleSkills(db, cards, waitUntil)).toEqual(cards);
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+    for (let i = 0; i < 10; i++) expect(await filterQualityEligibleSkills(db, cards, waitUntil)).toEqual(cards);
+    expect(queries.filter(query => query.sql.includes('SELECT id, stars, forks'))).toHaveLength(1);
+    expect(queries.filter(query => query.sql.includes('SELECT revision'))).toHaveLength(1);
   });
 
   it('does not query for empty input or serve unchecked cards without a database', async () => {

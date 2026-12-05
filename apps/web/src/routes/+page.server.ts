@@ -1,3 +1,4 @@
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { readHomeSnapshot, storeHomeSnapshot } from '$lib/server/cache/home-snapshot';
 import type { PageServerLoad } from './$types';
 import { getTrendingSkills, getRecentSkills, getTopSkills } from '$lib/server/db/business/lists';
@@ -28,13 +29,14 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
 
   const env = {
     DB: platform?.env?.DB,
+    licenseRevision: await getLicenseDiscoveryRevision(platform?.env?.DB, request),
     R2: platform?.env?.R2,
     CACHE_VERSION: platform?.env?.CACHE_VERSION,
   };
 
   const startedAt = performance.now();
   const waitUntil = platform?.context?.waitUntil?.bind(platform.context);
-  const cacheOptions = { waitUntil, staleWhileRevalidate: 120 };
+  const cacheOptions = { waitUntil, revision: env.licenseRevision, staleWhileRevalidate: 120 };
   let snapshot: ReturnType<typeof readHomeSnapshot> | undefined;
   const readSnapshot = () => snapshot ??= readHomeSnapshot(env);
   const loadCritical = async () => {
@@ -75,7 +77,7 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
   if (r2 && waitUntil && !criticalCached.hit && !recentCached.hit && !topCached.hit) {
     waitUntil((async () => {
       if (await readSnapshot()) return;
-      await storeHomeSnapshot(r2, { ...critical, recent, top, generatedAt: Date.now() }, env.CACHE_VERSION);
+      await storeHomeSnapshot(r2, { ...critical, recent, top, licenseRevision: env.licenseRevision, generatedAt: Date.now() }, env.CACHE_VERSION);
     })().catch((error: unknown) => console.warn('Failed to store home snapshot:', error)));
   }
 

@@ -8,7 +8,7 @@
   import Pagination from '$lib/components/ui/Pagination.svelte';
   import { useI18n } from '$lib/i18n/runtime';
   import { getSettingsCopy } from '$lib/i18n/settings';
-  import type { PageData } from './$types';
+  import GithubIndexSettings from '$lib/components/settings/GithubIndexSettings.svelte';
 
   interface Skill {
     id: string;
@@ -17,15 +17,12 @@
     description: string;
     visibility: 'public' | 'private' | 'unlisted';
     stars: number;
+    sourceType?: string;
   }
 
   const ITEMS_PER_PAGE = 20;
 
-  interface Props {
-    data: PageData;
-  }
-
-  let { data }: Props = $props();
+  let { data, form } = $props();
 
   let skills = $state<Skill[]>([]);
   let allSkills = $state<Skill[]>([]);
@@ -139,7 +136,7 @@
     if (!unpublishTarget) return;
     unpublishLoading = true;
     try {
-      const res = await fetch(`/api/skills/${unpublishTarget.slug}`, { method: 'DELETE' });
+      const res = await fetch(`/api/skills/${encodeURIComponent(unpublishTarget.slug)}`, { method: 'DELETE' });
       if (res.ok) {
         unpublishTarget = null;
         await loadSkills(currentPage);
@@ -167,6 +164,10 @@
     <h1>{copy.orgSkills.title}</h1>
     <p class="description">{copy.orgSkills.description}</p>
   </div>
+
+  {#if data.indexDefault}
+    <GithubIndexSettings indexDefault={data.indexDefault} {form} />
+  {/if}
 
   <!-- CLI Upload Hint -->
   {#if !loading && displaySkills.length === 0 && totalItems === 0}

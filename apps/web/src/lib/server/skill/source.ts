@@ -1,5 +1,6 @@
 import { getCached } from '$lib/server/cache';
 import { getSkillSourceCacheKey } from '$lib/server/cache/keys';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
 import { getCurrentSkillVisibility } from '$lib/server/skill/visibility';
@@ -55,6 +56,7 @@ async function fetchSkillSourceInfo(db: D1Database, slug: string): Promise<Skill
       updated_at
     FROM skills
     WHERE slug = ?
+      AND github_hidden_visibility IS NULL
     LIMIT 1
   `)
     .bind(slug)
@@ -114,7 +116,7 @@ export async function resolveSkillSourceInfo(
           return row;
         },
         PUBLIC_SKILL_SOURCE_CACHE_TTL_SECONDS,
-        { waitUntil }
+        { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
       );
 
       skill = cached.data;

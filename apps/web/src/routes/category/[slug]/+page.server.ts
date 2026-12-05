@@ -41,7 +41,7 @@ export const load: PageServerLoad = async ({ params, url, platform, setHeaders, 
     throw error(404, 'Page not found');
   }
   const { data } = await resolvePublicSkillDataCache({
-    db: env.DB,
+    db: env.DB, request,
     cacheKey: getCategoryPageCacheKey(params.slug, page),
     load: async () => {
       let category: Category | null = getCategoryBySlug(params.slug) || null;

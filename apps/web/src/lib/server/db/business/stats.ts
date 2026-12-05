@@ -28,10 +28,6 @@ interface CategoryPublicStatsColumnSupport {
   topRankedSkillIdsJson: boolean;
 }
 
-interface CategoryStatsCompletenessRow {
-  count: number;
-}
-
 export interface DynamicCategoryStat {
   slug: string;
   name: string;
@@ -45,13 +41,14 @@ export interface PublicStats {
 }
 
 interface PublicStatsCachePayload {
+  licenseRevision?: number;
   data?: PublicStats;
   generatedAt?: number;
 }
 
-let pendingPredefinedCategoryStatsSync: Promise<void> | null = null;
+const pendingPredefinedCategoryStatsSync = new WeakMap<D1Database, Promise<void>>();
 const CATEGORY_PUBLIC_TOP_SKILL_IDS_LIMIT = 96;
-const PUBLIC_STATS_CACHE_KEY = 'stats/public';
+const PUBLIC_STATS_CACHE_KEY = 'stats/licensed-public-v1';
 // This is the homepage's display count. The trending cron refreshes it hourly.
 const PUBLIC_STATS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
 const categoryPublicStatsColumnSupportCache = new WeakMap<object, CategoryPublicStatsColumnSupport>();
@@ -74,7 +71,7 @@ async function readStoredCategoryStats(
   const result = await db.prepare(`
     SELECT category_slug, public_skill_count AS count
     FROM category_public_stats
-    WHERE category_slug IN (${placeholders})
+    WHERE license_reviewed = 1 AND category_slug IN (${placeholders})
   `)
     .bind(...categorySlugs)
     .all<CategoryCountRow>();
@@ -99,7 +96,7 @@ async function loadCategoryAggregates(
     FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
     JOIN skills s
       ON s.id = sc.skill_id
-     AND s.visibility = 'public'
+     AND s.visibility = 'public' AND s.license_status = 'redistributable'
     WHERE sc.category_slug IN (${placeholders})
     GROUP BY sc.category_slug
   `)
@@ -128,8 +125,8 @@ async function loadTopSkillIdsForCategory(
   if (categorySkillCount >= GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS) {
     const result = await db.prepare(`
       SELECT s.id as skillId
-      FROM skills s INDEXED BY skills_public_trending_id_idx
-      WHERE s.visibility = 'public'
+      FROM skills s INDEXED BY skills_licensed_public_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -153,7 +150,7 @@ async function loadTopSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public'
+      AND s.visibility = 'public' AND s.license_status = 'redistributable'
     ORDER BY s.trending_score DESC
     LIMIT ?
   `)
@@ -176,8 +173,8 @@ async function loadTopRankedSkillIdsForCategory(
   if (categorySkillCount >= GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS) {
     const result = await db.prepare(`
       SELECT s.id as skillId
-      FROM skills s INDEXED BY skills_public_category_rank_idx
-      WHERE s.visibility = 'public'
+      FROM skills s INDEXED BY skills_licensed_category_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -207,7 +204,7 @@ async function loadTopRankedSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public'
+      AND s.visibility = 'public' AND s.license_status = 'redistributable'
     ORDER BY CASE
       WHEN s.classification_method = 'direct' THEN 0
       WHEN s.classification_method = 'ai' THEN 1
@@ -282,7 +279,8 @@ function buildCategoryStatsRecordFromAggregates(
 export async function readCachedPublicStats(
   r2: R2Bucket | undefined,
   cacheVersion?: string,
-  maxAgeMs: number = PUBLIC_STATS_CACHE_MAX_AGE_MS
+  maxAgeMs: number = PUBLIC_STATS_CACHE_MAX_AGE_MS,
+  licenseRevision?: number
 ): Promise<PublicStats | null> {
   if (!r2) return null;
 
@@ -296,6 +294,7 @@ export async function readCachedPublicStats(
 
       const text = await object.text();
       const parsed = JSON.parse(text) as PublicStatsCachePayload;
+      if (licenseRevision !== undefined && parsed.licenseRevision !== licenseRevision) continue;
       const totalSkills = Number(parsed.data?.totalSkills);
       const generatedAt = Number(parsed.generatedAt);
 
@@ -324,11 +323,12 @@ export async function writeCachedPublicStats(
   r2: R2Bucket | undefined,
   stats: PublicStats,
   cacheVersion?: string,
-  generatedAt: number = Date.now()
+  generatedAt: number = Date.now(),
+  licenseRevision?: number
 ): Promise<void> {
   if (!r2) return;
 
-  const payload = JSON.stringify({ data: stats, generatedAt });
+  const payload = JSON.stringify({ data: stats, generatedAt, licenseRevision });
   await Promise.all(
     buildListCacheKeys(PUBLIC_STATS_CACHE_KEY, cacheVersion).map((cacheKey) =>
       r2.put(cacheKey, payload, { httpMetadata: { contentType: 'application/json' } })
@@ -337,7 +337,7 @@ export async function writeCachedPublicStats(
 }
 
 export async function loadPublicStatsLive(db: D1Database): Promise<PublicStats> {
-  const result = await db.prepare("SELECT COUNT(*) as total FROM skills WHERE visibility = 'public'")
+  const result = await db.prepare("SELECT COUNT(*) as total FROM skills INDEXED BY skills_licensed_public_rank_idx WHERE visibility = 'public' AND license_status = 'redistributable'")
     .first<{ total: number }>();
 
   return {
@@ -349,39 +349,31 @@ async function ensurePredefinedCategoryStats(db: D1Database): Promise<void> {
   if (PREDEFINED_CATEGORY_SLUGS.length === 0) return;
 
   const placeholders = PREDEFINED_CATEGORY_SLUGS.map(() => '?').join(',');
-  const result = await db.prepare(`
-    SELECT COUNT(*) AS count
-    FROM category_public_stats
-    WHERE category_slug IN (${placeholders})
-  `)
-    .bind(...PREDEFINED_CATEGORY_SLUGS)
-    .first<CategoryStatsCompletenessRow>();
-
-  if ((Number(result?.count) || 0) >= PREDEFINED_CATEGORY_SLUGS.length) {
-    return;
+  const { results } = await db.prepare(`
+    SELECT category_slug FROM category_public_stats WHERE license_reviewed = 1 AND category_slug IN (${placeholders})
+  `).bind(...PREDEFINED_CATEGORY_SLUGS).all<{ category_slug: string }>();
+  const present = new Set(results.map(row => row.category_slug));
+  const missing = PREDEFINED_CATEGORY_SLUGS.filter(slug => !present.has(slug));
+  if (!missing.length) return;
+  let pending = pendingPredefinedCategoryStatsSync.get(db);
+  if (!pending) {
+    pending = syncCategoryPublicStats(db, missing).finally(() => pendingPredefinedCategoryStatsSync.delete(db));
+    pendingPredefinedCategoryStatsSync.set(db, pending);
   }
-
-  if (!pendingPredefinedCategoryStatsSync) {
-    pendingPredefinedCategoryStatsSync = syncCategoryPublicStats(db, PREDEFINED_CATEGORY_SLUGS)
-      .finally(() => {
-        pendingPredefinedCategoryStatsSync = null;
-      });
-  }
-
-  await pendingPredefinedCategoryStatsSync;
+  await pending;
 }
 
 /**
  * 获取统计数据
  */
 export async function getStats(env: DbEnv, waitUntil?: (task: Promise<unknown>) => void): Promise<PublicStats> {
-  const cached = await readCachedPublicStats(env.R2, env.CACHE_VERSION);
+  const cached = await readCachedPublicStats(env.R2, env.CACHE_VERSION, PUBLIC_STATS_CACHE_MAX_AGE_MS, env.licenseRevision);
   if (cached) return cached;
 
   if (!env.DB) return { totalSkills: 0 };
 
   const stats = await loadPublicStatsLive(env.DB);
-  const write = writeCachedPublicStats(env.R2, stats, env.CACHE_VERSION)
+  const write = writeCachedPublicStats(env.R2, stats, env.CACHE_VERSION, Date.now(), env.licenseRevision)
     .catch((error) => {
       console.error('Failed to write cached public stats:', error);
     });
@@ -424,7 +416,7 @@ export async function getDynamicCategories(
       cps.public_skill_count AS skillCount
     FROM categories c
     JOIN category_public_stats cps
-      ON cps.category_slug = c.slug
+      ON cps.category_slug = c.slug AND cps.license_reviewed = 1
     WHERE c.type = 'ai-suggested'
       AND cps.public_skill_count >= ?
     ORDER BY cps.public_skill_count DESC, c.slug ASC
@@ -444,6 +436,14 @@ export async function syncCategoryPublicStats(
   const normalizedSlugs = normalizeCategorySlugs(categorySlugs);
   if (normalizedSlugs.length === 0) return;
 
+  // A concurrent eligibility change clears the token, including while an initial
+  // aggregate is being built. Unrelated categories keep their current snapshots.
+  const token = crypto.randomUUID();
+  await db.prepare(`
+    INSERT INTO category_public_stats (category_slug, license_reviewed, license_sync_token)
+    SELECT value, 0, ? FROM json_each(?) WHERE true
+    ON CONFLICT(category_slug) DO UPDATE SET license_sync_token = excluded.license_sync_token
+  `).bind(token, JSON.stringify(normalizedSlugs)).run();
   const aggregateMap = await loadCategoryAggregates(db, normalizedSlugs);
   const columnSupport = await getCategoryPublicStatsColumnSupport(db);
   const includeTopSkillIds = columnSupport.topSkillIdsJson;
@@ -460,69 +460,26 @@ export async function syncCategoryPublicStats(
       ? JSON.stringify(await loadTopRankedSkillIdsForCategory(db, slug, CATEGORY_PUBLIC_TOP_SKILL_IDS_LIMIT, count))
       : JSON.stringify([]);
 
-    if (includeTopSkillIds && includeTopRankedSkillIds) {
-      await db.prepare(`
-        INSERT INTO category_public_stats (
-          category_slug,
-          public_skill_count,
-          top_skill_ids_json,
-          top_ranked_skill_ids_json,
-          max_freshness_ts,
-          updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(category_slug) DO UPDATE SET
-          public_skill_count = excluded.public_skill_count,
-          top_skill_ids_json = excluded.top_skill_ids_json,
-          top_ranked_skill_ids_json = excluded.top_ranked_skill_ids_json,
-          max_freshness_ts = excluded.max_freshness_ts,
-          updated_at = excluded.updated_at
-      `)
-        .bind(slug, count, topSkillIdsJson, topRankedSkillIdsJson, maxTs, now)
-        .run();
-    } else if (includeTopSkillIds) {
-      await db.prepare(`
-        INSERT INTO category_public_stats (category_slug, public_skill_count, top_skill_ids_json, max_freshness_ts, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(category_slug) DO UPDATE SET
-          public_skill_count = excluded.public_skill_count,
-          top_skill_ids_json = excluded.top_skill_ids_json,
-          max_freshness_ts = excluded.max_freshness_ts,
-          updated_at = excluded.updated_at
-      `)
-        .bind(slug, count, topSkillIdsJson, maxTs, now)
-        .run();
-    } else if (includeTopRankedSkillIds) {
-      await db.prepare(`
-        INSERT INTO category_public_stats (category_slug, public_skill_count, top_ranked_skill_ids_json, max_freshness_ts, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(category_slug) DO UPDATE SET
-          public_skill_count = excluded.public_skill_count,
-          top_ranked_skill_ids_json = excluded.top_ranked_skill_ids_json,
-          max_freshness_ts = excluded.max_freshness_ts,
-          updated_at = excluded.updated_at
-      `)
-        .bind(slug, count, topRankedSkillIdsJson, maxTs, now)
-        .run();
-    } else {
-      await db.prepare(`
-        INSERT INTO category_public_stats (category_slug, public_skill_count, max_freshness_ts, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(category_slug) DO UPDATE SET
-          public_skill_count = excluded.public_skill_count,
-          max_freshness_ts = excluded.max_freshness_ts,
-          updated_at = excluded.updated_at
-      `)
-        .bind(slug, count, maxTs, now)
-        .run();
+    const columns = ['public_skill_count', 'max_freshness_ts', 'updated_at'];
+    const values: Array<string | number | null> = [count, maxTs, now];
+    if (includeTopSkillIds) {
+      columns.push('top_skill_ids_json');
+      values.push(topSkillIdsJson);
     }
+    if (includeTopRankedSkillIds) {
+      columns.push('top_ranked_skill_ids_json');
+      values.push(topRankedSkillIdsJson);
+    }
+    await db.prepare(`
+      UPDATE category_public_stats SET license_reviewed = 1, license_sync_token = NULL,
+        ${columns.map(column => column + ' = ?').join(', ')}
+      WHERE category_slug = ? AND license_sync_token = ?
+    `).bind(...values, slug, token).run();
 
     await db.prepare(`
-      UPDATE categories
-      SET skill_count = ?, updated_at = ?
-      WHERE slug = ?
-    `)
-      .bind(count, now, slug)
-      .run();
+      UPDATE categories SET skill_count = ?, updated_at = ? WHERE slug = ?
+        AND EXISTS (SELECT 1 FROM category_public_stats WHERE category_slug = ?
+          AND license_reviewed = 1 AND updated_at = ? AND public_skill_count = ?)
+    `).bind(count, now, slug, slug, now, count).run();
   }
 }

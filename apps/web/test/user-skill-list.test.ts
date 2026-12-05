@@ -45,6 +45,8 @@ function createDatabase(): DatabaseSync {
       slug TEXT NOT NULL,
       description TEXT,
       visibility TEXT NOT NULL,
+      github_hidden_visibility TEXT,
+      source_type TEXT NOT NULL DEFAULT 'github',
       stars INTEGER,
       last_commit_at INTEGER,
       updated_at INTEGER NOT NULL,

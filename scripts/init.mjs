@@ -69,12 +69,13 @@ const CONFIG_FILES = [
 ];
 
 // 需要绑定 STATE_DO 的 worker(限流 + GitHub token 池两个高频场景)。
-// 红线:低频游标/去重类 worker(classification/trending/resurrection 等)不绑定,
-// 保持 KV,避免无意义扩大 DO 依赖面。
+// 红线:仅纯低频游标/去重且不调用 GitHub token 池的 worker(classification/tier-recalc/archive 等)保持 KV。
 const STATE_BINDING_REQUIRED_WORKERS = new Set([
   'preview',
   'github-events',
   'indexing',
+  'trending',
+  'resurrection',
   'security-analysis',
   'virustotal',
 ]);
@@ -148,7 +149,7 @@ const REQUIRED_SECRETS_BY_WORKER = {
 };
 
 const OPTIONAL_SECRETS_BY_WORKER = {
-  preview: ['INDEXNOW_KEY'],
+  preview: ['GITHUB_INTERACTIVE_TOKENS', 'INDEXNOW_KEY', 'ONFIRE_PRODUCT_API_KEY'],
   state: [],
   'github-events': ['X_BEARER_TOKEN'],
   indexing: ['INDEXNOW_KEY'],
@@ -776,6 +777,10 @@ PUBLIC_APP_URL = "https://your-domain.com"
 # protects the deployed app (for example, https://<your-team-name>.cloudflareaccess.com).
 # CLOUDFLARE_ACCESS_ISSUER = "https://<your-team-name>.cloudflareaccess.com"
 CACHE_VERSION = "v2"
+# Optional OnFire customer support portal origin (HTTPS origin only) and embedded support form.
+# ONFIRE_PORTAL_ORIGIN = "https://support.example.com"
+# ONFIRE_SUPPORT_TYPE_ID = "<your-onfire-support-ticket-type-id>"
+# ONFIRE_TURNSTILE_SITE_KEY = "<your-cloudflare-turnstile-site-key>"
 GITHUB_HTML_SUBMIT_FALLBACK_ENABLED = "1"
 SITEMAP_REFRESH_MIN_INTERVAL_SECONDS = "3600"
 RECOMMEND_ALGO_VERSION = "v2"
@@ -999,6 +1004,7 @@ class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state-production"
 
 [env.production.vars]
+# SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
 SECURITY_FREE_MODEL = "deepseek/deepseek-v4-flash-0731"
 TYPESAFE_MODEL = "jev-1.13.0"
 SECURITY_FREE_MODELS = "openrouter/free"
@@ -1047,6 +1053,11 @@ bucket_name = "skillscat-storage"
 [[env.production.kv_namespaces]]
 binding = "KV"
 id = "<your-production-kv-namespace-id>"
+
+[[env.production.durable_objects.bindings]]
+name = "STATE_DO"
+class_name = "SkillsCatState"
+script_name = "skillscat-state-production"
 
 [[env.production.queues.producers]]
 binding = "SECURITY_ANALYSIS_QUEUE"
@@ -1184,6 +1195,10 @@ bucket_name = "skillscat-storage"
 binding = "KV"
 id = "<your-production-kv-namespace-id>"
 
+[[env.production.durable_objects.bindings]]
+name = "STATE_DO"
+class_name = "SkillsCatState"
+script_name = "skillscat-state-production"
 `.trim(),
 };
 
@@ -2740,6 +2755,9 @@ ${colors.cyan}╔═════════════════════
               if (workerOptionalSecrets.has('VIRUSTOTAL_API_KEY') && virusTotalApiKey) {
                 secrets.VIRUSTOTAL_API_KEY = virusTotalApiKey;
               }
+              if (workerOptionalSecrets.has('ONFIRE_PRODUCT_API_KEY') && existingVars.ONFIRE_PRODUCT_API_KEY) {
+                secrets.ONFIRE_PRODUCT_API_KEY = existingVars.ONFIRE_PRODUCT_API_KEY;
+              }
               if (workerOptionalSecrets.has('INDEXNOW_KEY') && indexNowKey) {
                 secrets.INDEXNOW_KEY = indexNowKey;
               }
@@ -2783,6 +2801,10 @@ ${colors.cyan}╔═════════════════════
         });
       } else if (needsSecretSetup) {
         const devVars = {};
+        // Keep opt-in support settings when regenerating local configuration.
+        for (const key of ['ONFIRE_PORTAL_ORIGIN', 'ONFIRE_PRODUCT_API_KEY', 'ONFIRE_SUPPORT_TYPE_ID', 'ONFIRE_TURNSTILE_SITE_KEY']) {
+          if (existingVars[key]) devVars[key] = existingVars[key];
+        }
         if (needsBetterAuthSecret) {
           devVars.BETTER_AUTH_SECRET = existingVars.BETTER_AUTH_SECRET || betterAuthSecret;
         }

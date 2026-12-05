@@ -116,12 +116,12 @@ function createDb(options: TestDbOptions = {}) {
   };
 }
 
-function publishRequest(fileCount = 1) {
+function publishRequest(fileCount = 1, acceptLicenseTerms: unknown = true) {
   const form = new FormData();
   form.set('payload', JSON.stringify({
     slug: 'alice~demo',
     version: '1.0.0',
-    acceptLicenseTerms: true,
+    acceptLicenseTerms,
   }));
   for (let index = 0; index < fileCount; index += 1) {
     const name = index === 0 ? 'SKILL.md' : `docs/file-${index}.md`;
@@ -235,6 +235,14 @@ afterEach(() => {
 });
 
 describe('OpenClaw publish route', () => {
+  it('requires a boolean grant before treating publication as MIT-0', async () => {
+    const db = createDb();
+    const { POST } = await import('../src/routes/openclaw/api/v1/skills/+server');
+    await expect(POST({
+      request: publishRequest(1, 'false'), platform: { env: { DB: db, R2: {} } }, locals: {},
+    } as never)).rejects.toMatchObject({ status: 400 });
+    expect(db.batch).not.toHaveBeenCalled();
+  });
   it('skips R2 manifest reads for GitHub-backed browse results', async () => {
     const r2 = { get: vi.fn() };
     const rows = [
@@ -353,6 +361,7 @@ describe('OpenClaw publish route', () => {
 
     const skillStatement = db.batch.mock.calls[0]?.[0]?.[0] as { bindings?: unknown[] } | undefined;
     expect(skillStatement?.bindings?.[3]).toBe('Body summary.');
+    expect(skillStatement?.bindings?.slice(-4, -1)).toEqual(['redistributable', 'MIT-0', 'OpenClaw publish']);
   });
 
   it('does not touch D1 and compensates when an R2 write fails', async () => {

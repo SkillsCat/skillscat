@@ -1,3 +1,4 @@
+import { assessUploadLicense } from '$lib/server/skill/license';
 import { json, error } from '@sveltejs/kit';
 import { assessSkillQuality } from '$lib/server/skill/quality';
 import type { RequestHandler } from './$types';
@@ -451,6 +452,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   const bundleMetadata = await computeUploadBundleMetadata(bundleFiles);
   const { hashes } = bundleMetadata;
   const contentHash = hashes.fullHash;
+  const license = assessUploadLicense(skillMdContent, bundleFiles);
   const quality = assessSkillQuality(skillMdContent, bundleFiles.map((file) => file.path));
   const categorySlugs = validation.categories || [];
   const r2Files = bundleFiles.map((file) => ({
@@ -486,8 +488,9 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
       INSERT INTO skills (
         id, name, slug, description, visibility, owner_id, org_id,
         source_type, readme, file_structure, content_hash, created_at, updated_at, indexed_at,
-        quality_status, quality_reason, quality_version, quality_next_review_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        quality_status, quality_reason, quality_version, quality_next_review_at,
+        license_status, license_label, license_source, license_checked_at, license_next_check_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
     `)
       .bind(
         skillId,
@@ -506,7 +509,8 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
         quality.status,
         quality.reason,
         quality.version,
-        quality.status === 'pending' ? now + 86_400_000 : 0
+        quality.status === 'pending' ? now + 86_400_000 : 0,
+        license.status, license.label, license.source, now
       );
     if (orgId) {
       await db.batch([

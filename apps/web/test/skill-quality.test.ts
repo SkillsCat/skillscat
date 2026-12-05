@@ -30,12 +30,14 @@ function database() {
     download_count_90d INTEGER DEFAULT 0, download_count_30d INTEGER DEFAULT 0,
     first_published_at INTEGER, created_at INTEGER, indexed_at INTEGER, last_commit_at INTEGER, updated_at INTEGER
   );
+  CREATE TABLE category_public_stats(category_slug TEXT PRIMARY KEY);
   CREATE TABLE authors (username TEXT, avatar_url TEXT);
   CREATE INDEX authors_username_idx ON authors(username);
   CREATE INDEX skills_visibility_id_idx ON skills(visibility, id);
   CREATE TABLE skill_categories(skill_id TEXT, category_slug TEXT);`);
   // Exercise the Drizzle-generated migration, including its real partial indexes.
   sqlite.exec(readFileSync(new URL('../migrations/0035_productive_tombstone.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0040_skill_discovery_licenses.sql', import.meta.url), 'utf8'));
   const queries: string[] = [];
   const db = {
     prepare(sql: string) {
@@ -87,7 +89,7 @@ describe('discovery quality and cost', () => {
   it('filters pending, low-quality and private entries from a stale recommendation payload in one query', async () => {
     const { sqlite, db, queries } = database();
     for (const [id, status, visibility] of [['good', 'eligible', 'public'], ['pending', 'pending', 'public'], ['bad', 'low_quality', 'public'], ['private', 'eligible', 'private']]) {
-      sqlite.prepare('INSERT INTO skills(id, quality_status, visibility) VALUES (?, ?, ?)').run(id, status, visibility);
+      sqlite.prepare("INSERT INTO skills(id, quality_status, visibility, license_status) VALUES (?, ?, ?, 'redistributable')").run(id, status, visibility);
     }
     expect(await filterQualityEligibleSkills(db, ['bad', 'good', 'pending', 'private', 'deleted'].map((id) => ({ id })))).toEqual([{ id: 'good' }]);
     expect(queries).toHaveLength(1);
@@ -96,18 +98,18 @@ describe('discovery quality and cost', () => {
   it('keeps Recently chronological with no author or repository caps and correct pagination', async () => {
     const { sqlite, db } = database();
     for (let i = 1; i <= 30; i++) {
-      sqlite.prepare(`INSERT INTO skills(id, slug, name, repo_owner, repo_name, quality_status, created_at)
-        VALUES (?, ?, ?, 'one-author', 'one-repo', ?, ?)`).run(String(i), `one/repo/${i}`, `Skill ${i}`, i > 26 ? 'low_quality' : 'eligible', i);
+      sqlite.prepare(`INSERT INTO skills(id, slug, name, repo_owner, repo_name, quality_status, created_at, license_status)
+        VALUES (?, ?, ?, 'one-author', 'one-repo', ?, ?, 'redistributable')`).run(String(i), `one/repo/${i}`, `Skill ${i}`, i > 26 ? 'low_quality' : 'eligible', i);
     }
     expect((await getRecentSkills({ DB: db }, 12)).map((s) => s.id)).toEqual(Array.from({ length: 12 }, (_, i) => String(26 - i)));
     const first = await getRecentSkillsPaginated({ DB: db }, 1, 24);
     const second = await getRecentSkillsPaginated({ DB: db }, 2, 24);
     expect(first.total).toBe(26);
     expect(second.skills.map((s) => s.id)).toEqual(['2', '1']);
-    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN SELECT id FROM skills INDEXED BY skills_discovery_recent_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible'
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN SELECT id FROM skills INDEXED BY skills_licensed_recent_idx
+      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status = 'redistributable'
       ORDER BY CASE WHEN first_published_at IS NOT NULL THEN first_published_at WHEN created_at IS NOT NULL THEN created_at ELSE indexed_at END DESC, id LIMIT 24`).all();
-    expect(JSON.stringify(plan)).toContain('skills_discovery_recent_idx');
+    expect(JSON.stringify(plan)).toContain('skills_licensed_recent_idx');
     expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
     sqlite.close();
   });

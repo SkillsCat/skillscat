@@ -2,21 +2,24 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getCached = vi.fn();
 const getCurrentSkillVisibility = vi.fn();
+const getLicenseDiscoveryRevision = vi.fn();
 
 vi.mock('$lib/server/cache', () => ({ getCached }));
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision }));
 vi.mock('$lib/server/skill/visibility', () => ({ getCurrentSkillVisibility }));
 
 describe('registry skill response contract', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getCurrentSkillVisibility.mockResolvedValue('public');
+    getLicenseDiscoveryRevision.mockResolvedValue(7);
     getCached.mockImplementation(async (_key: string, loader: () => Promise<unknown>) => ({
       data: await loader(),
       hit: false,
     }));
   });
 
-  it('returns the exact published slug and skill path required by the CLI', async () => {
+  it('returns the exact published slug, skill path, and license metadata required by the CLI', async () => {
     const row = {
       id: 'skill-1',
       name: 'Nested Skill',
@@ -32,6 +35,9 @@ describe('registry skill response contract', () => {
       readme: '# Nested',
       contentHash: 'hash',
       visibility: 'public',
+      license: 'Proprietary',
+      licenseStatus: 'restricted',
+      licenseSource: 'LICENSE',
       categories: 'automation',
     };
     const db = {
@@ -47,14 +53,30 @@ describe('registry skill response contract', () => {
       request: new Request('https://skills.cat/registry/skill/acme/repo/nested'),
       locals: {},
     } as never);
-    const payload = await response.json() as { slug: string; skillPath: string; content: string };
+    const payload = await response.json() as {
+      slug: string;
+      skillPath: string;
+      content: string;
+      license: string | null;
+      licenseStatus: string;
+      licenseSource: string;
+    };
 
     expect(response.status).toBe(200);
     expect(payload).toMatchObject({
       slug: 'acme/repo/nested',
       skillPath: 'skills/nested',
       content: '# Nested',
+      license: 'Proprietary',
+      licenseStatus: 'restricted',
+      licenseSource: 'LICENSE',
     });
+    expect(getCached).toHaveBeenCalledWith(
+      expect.stringContaining('registry:skill:v3:'),
+      expect.any(Function),
+      300,
+      expect.objectContaining({ revision: 7 })
+    );
   });
 
   it('never falls back from a nested upload to another slug R2 object', async () => {

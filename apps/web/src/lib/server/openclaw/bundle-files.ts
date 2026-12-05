@@ -1,3 +1,4 @@
+import { fetchRawGitHubText } from '$lib/server/github-client/raw-file';
 import { getBlob, getRepo, getTreeRecursive } from '$lib/server/github-client/rest';
 import { buildGithubSkillR2Prefixes, buildUploadSkillR2Prefix } from '$lib/skill-path';
 import { buildBundleExpectationFromFileTree, chooseBestR2Bundle } from '$lib/server/skill/r2-bundle';
@@ -101,7 +102,7 @@ async function readAllTextFilesFromR2(r2: R2Bucket | undefined, prefix: string):
 }
 
 async function fetchGitHubBundleFiles(
-  skill: Pick<SkillDetail, 'repoOwner' | 'repoName' | 'skillPath' | 'readme'>,
+  skill: Pick<SkillDetail, 'repoOwner' | 'repoName' | 'skillPath' | 'readme'> & { commitSha?: string | null },
   githubToken?: string,
   githubRateLimitKV?: KVNamespace
 ): Promise<SkillFile[]> {
@@ -112,6 +113,8 @@ async function fetchGitHubBundleFiles(
   const requestOptions = {
     token: githubToken,
     rateLimitKV: githubRateLimitKV,
+    rateLimitWritePolicy: 'rate_limit_only' as const,
+    publicCatalog: true,
     userAgent: 'SkillsCat-OpenClaw/1.0',
   };
 
@@ -154,6 +157,20 @@ async function fetchGitHubBundleFiles(
   const files: SkillFile[] = [];
 
   for (const candidate of candidates) {
+    const repoPath = skill.skillPath ? `${skill.skillPath}/${candidate.path}` : candidate.path;
+    const rawContent = await fetchRawGitHubText(skill.repoOwner, skill.repoName, skill.commitSha, repoPath, {
+      maxBytes: 512 * 1024,
+      expectedBlobSha: candidate.sha,
+      userAgent: 'SkillsCat-OpenClaw/1.0',
+    });
+    if (rawContent !== null) {
+      files.push({
+        path: candidate.path,
+        content: rawContent,
+      });
+      continue;
+    }
+
     const blobResponse = await getBlob(skill.repoOwner, skill.repoName, candidate.sha, requestOptions);
     if (!blobResponse.ok) {
       throw new Error(`Failed to fetch blob for ${candidate.path}: ${blobResponse.status}`);

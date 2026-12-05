@@ -1,6 +1,8 @@
 import { getCached, invalidateCache } from '$lib/server/cache';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getAuthContext, hasScope, requireScope } from '$lib/server/auth/middleware';
 import { getRegistryRepoCacheKey } from '$lib/server/cache/keys';
+import type { SkillLicenseStatus } from '$lib/types';
 
 const MAX_PATH_LENGTH = 512;
 const MAX_OWNER_LENGTH = 100;
@@ -17,6 +19,8 @@ export interface RegistryRepoSkillItem {
   skillPath: string;
   githubUrl: string;
   visibility: 'public' | 'private' | 'unlisted';
+  license?: string | null;
+  licenseStatus?: SkillLicenseStatus;
   updatedAt: number;
   stars: number;
 }
@@ -136,23 +140,22 @@ export async function resolveRegistryRepo(
         access: { userId: null, orgId: null, now: Date.now() },
       }),
       PUBLIC_CACHE_TTL_SECONDS,
-      { waitUntil }
+      { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
     );
 
     let data = cached.data;
     let cacheStatus: ResolvedRegistryRepo['cacheStatus'] = cached.hit ? 'HIT' : 'MISS';
     if (cached.hit) {
       const current = await db.prepare(`
-        SELECT slug
+        SELECT slug, license_status as licenseStatus
         FROM skills
-        WHERE repo_owner = ? AND repo_name = ? AND visibility = 'public'
+        WHERE repo_owner = ? AND repo_name = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
       `)
         .bind(input.owner, input.repo)
-        .all<{ slug: string }>();
-      const currentSlugs = new Set((current.results || []).map((row) => row.slug));
-      const cachedSlugs = new Set(cached.data.skills.map((skill) => skill.slug));
-      const samePublicSet = currentSlugs.size === cachedSlugs.size
-        && [...currentSlugs].every((slug) => cachedSlugs.has(slug));
+        .all<{ slug: string; licenseStatus: SkillLicenseStatus | null }>();
+      const currentMap = new Map((current.results || []).map((row) => [row.slug, row.licenseStatus ?? null]));
+      const samePublicSet = currentMap.size === cached.data.skills.length
+        && cached.data.skills.every((skill) => currentMap.has(skill.slug) && currentMap.get(skill.slug) === (skill.licenseStatus ?? null));
 
       if (!samePublicSet) {
         data = await fetchRepoSkills(db, {
@@ -208,10 +211,12 @@ async function fetchRepoSkills(
       s.skill_path as skillPath,
       s.github_url as githubUrl,
       s.visibility as visibility,
+      s.license_label as license,
+      s.license_status as licenseStatus,
       COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
       s.stars as stars
     FROM skills s
-    WHERE s.repo_owner = ? AND s.repo_name = ?
+    WHERE s.repo_owner = ? AND s.repo_name = ? AND s.github_hidden_visibility IS NULL
       AND (
         s.visibility = 'public'
   `;
@@ -261,6 +266,8 @@ async function fetchRepoSkills(
     skillPath: string | null;
     githubUrl: string | null;
     visibility: string;
+    license: string | null;
+    licenseStatus: SkillLicenseStatus | null;
     updatedAt: number;
     stars: number;
   }>();
@@ -274,6 +281,8 @@ async function fetchRepoSkills(
     skillPath: row.skillPath || '',
     githubUrl: row.githubUrl || '',
     visibility: (row.visibility || 'public') as RegistryRepoSkillItem['visibility'],
+    license: row.license ?? null,
+    ...(row.licenseStatus ? { licenseStatus: row.licenseStatus } : {}),
     updatedAt: row.updatedAt || 0,
     stars: row.stars || 0,
   }));

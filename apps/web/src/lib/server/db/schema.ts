@@ -93,6 +93,7 @@ export const organizations = sqliteTable('organizations', {
   createdAt: integer('created_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`),
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`)
 }, (table) => [
+  index('organizations_verified_github_idx').on(table.githubOrgId).where(sql`${table.verifiedAt} IS NOT NULL`),
   index('organizations_slug_idx').on(table.slug),
   index('organizations_owner_idx').on(table.ownerId),
   index('organizations_updated_idx').on(table.updatedAt)
@@ -109,6 +110,29 @@ export const orgMembers = sqliteTable('org_members', {
   primaryKey({ columns: [table.orgId, table.userId] }),
   index('org_members_user_idx').on(table.userId)
 ]);
+
+// Reviewed takedowns survive rediscovery. Upstream exclusions may be lifted after fresh public verification.
+export const githubIndexExclusions = sqliteTable('github_index_exclusions', {
+  repository: text('repository').primaryKey(),
+  reason: text('reason').notNull().default('reviewed'),
+});
+
+export const githubVisibilityPreferences = sqliteTable('github_visibility_preferences', {
+  githubOwnerId: integer('github_owner_id').notNull(),
+  // An empty repository is the owner's default for newly indexed skills.
+  repository: text('repository').notNull(),
+  skillPath: text('skill_path').notNull(),
+  visibility: text('visibility', { enum: ['public', 'private', 'unlisted'] }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.githubOwnerId, table.repository, table.skillPath] }),
+]);
+
+const CATEGORY_CLASSIFICATION_RANK_SQL = `CASE
+        WHEN classification_method = 'direct' THEN 0
+        WHEN classification_method = 'ai' THEN 1
+        WHEN classification_method = 'keyword' THEN 2
+        ELSE 3
+      END ASC`;
 
 // ========== Skills ==========
 export const skills = sqliteTable('skills', {
@@ -137,8 +161,17 @@ export const skills = sqliteTable('skills', {
   visibility: text('visibility').notNull().default('public'), // 'public', 'private', 'unlisted'
   ownerId: text('owner_id'), // Better Auth user ID
   orgId: text('org_id').references(() => organizations.id, { onDelete: 'set null' }),
+  githubOwnerId: integer('github_owner_id'),
+  githubHiddenVisibility: text('github_hidden_visibility'),
   sourceType: text('source_type').notNull().default('github'), // 'github', 'upload'
   contentHash: text('content_hash'), // SHA-256 hash for duplicate detection
+  licenseStatus: text('license_status').notNull().default('pending'),
+  licenseLabel: text('license_label'),
+  licenseSource: text('license_source'),
+  licenseCheckedAt: integer('license_checked_at'),
+  licenseCheckedHead: text('license_checked_head'),
+  licenseCheckedCommit: text('license_checked_commit'),
+  licenseNextCheckAt: integer('license_next_check_at').default(0),
   qualityStatus: text('quality_status').notNull().default('pending'),
   qualityReason: text('quality_reason'),
   qualityVersion: integer('quality_version').notNull().default(0),
@@ -183,6 +216,19 @@ export const skills = sqliteTable('skills', {
     sql.raw('download_count_90d DESC'), sql.raw('download_count_30d DESC'),
     sql.raw('trending_score DESC'), sql.raw(`${TOP_RATED_RECENT_ACTIVITY_SQL} DESC`)
   ).where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible'`),
+  index('skills_licensed_recent_idx').on(sql.raw(`${firstPublishedSql()} DESC`), table.id)
+    .where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_trending_idx').on(sql.raw('trending_score DESC'), table.id)
+    .where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_top_idx').on(
+    sql.raw(`${TOP_RATED_SORT_SCORE_SQL} DESC`), sql.raw('stars DESC'),
+    sql.raw('download_count_90d DESC'), sql.raw('download_count_30d DESC'),
+    sql.raw('trending_score DESC'), sql.raw(`${TOP_RATED_RECENT_ACTIVITY_SQL} DESC`)
+  ).where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_license_review_idx').on(table.licenseNextCheckAt, table.repoOwner, table.repoName, table.id)
+    .where(sql`${table.licenseNextCheckAt} IS NOT NULL`),
+  index('skills_licensed_public_rank_idx').on(sql.raw('trending_score DESC'), table.id)
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
   index('skills_public_first_published_idx').on(sql.raw(`${firstPublishedSql()} DESC`), table.id).where(sql`${table.visibility} = 'public'`),
   index('skills_public_seo_freshness_idx').on(sql.raw(`${seoFreshnessSql()} DESC`), table.slug).where(sql`${table.visibility} = 'public'`),
   index('skills_public_content_updated_idx').on(table.contentUpdatedAt, table.slug).where(sql`${table.visibility} = 'public'`),
@@ -203,22 +249,22 @@ export const skills = sqliteTable('skills', {
     .where(sql`${table.visibility} = 'public'`),
   index('skills_public_category_rank_idx')
     .on(
-      sql.raw(`CASE
-        WHEN classification_method = 'direct' THEN 0
-        WHEN classification_method = 'ai' THEN 1
-        WHEN classification_method = 'keyword' THEN 2
-        ELSE 3
-      END ASC`),
+      sql.raw(CATEGORY_CLASSIFICATION_RANK_SQL),
       sql.raw('trending_score DESC'),
       table.id
     )
     .where(sql`${table.visibility} = 'public'`),
+  index('skills_licensed_category_rank_idx').on(sql.raw(CATEGORY_CLASSIFICATION_RANK_SQL), sql.raw('trending_score DESC'), table.id)
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
   index('skills_visibility_stars_desc_idx').on(table.visibility, table.stars),
   index('skills_repo_visibility_trending_idx').on(table.repoOwner, table.visibility, table.trendingScore),
   index('skills_visibility_recent_expr_idx').on(
     table.visibility,
     sql`CASE WHEN last_commit_at IS NULL THEN indexed_at ELSE last_commit_at END DESC`
   ),
+  index('skills_unclaimed_github_owner_idx').on(table.githubOwnerId).where(sql`${table.ownerId} IS NULL AND ${table.sourceType} = 'github'`),
+  index('skills_hidden_github_repo_idx').on(sql.raw('repo_owner COLLATE NOCASE'), sql.raw('repo_name COLLATE NOCASE'))
+    .where(sql`${table.githubHiddenVisibility} IS NOT NULL`),
   index('skills_owner_idx').on(table.ownerId),
   index('skills_owner_created_idx').on(table.ownerId, table.createdAt),
   index('skills_owner_visibility_stars_idx').on(table.ownerId, table.visibility, table.stars),
@@ -305,6 +351,47 @@ export const skills = sqliteTable('skills', {
       table.slug
     )
     .where(sql`${table.visibility} = 'public'`),
+  index('skills_licensed_openclaw_updated_slug_idx')
+    .on(
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_openclaw_trending_rank_idx')
+    .on(
+      sql.raw('trending_score DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_openclaw_stars_rank_idx')
+    .on(
+      sql.raw('stars DESC'),
+      sql.raw('download_count_90d DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_openclaw_downloads_rank_idx')
+    .on(
+      sql.raw('download_count_90d DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('stars DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_licensed_openclaw_installs_current_rank_idx')
+    .on(
+      sql.raw('download_count_30d DESC'),
+      sql.raw('download_count_90d DESC'),
+      sql.raw('stars DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
   index('skills_public_non_archived_indexed_idx')
     .on(sql.raw('indexed_at DESC'), table.id)
     .where(sql`${table.visibility} = 'public' AND ${table.tier} != 'archived'`),
@@ -762,15 +849,33 @@ export const categories = sqliteTable('categories', {
     .where(sql`${table.type} = 'ai-suggested' AND ${table.skillCount} > 0`)
 ]);
 
+// Shared by Worker isolates and edge locations when caching public discovery.
+export const licenseDiscoveryState = sqliteTable('license_discovery_state', {
+  id: integer('id').primaryKey(),
+  revision: integer('revision').notNull(),
+});
+
+// Kept only for repositories where we have observed a blocking root notice.
+export const githubLicenseBlocks = sqliteTable('github_license_blocks', {
+  repository: text('repository').primaryKey(),
+  head: text('head').notNull(),
+  blocked: integer('blocked').notNull(),
+  observedAt: integer('observed_at').notNull(),
+});
+
 // ========== Public Category Stats ==========
 export const categoryPublicStats = sqliteTable('category_public_stats', {
   categorySlug: text('category_slug').primaryKey(),
+  licenseReviewed: integer('license_reviewed').notNull().default(0),
+  licenseSyncToken: text('license_sync_token'),
   publicSkillCount: integer('public_skill_count').notNull().default(0),
   topSkillIdsJson: text('top_skill_ids_json'),
   topRankedSkillIdsJson: text('top_ranked_skill_ids_json'),
   maxFreshnessTs: integer('max_freshness_ts', { mode: 'timestamp_ms' }),
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`)
-});
+}, table => [
+  index('category_license_review_age_idx').on(table.updatedAt, table.categorySlug).where(sql`${table.licenseReviewed} = 0`),
+]);
 
 // ========== Skill Tags (from SKILL.md frontmatter) ==========
 export const skillTags = sqliteTable('skill_tags', {

@@ -1,10 +1,12 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getCached } from '$lib/server/cache';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getAuthContext } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
 import { getCurrentSkillVisibility } from '$lib/server/skill/visibility';
 import { getRegistrySkillCacheKey } from '$lib/server/cache/keys';
+import type { SkillLicenseStatus } from '$lib/types';
 import {
   buildGithubSkillR2Keys,
   buildSkillSlug,
@@ -31,6 +33,9 @@ interface RegistrySkillRow {
   readme: string | null;
   contentHash: string | null;
   visibility: string;
+  license: string | null;
+  licenseStatus: SkillLicenseStatus | null;
+  licenseSource: string | null;
   categories: string | null;
 }
 
@@ -81,6 +86,9 @@ export interface RegistrySkillItem {
   githubUrl: string;
   skillPath: string;
   visibility: 'public' | 'private' | 'unlisted';
+  license?: string | null;
+  licenseStatus?: SkillLicenseStatus;
+  licenseSource?: string | null;
 }
 
 /**
@@ -129,7 +137,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
             return buildRegistrySkill(publicRow, r2);
           },
           PUBLIC_CACHE_TTL_SECONDS,
-          { waitUntil }
+          { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
         );
 
         skill = cached.data;
@@ -221,10 +229,14 @@ async function fetchSkillRow(db: D1Database, slug: string): Promise<RegistrySkil
       s.readme,
       s.content_hash as contentHash,
       s.visibility,
+      s.license_label as license,
+      s.license_status as licenseStatus,
+      s.license_source as licenseSource,
       GROUP_CONCAT(sc.category_slug) as categories
     FROM skills s
     LEFT JOIN skill_categories sc ON s.id = sc.skill_id
     WHERE s.slug = ?
+      AND s.github_hidden_visibility IS NULL
     GROUP BY s.id
     LIMIT 1
   `).bind(slug).first<RegistrySkillRow>();
@@ -274,7 +286,10 @@ async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefine
     contentHash: row.contentHash || undefined,
     githubUrl: row.githubUrl || '',
     skillPath: row.skillPath || '',
-    visibility: row.visibility as 'public' | 'private' | 'unlisted'
+    visibility: row.visibility as 'public' | 'private' | 'unlisted',
+    license: row.license ?? null,
+    ...(row.licenseStatus ? { licenseStatus: row.licenseStatus } : {}),
+    ...(row.licenseSource ? { licenseSource: row.licenseSource } : {}),
   };
 }
 

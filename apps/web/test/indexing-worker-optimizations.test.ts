@@ -307,6 +307,7 @@ describe('indexing worker snapshot lookup', () => {
     const sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`
       CREATE TABLE skills (
+        license_status TEXT, license_source TEXT,
         id TEXT PRIMARY KEY NOT NULL,
         slug TEXT NOT NULL,
         source_type TEXT NOT NULL,
@@ -1091,6 +1092,7 @@ describe('queueDiscoveredSkillPaths', () => {
         },
       ],
     } as never, {
+      DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
       KV: kv,
       GITHUB_TOKEN: 'token-a',
       STATE_DO: namespace,
@@ -1175,7 +1177,7 @@ describe('indexing worker negative repository path', () => {
       ackAll: vi.fn(),
       retryAll: vi.fn(),
     }, {
-      DB: { prepare: () => ({ bind: () => ({ run: async () => ({ success: true }) }) }) },
+      DB: { prepare: () => ({ bind: () => ({ first: async () => null, run: async () => ({ success: true }) }) }) },
       KV: new MemoryKv(),
       GITHUB_TOKEN: 'token-a',
       STATE_DO: namespace,

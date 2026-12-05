@@ -11,7 +11,10 @@ import {
   releaseOpenClawPublishLock,
   writeOpenClawManifest,
 } from '$lib/server/openclaw/compat-store';
+import { invalidateCache } from '$lib/server/cache';
 import { invalidateCategoryCaches } from '$lib/server/cache/categories';
+import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
+import { TRENDING_SNAPSHOT_KEY } from '$lib/server/ranking/trending-snapshot';
 import { syncCategoryPublicStats } from '$lib/server/db/business/stats';
 import {
   buildIndexNowSkillUrls,
@@ -118,19 +121,26 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
     });
 
     try {
-      const updateStatement = db.prepare(`
-        UPDATE skills
-        SET visibility = 'public', updated_at = ?, indexed_at = ?
-        WHERE id = ?
-      `).bind(now, now, skill.id);
+      const statements: D1PreparedStatement[] = [
+        db.prepare(`
+          UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
+          WHERE category_slug IN (
+            SELECT category_slug FROM skill_categories WHERE skill_id IN (
+              SELECT id FROM skills WHERE id = ? AND visibility <> 'public' AND license_status = 'redistributable'
+            )
+          )
+            AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)
+        `).bind(skill.id),
+        db.prepare(`
+          UPDATE skills
+          SET visibility = 'public', updated_at = ?, indexed_at = ?
+          WHERE id = ?
+        `).bind(now, now, skill.id),
+      ];
       if (skill.orgId) {
-        await db.batch([
-          updateStatement,
-          buildTouchOrganizationStatement(db, skill.orgId, now),
-        ]);
-      } else {
-        await updateStatement.run();
+        statements.push(buildTouchOrganizationStatement(db, skill.orgId, now));
       }
+      await db.batch(statements);
     } catch (dbError) {
       try {
         await writeOpenClawManifest(r2, manifest);
@@ -149,13 +159,16 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
     }
 
     try {
-      await invalidateOpenClawSkillCaches(skill.id, skill.slug, skill.orgSlug, {
-        owner: skill.repoOwner,
-        name: skill.repoName,
-      });
-      if (categorySlugs.length > 0) {
-        await invalidateCategoryCaches(categorySlugs);
-      }
+      await Promise.all([
+        r2.delete(TRENDING_SNAPSHOT_KEY),
+        r2.delete(getHomeSnapshotR2Key(platform?.env?.CACHE_VERSION)),
+        invalidateCache('lists:trending:snapshot:v4'),
+        invalidateOpenClawSkillCaches(skill.id, skill.slug, skill.orgSlug, {
+          owner: skill.repoOwner,
+          name: skill.repoName,
+        }),
+        ...(categorySlugs.length > 0 ? [invalidateCategoryCaches(categorySlugs)] : []),
+      ]);
     } catch (cacheError) {
       console.error(`Failed to invalidate caches for restored skill ${skill.slug}:`, cacheError);
     }

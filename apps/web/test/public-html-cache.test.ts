@@ -93,7 +93,7 @@ describe('public cache invalidation keys', () => {
   it('includes category HTML caches for every locale', () => {
     const keys = getCategoryCacheInvalidationKeys(['seo']);
 
-    expect(keys).toContain('page:category:v2:seo:1');
+    expect(keys).toContain('page:category:v3:seo:1');
 
     for (const locale of LOCALES) {
       expect(keys).toContain(getCategoryHtmlCacheKey(locale, 'seo'));

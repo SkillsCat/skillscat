@@ -61,7 +61,7 @@ function isLikelyTextBundlePath(path: string): boolean {
   return false;
 }
 
-function flattenFileTree(nodes: FileNode[] | null | undefined): string[] {
+export function flattenFileTree(nodes: FileNode[] | null | undefined): string[] {
   if (!nodes || nodes.length === 0) return [];
 
   const paths: string[] = [];

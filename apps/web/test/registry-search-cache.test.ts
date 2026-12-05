@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0 }));
+
 const mocks = vi.hoisted(() => ({
   getCached: vi.fn(),
   invalidateCache: vi.fn(),
@@ -60,6 +62,7 @@ function createSkillsDb(rows: Array<{ id: string; visibility: string }>): Databa
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       visibility TEXT NOT NULL
     );
@@ -176,7 +179,7 @@ describe('registry search cache visibility recheck', () => {
     expect(resolved.data.skills.map((skill) => skill.id)).toEqual(['skill-1', 'skill-2']);
 
     await Promise.all(tasks);
-    expect(mocks.invalidateCache).toHaveBeenCalledWith('search:v2:rev1:demo::20:0');
+    expect(mocks.invalidateCache).toHaveBeenCalledWith('search:v3:rev1:demo::20:0');
   });
 
   it('keeps the response intact when the async recheck fails', async () => {

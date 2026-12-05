@@ -17,7 +17,7 @@ const MAX_CATEGORY_LENGTH = 64;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 20;
 const SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const SEARCH_CACHE_KEY_VERSION = 'v9';
+const SEARCH_CACHE_KEY_VERSION = 'v10';
 const TERM_CANDIDATE_LIMIT_MULTIPLIER = 4;
 const PREFIX_CANDIDATE_LIMIT_MULTIPLIER = 3;
 const CATEGORY_CANDIDATE_LIMIT_MULTIPLIER = 2;
@@ -429,7 +429,7 @@ async function fetchTermCandidates(
     CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
     ORDER BY
       matched.matchedTermCount DESC,
       matched.matchedTermWeight DESC,
@@ -500,7 +500,7 @@ async function fetchTermCandidates(
     CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       ${exclusion.sql}
     ORDER BY
       matched.matchedTermCount DESC,
@@ -602,7 +602,7 @@ async function fetchPrefixCandidates(
     CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
     ORDER BY
       matched.matchedTermCount DESC,
       matched.matchedPrefixTotalWeight DESC,
@@ -655,7 +655,7 @@ async function fetchTextCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_name_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.name', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -664,7 +664,7 @@ async function fetchTextCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_slug_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.slug', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -673,7 +673,7 @@ async function fetchTextCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.repo_owner', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -682,7 +682,7 @@ async function fetchTextCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.repo_name', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -797,10 +797,10 @@ async function fetchTextCandidates(
       s.last_commit_at as lastCommitAt,
       s.updated_at as updatedAt,
       s.tier
-    FROM skills s
+    FROM skills s INDEXED BY skills_licensed_public_rank_idx
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       ${categorySql}
       ${fuzzyExclusion.sql}
     ORDER BY
@@ -859,7 +859,7 @@ async function fetchTextPrefixCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_name_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.name', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -868,7 +868,7 @@ async function fetchTextPrefixCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_slug_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.slug', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -877,7 +877,7 @@ async function fetchTextPrefixCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.repo_owner', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -886,7 +886,7 @@ async function fetchTextPrefixCandidates(
       SELECT id FROM (
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE s.visibility = 'public'
+        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
           AND ${buildLowerPrefixPredicate('s.repo_name', prefixRange)}
           ${categorySql}
         LIMIT ?
@@ -1012,7 +1012,7 @@ async function fetchCategoryCandidates(
     CROSS JOIN skills s ON s.id = matched.skillId
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
-    WHERE s.visibility = 'public'
+    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
       ${exclusion.sql}
     ORDER BY
       matched.matchedCategoryCount DESC,
@@ -1215,8 +1215,8 @@ export const GET: RequestHandler = async ({ url, platform }) => {
       const current = db
         ? await db.prepare(`
             SELECT id
-            FROM skills
-            WHERE id IN (${placeholders}) AND visibility = 'public'
+            FROM skills INDEXED BY skills_visibility_id_idx
+            WHERE id IN (${placeholders}) AND visibility = 'public' AND license_status = 'redistributable'
           `).bind(...ids).all<{ id: string }>()
         : { results: [] };
       const currentIds = new Set((current.results || []).map((row) => row.id));

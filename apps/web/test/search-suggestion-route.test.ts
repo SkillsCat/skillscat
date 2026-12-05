@@ -51,6 +51,7 @@ function createSearchSuggestionDb(): DatabaseSync {
 
   sqlite.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL,
@@ -67,6 +68,9 @@ function createSearchSuggestionDb(): DatabaseSync {
       tier TEXT,
       visibility TEXT NOT NULL
     );
+    CREATE INDEX skills_visibility_id_idx ON skills (visibility, id);
+    CREATE INDEX skills_licensed_public_rank_idx ON skills (trending_score DESC, id)
+      WHERE visibility = 'public' AND license_status = 'redistributable';
     CREATE INDEX skills_visibility_trending_desc_idx ON skills (visibility, trending_score);
     CREATE INDEX skills_visibility_lower_name_idx ON skills (visibility, LOWER(name));
     CREATE INDEX skills_visibility_lower_slug_idx ON skills (visibility, LOWER(slug));

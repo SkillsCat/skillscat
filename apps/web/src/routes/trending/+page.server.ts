@@ -34,10 +34,10 @@ export const load: PageServerLoad = async ({ url, platform, setHeaders, locals, 
   }
   const startedAt = performance.now();
   const { data, hit, stale } = await resolvePublicSkillDataCache({
-    db: env.DB,
+    db: env.DB, request,
     requireQuality: true,
-    cacheKey: `page:trending:v3:${page}`,
-    load: () => getTrendingSkillsPaginated(env, page, ITEMS_PER_PAGE),
+    cacheKey: `page:trending:v4:${page}`,
+    load: (licenseRevision) => getTrendingSkillsPaginated({ ...env, licenseRevision }, page, ITEMS_PER_PAGE),
     ttlSeconds: 60,
     getSkills: (value) => value.skills,
     waitUntil: platform?.context?.waitUntil?.bind(platform.context),

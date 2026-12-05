@@ -42,6 +42,7 @@ function createListDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE skills (
+      license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL,
@@ -61,11 +62,11 @@ function createListDb(): DatabaseSync {
     CREATE INDEX skills_visibility_id_idx ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_discovery_trending_idx
+    CREATE INDEX skills_licensed_trending_idx
       ON skills (trending_score DESC, id)
       WHERE visibility = 'public';
 
-    CREATE INDEX skills_discovery_recent_idx ON skills ((${firstPublishedSql()}) DESC, id) WHERE visibility = 'public';
+    CREATE INDEX skills_licensed_recent_idx ON skills ((${firstPublishedSql()}) DESC, id) WHERE visibility = 'public';
     CREATE TABLE authors (
       username TEXT PRIMARY KEY NOT NULL,
       avatar_url TEXT
@@ -124,10 +125,10 @@ describe('public list query cost guards', () => {
       };
     });
     const r2 = {
-      get: async (key: string) => key === 'cache/lists/trending-v3.json'
+      get: async (key: string) => key === 'cache/lists/trending-v4.json'
         ? {
             json: async () => ({
-              version: 'v3',
+              version: 'v4',
               data: cachedSkills,
               generatedAt: Date.now(),
             }),
@@ -169,7 +170,7 @@ describe('public list query cost guards', () => {
       'skill-26',
     ]);
     const listQuery = db.queries.find((sql) => sql.includes('WITH ranked AS'));
-    expect(listQuery).toContain('INDEXED BY skills_discovery_trending_idx');
+    expect(listQuery).toContain('INDEXED BY skills_licensed_trending_idx');
     expect(listQuery?.indexOf('LIMIT 240')).toBeLessThan(listQuery?.indexOf('FROM candidates') ?? 0);
 
     const plan = sqlite.prepare(`
@@ -186,7 +187,7 @@ describe('public list query cost guards', () => {
           forks,
           trending_score as trendingScore,
           COALESCE(last_commit_at, updated_at) as updatedAt
-        FROM skills INDEXED BY skills_discovery_trending_idx
+        FROM skills INDEXED BY skills_licensed_trending_idx
         WHERE visibility = 'public'
         ORDER BY trending_score DESC
         LIMIT 6 OFFSET 0
@@ -197,7 +198,7 @@ describe('public list query cost guards', () => {
         ON ranked.repoOwner = a.username
     `).all() as { detail: string }[];
 
-    expect(plan.some((row) => row.detail.includes('skills_discovery_trending_idx'))).toBe(true);
+    expect(plan.some((row) => row.detail.includes('skills_licensed_trending_idx'))).toBe(true);
     expect(plan.some((row) => row.detail.includes('authors_username_idx'))).toBe(true);
     expect(plan.some((row) => /^SCAN skills$/u.test(row.detail))).toBe(false);
     expect(plan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);
