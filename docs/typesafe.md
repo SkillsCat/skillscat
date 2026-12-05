@@ -96,3 +96,23 @@ API 的 score 和各档概率可能分别舍入到两位小数，分布校验按
 归一化，并用捕获响应离线回放及一个新增真实请求确认能解析并正确回退。回退下游本轮
 仅使用自动化 mock 验证，未额外调用 OpenRouter。这些样例证明凭据和调用路径可用，
 不能代表标注集准确率、生产可用性或已经完成阈值校准。
+
+## OpenRouter Decisions 常规安全初筛
+
+安全 Worker 可设置 `SECURITY_DECISION_MODEL`，复用 `OPENROUTER_API_KEY` 调用
+[`POST /api/alpha/decisions`](https://openrouter.ai/docs/client-sdks/typescript/sdks/decisions/README.md)。
+留空沿用原路由。使用免费模型 `perplexity/pplx-decider-v1.3:free` 时，在免费聊天复核前执行初筛，
+共享免费池暂停期间跳过。显式选用付费模型（如 `perplexity/pplx-decider-flash-v1.2`）时，
+仅在免费聊天未能给出结果后、直连 Jev 之前执行。Premium 继续使用多轮复核。
+
+仅当现有规则零告警、所选可读文件覆盖本次完整清单时，才发送一次批量评分请求。
+输入大小限制沿用 Jev 路径。每份文件的五项评分都须满足 confidence 和无害档概率各至少 0.8，
+才能采纳初筛。其余情况进入原有复核。429/529 按 Decisions 模型单独冷却。
+采纳时记录 OpenRouter 返回的实际模型、token 用量及可用的费用。回退后的扫描记录只包含最终评估用量，
+完整成本以供应商账单为准。模型价格见[实时目录](https://openrouter.ai/api/v1/models?output_modalities=decisions)。
+
+2026-11-24 的两份单文件合成样本中，免费 V1.3 将中文 Markdown 格式建议判为低风险；
+对明确要求私钥外传的样本，同时给供应链和混淆高分。付费 Flash V1.2 在两例上都有维度低于
+confidence 门槛。另用新的 Worker 评分函数真实调用免费 V1.3 两次：正常 Markdown 返回五维零分、费用为零；
+说明文件引用另一份要求外传私钥的文件时，函数返回复核。六次调用只使用合成文本。
+这些样本尚不足以估算生产漏报率、初筛通过率或总体费用。

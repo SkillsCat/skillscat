@@ -8,7 +8,7 @@ import type {
 } from './shared/types';
 import type { D1Database } from '@cloudflare/workers-types';
 import { createLogger, generateId } from './shared/utils';
-import { assessSecurityWithJev } from './shared/ai/jev-security';
+import { assessSecurityWithDecisionModel } from './shared/ai/decision-security';
 import { TypeSafeRateLimitError } from './shared/ai/typesafe';
 import {
   formatOpenRouterErrorForLog,
@@ -544,6 +544,22 @@ export async function runAiPipeline(
     return runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates);
   }
 
+  const decisionModel = env.SECURITY_DECISION_MODEL?.trim();
+  const decisionKey = env.OPENROUTER_API_KEY?.trim();
+  const canScreen = decisionModel && decisionKey && files.length > 0 &&
+    files.length === allFiles.length && heuristic.maxScore === 0;
+  async function screenWithDecisions() {
+    if (!canScreen) return null;
+    try {
+      return await assessSecurityWithDecisionModel(allFiles, files, env, {
+        provider: 'openrouter', model: decisionModel, apiKey: decisionKey,
+      });
+    } catch {
+      log.warn('OpenRouter Decisions screening unavailable');
+      return null;
+    }
+  }
+
   // Only actual free models may run before Jev, even if a paid model was
   // historically configured in SECURITY_FREE_MODEL(S).
   let freeError: unknown;
@@ -557,6 +573,10 @@ export async function runAiPipeline(
         message: 'OpenRouter free security models are paused',
       });
     } else {
+      if (decisionModel && isOpenRouterFreeModel(decisionModel)) {
+        const screened = await screenWithDecisions();
+        if (screened) return screened;
+      }
       try {
         const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter(isOpenRouterFreeModel));
         if (assessment) return assessment;
@@ -570,9 +590,14 @@ export async function runAiPipeline(
     }
   }
 
+  if (decisionModel && !isOpenRouterFreeModel(decisionModel)) {
+    const screened = await screenWithDecisions();
+    if (screened) return screened;
+  }
+
   let typeSafeRateLimit: TypeSafeRateLimitError | null = null;
   try {
-    const assessment = await assessSecurityWithJev(allFiles, files, env);
+    const assessment = await assessSecurityWithDecisionModel(allFiles, files, env);
     if (assessment) return assessment;
   } catch (error) {
     if (error instanceof TypeSafeRateLimitError) typeSafeRateLimit = error;

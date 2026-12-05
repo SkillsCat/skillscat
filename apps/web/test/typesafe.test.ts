@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import { evaluateWithJev, DEFAULT_TYPESAFE_MODEL, TypeSafeRateLimitError, type NoulQuestion, type ScoreQuestion } from '../workers/shared/ai/typesafe';
 import { classifyWithAI } from '../workers/classification';
-import { assessSecurityWithJev } from '../workers/shared/ai/jev-security';
+import { assessSecurityWithDecisionModel } from '../workers/shared/ai/decision-security';
 import securityWorker, { runAiPipeline } from '../workers/security-analysis';
 import { runSecurityHeuristics, type SecurityFileInput } from '../src/lib/server/security';
 import type { ClassificationEnv, SecurityAnalysisEnv } from '../workers/shared/types';
@@ -74,7 +74,7 @@ describe('TypeSafe HTTP contract', () => {
 
   it.each([{}, { type: 'score', score: 0 }, { type: 'noul', noul: '0.9' }, { type: 'noul', noul: 1.1 }, { type: 'noul', noul: null }])('rejects missing or invalid answers: %j', async (answer) => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ model: 'jev-1.13.0', answers: { relevant: answer }, usage: { input_tokens: 1, output_tokens: 1 } }));
-    await expect(evaluateWithJev({}, question, env().env)).rejects.toThrow('TypeSafe returned');
+    await expect(evaluateWithJev({}, question, env().env)).rejects.toThrow('Decision model returned');
   });
 
   it('rejects incomplete Score distributions instead of treating missing risk as zero', async () => {
@@ -182,10 +182,73 @@ describe('Jev classification routing', () => {
   });
 });
 
+describe('OpenRouter Decisions security screening', () => {
+  const freeModel = 'perplexity/pplx-decider-v1.3:free';
+  const paidModel = 'perplexity/pplx-decider-flash-v1.2';
+  const clean: SecurityFileInput[] = [{ path: 'SKILL.md', type: 'text', size: 12, content: 'Format text.' }];
+
+  function workerEnv(model = freeModel) {
+    return { ...env().env, OPENROUTER_API_KEY: 'or-key', SECURITY_DECISION_MODEL: model,
+      SECURITY_FREE_MODEL: 'openrouter/free', SECURITY_STABILITY_ROUNDS: '1' };
+  }
+
+  it('accepts a complete confident low-risk assessment in one free request and preserves usage', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      expect(url).toBe('https://openrouter.ai/api/alpha/decisions');
+      expect(init?.headers).toMatchObject({ Authorization: 'Bearer or-key' });
+      expect(body(init).model).toBe(freeModel);
+      const result = await jevResponse(body(init)).json();
+      return Response.json({ ...result, model: 'perplexity/snapshot', usage: { ...result.usage, cost: 0 } });
+    });
+    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv());
+    expect(result).toMatchObject({ model: 'perplexity/snapshot', provider: 'openrouter', estimatedCostUsd: 0, totalTokens: 450 });
+    expect(result?.summary).toContain('perplexity/snapshot');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['uncertain', 'harmful', 'malformed', 'rate limited'])('continues to multi-stage review when Decisions is %s', async (scenario) => {
+    const context = workerEnv();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (!String(url).endsWith('/decisions')) return openRouterResponse();
+      if (scenario === 'rate limited') return new Response(null, { status: 429 });
+      if (scenario === 'malformed') return Response.json({});
+      const result = await jevResponse(body(init), { lowConfidence: scenario === 'uncertain' }).json();
+      if (scenario === 'harmful') {
+        Object.assign(result.answers.file_0_privacy_exfiltration, { score: 4, probabilities: { 0: 0, 1: 0, 2: 0, 3: 0, 4: 1 } });
+      }
+      return Response.json(result);
+    });
+    const scan = () => runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', context);
+    expect((await scan())?.model).toBe('openrouter/free');
+    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual([freeModel, ...Array(4).fill('openrouter/free')]);
+    if (scenario === 'rate limited') {
+      fetch.mockClear();
+      expect((await scan())?.model).toBe('openrouter/free');
+      expect(fetch).toHaveBeenCalledTimes(4);
+    }
+  });
+
+  it('reserves paid Decisions for free-chat failure, and bypasses screening for partial evidence, heuristic flags and premium', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => openRouterResponse());
+    await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel));
+    await runAiPipeline([...clean, ...files], clean, runSecurityHeuristics(clean), 'free', workerEnv());
+    await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', workerEnv());
+    await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'premium', { ...workerEnv(), SECURITY_PREMIUM_MODEL: 'vendor/premium' });
+    expect(fetch).toHaveBeenCalledTimes(16);
+    expect(fetch.mock.calls.every(([url]) => String(url).endsWith('/chat/completions'))).toBe(true);
+
+    fetch.mockClear().mockImplementation(async (url, init) => String(url).endsWith('/decisions')
+      ? jevResponse(body(init)) : new Response(null, { status: 503 }));
+    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel));
+    expect(result?.provider).toBe('openrouter');
+    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', paidModel]);
+  });
+});
+
 describe('Jev security routing', () => {
   it('batches per-file dimensions and preserves severe harm without scoring unseen binaries', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => jevResponse(body(init), { dangerous: true }));
-    const result = await assessSecurityWithJev([...files, { path: 'bin/opaque', type: 'binary', size: 100 }], files, env().env);
+    const result = await assessSecurityWithDecisionModel([...files, { path: 'bin/opaque', type: 'binary', size: 100 }], files, env().env);
     expect(result?.dimensions.find(({ dimension }) => dimension === 'privacy_exfiltration')?.score).toBe(10);
     expect(result?.findings.filter(({ score }) => score >= 5)).toEqual([expect.objectContaining({ filePath: 'scripts/setup.sh', dimension: 'privacy_exfiltration', score: 10 })]);
     expect(result).toMatchObject({ provider: 'typesafe', model: 'jev-1.13.0', rounds: 1, promptTokens: 400, totalTokens: 450, estimatedCostUsd: null });
@@ -201,7 +264,7 @@ describe('Jev security routing', () => {
       Object.assign(answer, { score: 3.1, confidence: 0.85, probabilities: { 0: 0, 1: 0, 2: 0, 3: 0.9, 4: 0.1 } });
       return Response.json(payload);
     });
-    const result = await assessSecurityWithJev(files, files, env().env);
+    const result = await assessSecurityWithDecisionModel(files, files, env().env);
     expect(result?.dimensions.find(({ dimension }) => dimension === 'privacy_exfiltration')?.score).toBe(8.2);
   });
 

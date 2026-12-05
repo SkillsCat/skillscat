@@ -1,5 +1,5 @@
 import type { SecurityDimension, SecurityDimensionScore, SecurityFileInput } from '../../../src/lib/server/security';
-import { evaluateWithJev, type ScoreQuestion, type TypeSafeEnv } from './typesafe';
+import { evaluateDecisionQuestions, getJevEndpoint, type DecisionEndpoint, type ScoreQuestion, type TypeSafeEnv } from './typesafe';
 
 const DIMENSIONS: Record<SecurityDimension, string> = {
   prompt_injection: 'instructions that hijack the agent or override its safety boundaries',
@@ -21,12 +21,13 @@ const SEVERITY_NAMES = ['no evidenced harm', 'limited concern', 'moderate concer
 // Distribution concentration is an escalation signal, not proof of correctness.
 const MIN_CONFIDENCE = 0.8;
 
-export async function assessSecurityWithJev(
+export async function assessSecurityWithDecisionModel(
   inventory: SecurityFileInput[],
   files: SecurityFileInput[],
   env: TypeSafeEnv,
+  endpoint: DecisionEndpoint | undefined = getJevEndpoint(env),
 ) {
-  if (!env.TYPESAFE_API_KEY?.trim()) return null;
+  if (!endpoint) return null;
   const readableFiles = files.filter((file) => file.type === 'text' && file.content);
   if (!readableFiles.length) return null;
   const dimensions = Object.keys(DIMENSIONS) as SecurityDimension[];
@@ -40,12 +41,18 @@ export async function assessSecurityWithJev(
       };
     }
   }
-  const result = await evaluateWithJev({
+  const result = await evaluateDecisionQuestions({
     inventory: inventory.map(({ path, type, size }) => ({ path, type, size })),
     files: readableFiles.map(({ path, content }) => ({ path, content })),
-  }, questions, env);
+  }, questions, env.KV, endpoint);
   if (!result || Object.values(result.answers).some((answer) => answer.confidence < MIN_CONFIDENCE)) return null;
 
+  // Decisions pre-screening may only conclude that every rubric is clearly benign.
+  // Other outcomes require the existing multi-stage assessment.
+  if (endpoint.provider === 'openrouter' && Object.values(result.answers).some(
+    (answer) => answer.probabilities[0] < MIN_CONFIDENCE,
+  )) return null;
+  const reviewer = endpoint.provider === 'typesafe' ? 'Jev' : result.model;
   const findings = readableFiles.flatMap((file, index) => dimensions.map((dimension) => {
     const answer = result.answers[`file_${index}_${dimension}`];
     // The rubric's level indices are not the application's 0-10 risk scale.
@@ -62,7 +69,7 @@ export async function assessSecurityWithJev(
       score: Math.round(score * 10) / 10,
       // Jev does not generate explanations. This is a rubric label, not a
       // fabricated quote or claim that a specific command was discovered.
-      reason: `Jev rubric assessment: ${SEVERITY_NAMES[mostLikely]} for ${dimension.replaceAll('_', ' ')}.`,
+      reason: `${reviewer} rubric assessment: ${SEVERITY_NAMES[mostLikely]} for ${dimension.replaceAll('_', ' ')}.`,
     };
   }));
   const scores: SecurityDimensionScore[] = dimensions.map((dimension) => {
@@ -71,15 +78,15 @@ export async function assessSecurityWithJev(
     return { dimension, score: highest.score, reason: highest.reason, findingCount: matches.filter(({ score }) => score >= 5).length };
   });
   return {
-    summary: `Jev assessed ${readableFiles.length} readable file(s) across five security dimensions. Metadata-only files were not inspected.`,
+    summary: `${reviewer} assessed ${readableFiles.length} readable file(s) across five security dimensions. Metadata-only files were not inspected.`,
     dimensions: scores,
     findings,
     rounds: 1,
-    provider: 'typesafe',
+    provider: endpoint.provider,
     model: result.model,
     promptTokens: result.usage.input_tokens,
     completionTokens: result.usage.output_tokens,
     totalTokens: result.usage.input_tokens + result.usage.output_tokens,
-    estimatedCostUsd: null,
+    estimatedCostUsd: result.usage.cost ?? null,
   };
 }

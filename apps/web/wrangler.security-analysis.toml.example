@@ -52,6 +52,7 @@ script_name = "skillscat-state"
 
 [vars]
 TYPESAFE_MODEL = "jev-1.13.0"
+# SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
 SECURITY_FREE_MODEL = "deepseek/deepseek-v4-flash-0731"
 SECURITY_FREE_MODELS = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4-flash-0731"
@@ -97,6 +98,7 @@ script_name = "skillscat-state-production"
 
 [env.production.vars]
 TYPESAFE_MODEL = "jev-1.13.0"
+# SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
 SECURITY_FREE_MODEL = "deepseek/deepseek-v4-flash-0731"
 SECURITY_FREE_MODELS = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4-flash-0731"
