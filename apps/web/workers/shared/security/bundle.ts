@@ -1,3 +1,4 @@
+import { fetchRawGitHubBytes } from '../../../src/lib/server/github-client/raw-file';
 import { crc32 } from '../../../src/lib/zip/crc32';
 import type { BaseEnv } from '../types';
 import {
@@ -51,7 +52,12 @@ export async function buildSkillBundleFiles(
     }
 
     if (skill.source_type === 'github' && skill.repo_owner && skill.repo_name && file.sha) {
-      const bytes = await fetchGitHubBlobBytes(skill.repo_owner, skill.repo_name, file.sha, env);
+      const repoPath = skill.skill_path ? `${skill.skill_path}/${file.path}` : file.path;
+      const bytes = await fetchRawGitHubBytes(skill.repo_owner, skill.repo_name, skill.commit_sha, repoPath, {
+        maxBytes: 33 * 1024 * 1024,
+        expectedBlobSha: file.sha,
+        userAgent: 'SkillsCat-Security-Worker/1.0',
+      }) ?? await fetchGitHubBlobBytes(skill.repo_owner, skill.repo_name, file.sha, env);
       if (!bytes) continue;
       bundleFiles.push({
         path: file.path,

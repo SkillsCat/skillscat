@@ -1,7 +1,7 @@
 import type { GitHubEndpointId } from './endpoints';
 import { callStateDurableObject, isDurableObjectKvStore } from '../state/client';
 
-export type GitHubRateLimitBucket = 'rest' | 'search' | 'graphql';
+export type GitHubRateLimitBucket = 'rest' | 'search' | 'repo_search' | 'graphql';
 
 export interface GitHubRateLimitSnapshot {
   bucket: GitHubRateLimitBucket;
@@ -263,18 +263,19 @@ export async function recordRateLimitFromRateLimitBody(
 ): Promise<{
   rest: GitHubRateLimitSnapshot | null;
   search: GitHubRateLimitSnapshot | null;
+  repoSearch: GitHubRateLimitSnapshot | null;
   graphql: GitHubRateLimitSnapshot | null;
 }> {
   const kv = options.kv;
   if (!kv) {
-    return { rest: null, search: null, graphql: null };
+    return { rest: null, search: null, repoSearch: null, graphql: null };
   }
 
   const payload = (body || {}) as RateLimitApiBody;
   const restResource = normalizeRateLimitResource(payload.resources?.core || payload.rate);
-  const searchResource = normalizeRateLimitResource(
-    payload.resources?.code_search || payload.resources?.search
-  );
+  const codeSearchResource = normalizeRateLimitResource(payload.resources?.code_search);
+  const repoSearchResource = normalizeRateLimitResource(payload.resources?.search);
+  const searchResource = codeSearchResource || repoSearchResource;
   const graphqlResource = normalizeRateLimitResource(payload.resources?.graphql);
   const keyPrefix = options.keyPrefix ?? DEFAULT_RATE_LIMIT_KEY_PREFIX;
   const now = Date.now();
@@ -313,6 +314,23 @@ export async function recordRateLimitFromRateLimitBody(
     });
   }
 
+  let repoSearch: GitHubRateLimitSnapshot | null = null;
+  if (repoSearchResource) {
+    repoSearch = {
+      bucket: 'repo_search',
+      ...repoSearchResource,
+      updatedAtEpochMs: now,
+      source: 'rate_limit_api',
+      endpointId: options.endpointId,
+      tokenId: options.tokenId,
+    };
+    repoSearch = await persistSnapshotIfNeeded(repoSearch, {
+      kv,
+      keyPrefix,
+      tokenId: options.tokenId,
+    });
+  }
+
   let graphql: GitHubRateLimitSnapshot | null = null;
   if (graphqlResource) {
     graphql = {
@@ -330,7 +348,7 @@ export async function recordRateLimitFromRateLimitBody(
     });
   }
 
-  return { rest, search, graphql };
+  return { rest, search, repoSearch, graphql };
 }
 
 function parseRateLimitSnapshot(raw: string, bucket: GitHubRateLimitBucket): GitHubRateLimitSnapshot | null {

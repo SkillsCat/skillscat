@@ -4,6 +4,7 @@ export type GitHubRateLimitWritePolicy = 'always' | 'rate_limit_only' | 'off';
 
 export interface GitHubRequestOptions extends Omit<RequestInit, 'headers' | 'cache'> {
   token?: string | string[];
+  fetch?: typeof fetch;
   headers?: HeadersInit;
   apiVersion?: string;
   userAgent?: string;
@@ -15,6 +16,8 @@ export interface GitHubRequestOptions extends Omit<RequestInit, 'headers' | 'cac
   endpointId?: string;
   cacheTtlSeconds?: number;
   viewerScoped?: boolean;
+  /** Allows shared Cache API & conditional ETag revalidation for platform public-catalog tokens. */
+  publicCatalog?: boolean;
   rateLimitKV?: KVNamespace;
   rateLimitWritePolicy?: GitHubRateLimitWritePolicy;
   rateLimitKeyPrefix?: string;

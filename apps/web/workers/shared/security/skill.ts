@@ -23,6 +23,7 @@ export interface SecuritySkillRow {
   trending_score: number;
   tier: string;
   file_structure: string | null;
+  commit_sha?: string | null;
   updated_at: number;
 }
 
@@ -124,6 +125,7 @@ export async function loadSecuritySkill(
       s.repo_owner,
       s.repo_name,
       s.skill_path,
+      s.commit_sha,
       s.readme,
       s.visibility,
       s.source_type,
@@ -177,6 +179,7 @@ export async function loadSecuritySkills(
       s.repo_owner,
       s.repo_name,
       s.skill_path,
+      s.commit_sha,
       s.readme,
       s.visibility,
       s.source_type,
@@ -228,6 +231,7 @@ function mapLoadedSecuritySkillState(
     repo_owner: row.repo_owner,
     repo_name: row.repo_name,
     skill_path: row.skill_path,
+    commit_sha: row.commit_sha ?? null,
     readme: row.readme,
     visibility: row.visibility,
     source_type: row.source_type,

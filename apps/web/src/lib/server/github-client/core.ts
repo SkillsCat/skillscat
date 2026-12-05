@@ -1,6 +1,10 @@
 import type { GitHubRequestOptions, GitHubRateLimitWritePolicy } from './request';
 import { recordRateLimitFromHeaders, type GitHubRateLimitBucket } from './rate-limit-kv';
-import { orderGitHubTokenCandidates, resolveGitHubTokenCandidates } from './token-pool';
+import {
+  orderGitHubTokenCandidates,
+  recordLocalTokenRateLimit,
+  resolveGitHubTokenCandidates,
+} from './token-pool';
 
 export const DEFAULT_API_VERSION = '2022-11-28';
 export const DEFAULT_USER_AGENT = 'SkillsCat/1.0';
@@ -10,6 +14,8 @@ export const DEFAULT_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]
 
 export interface RawGitHubRequestOptions extends GitHubRequestOptions {
   retryRateLimit?: boolean;
+  /** Optional detector for body-level rate limits (e.g. GraphQL HTTP 200 RATE_LIMITED). */
+  isRateLimitedResponse?: (response: Response) => boolean | Promise<boolean>;
 }
 
 export interface GitHubResponseMetadata {
@@ -148,7 +154,8 @@ export function getGitHubRateLimitBucket(url: string): GitHubRateLimitBucket | n
   }
 
   if (parsed.pathname === '/graphql') return 'graphql';
-  if (parsed.pathname.startsWith('/search/')) return 'search';
+  if (parsed.pathname === '/search/code') return 'search';
+  if (parsed.pathname.startsWith('/search/')) return 'repo_search';
   return 'rest';
 }
 
@@ -172,6 +179,7 @@ export async function rawGitHubRequest(
 ): Promise<Response> {
   const {
     token,
+    fetch: fetchImpl = fetch,
     headers: extraHeaders,
     apiVersion = DEFAULT_API_VERSION,
     userAgent = DEFAULT_USER_AGENT,
@@ -179,11 +187,13 @@ export async function rawGitHubRequest(
     retryableStatuses,
     maxDelayMs = DEFAULT_MAX_DELAY_MS,
     retryRateLimit = true,
+    isRateLimitedResponse: detectRateLimit = isGitHubRateLimitResponse,
     cache: _cache,
     graphqlFallback: _graphqlFallback,
     endpointId,
     cacheTtlSeconds: _cacheTtlSeconds,
     viewerScoped: _viewerScoped,
+    publicCatalog: _publicCatalog,
     rateLimitKV,
     rateLimitWritePolicy,
     rateLimitKeyPrefix,
@@ -218,7 +228,7 @@ export async function rawGitHubRequest(
       });
 
       try {
-        const response = await fetch(url, {
+        const response = await fetchImpl(url, {
           ...requestInit,
           headers,
         });
@@ -264,16 +274,42 @@ export async function rawGitHubRequest(
       tokenIds: poolTokenIds,
     });
 
+    const rateLimited = await detectRateLimit(response);
+    if (rateLimitBucket) {
+      recordLocalTokenRateLimit(rateLimitKV, rateLimitBucket, candidate.id, response.headers, {
+        forceExhausted: rateLimited,
+      });
+    }
+
     const shouldRotateToNextToken = rateLimitBucket
       && orderedCandidates.length > 1
-      && isGitHubRateLimitResponse(response)
+      && rateLimited
       && index < orderedCandidates.length - 1;
 
     if (shouldRotateToNextToken) {
+      if (lastRateLimitedResponse) {
+        await lastRateLimitedResponse.body?.cancel().catch(() => undefined);
+      }
       lastRateLimitedResponse = response;
 
       if (rateLimitKV && shouldWriteRateLimitSnapshot(rateLimitWritePolicy, true)) {
-        await recordRateLimitFromHeaders(response.headers, rateLimitBucket, {
+        const headersToRecord = new Headers(response.headers);
+        const primaryRemaining = headersToRecord.get('x-ratelimit-remaining');
+        if (!primaryRemaining || primaryRemaining !== '0') {
+          const retrySec = parseRetryAfterSeconds(response.headers) ?? 60;
+          const secondaryResetSec = Math.floor(Date.now() / 1000) + retrySec;
+          const existingResetSec = Number(headersToRecord.get('x-ratelimit-reset'));
+          headersToRecord.set('x-ratelimit-remaining', '0');
+          if (!headersToRecord.has('x-ratelimit-limit')) headersToRecord.set('x-ratelimit-limit', '5000');
+          if (!headersToRecord.has('x-ratelimit-used')) headersToRecord.set('x-ratelimit-used', headersToRecord.get('x-ratelimit-limit') || '5000');
+          headersToRecord.set(
+            'x-ratelimit-reset',
+            String(Number.isFinite(existingResetSec) && existingResetSec > 0
+              ? Math.min(Math.floor(existingResetSec), secondaryResetSec)
+              : secondaryResetSec)
+          );
+        }
+        await recordRateLimitFromHeaders(headersToRecord, rateLimitBucket, {
           kv: rateLimitKV,
           keyPrefix: rateLimitKeyPrefix,
           endpointId,
@@ -282,6 +318,10 @@ export async function rawGitHubRequest(
       }
 
       continue;
+    }
+
+    if (lastRateLimitedResponse) {
+      await lastRateLimitedResponse.body?.cancel().catch(() => undefined);
     }
 
     return response;

@@ -47,6 +47,13 @@ export function isDurableObjectKvStore(kv: KVNamespace | undefined): kv is Durab
   return typeof candidate.getMany === 'function' && typeof candidate.putIfChanged === 'function';
 }
 
+const STATE_STORE_SCOPE = Symbol('state-store-scope');
+
+export function getStateStoreScopeKey(store: KVNamespace): object {
+  const scoped = store as KVNamespace & { [STATE_STORE_SCOPE]?: object };
+  return scoped[STATE_STORE_SCOPE] ?? store;
+}
+
 /**
  * Reuse immutable DO reads within one request or queue batch. Writes update the
  * local view immediately, so a rate-limit response can still move an exhausted
@@ -58,6 +65,7 @@ export function createMemoizedDurableObjectKvStore(
   const values = new Map<string, string | null>();
 
   return {
+    [STATE_STORE_SCOPE]: getStateStoreScopeKey(store),
     async get(key: string): Promise<string | null> {
       if (values.has(key)) return values.get(key) ?? null;
       const value = await store.get(key);
@@ -131,6 +139,7 @@ export function createDurableObjectKvStore(
   }
 
   return {
+    [STATE_STORE_SCOPE]: namespace,
     async get(key: string): Promise<string | null> {
       const result = await callStateDurableObject<{ value: string | null }>(
         namespace,

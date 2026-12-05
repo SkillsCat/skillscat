@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { fetchRawGitHubText } from '../src/lib/server/github-client/raw-file';
 import { getRateLimit } from '../src/lib/server/github-client/rest';
 import { githubRequest } from '../src/lib/server/github-client/request';
 import {
@@ -553,5 +554,111 @@ describe('github token pool', () => {
       remaining: 4999,
       tokenId: tokenAId,
     }));
+  });
+
+  it('keeps repository search and code search in separate rate-limit buckets', async () => {
+    const kv = new MemoryKv();
+    const resetAt = String(Math.floor(Date.now() / 1000) + 60);
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse({ items: [] }, 200, {
+        'x-ratelimit-limit': '10',
+        'x-ratelimit-remaining': '2',
+        'x-ratelimit-used': '8',
+        'x-ratelimit-reset': resetAt,
+      }))
+      .mockResolvedValueOnce(jsonResponse({ items: [] }, 200, {
+        'x-ratelimit-limit': '30',
+        'x-ratelimit-remaining': '29',
+        'x-ratelimit-used': '1',
+        'x-ratelimit-reset': resetAt,
+      }));
+
+    await githubRequest('https://api.github.com/search/code?q=SKILL.md', {
+      token: 'token-a',
+      rateLimitKV: kv as never,
+    });
+    await githubRequest('https://api.github.com/search/repositories?q=skill', {
+      token: 'token-a',
+      rateLimitKV: kv as never,
+    });
+
+    const tokenId = await getGitHubTokenId('token-a');
+    await expect(readRateLimitSnapshot('search', { kv: kv as never, tokenId })).resolves.toEqual(
+      expect.objectContaining({ remaining: 2 })
+    );
+    await expect(readRateLimitSnapshot('repo_search', { kv: kv as never, tokenId })).resolves.toEqual(
+      expect.objectContaining({ remaining: 29 })
+    );
+  });
+
+  it('balances consecutive requests across healthy tokens using in-memory header overlay without extra DO writes', async () => {
+    const kv = new MemoryKv();
+    const tokenAId = await getGitHubTokenId('token-a');
+    const tokenBId = await getGitHubTokenId('token-b');
+    const now = Date.now();
+    const resetAt = Math.floor(now / 1000) + 600;
+    for (const tokenId of [tokenAId, tokenBId]) {
+      await kv.put(getRateLimitKvKey('rest', undefined, { tokenId }), JSON.stringify({
+        bucket: 'rest', limit: 5000, remaining: 5000, used: 0,
+        resetAtEpochSec: resetAt, updatedAtEpochMs: now - 1000, source: 'rate_limit_api', tokenId,
+      }));
+    }
+    kv.putCalls = 0;
+
+    const seenAuth: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const auth = new Headers(init?.headers).get('Authorization') || '';
+      seenAuth.push(auth);
+      return jsonResponse({ ok: true }, 200, {
+        'x-ratelimit-limit': '5000',
+        'x-ratelimit-remaining': auth === 'Bearer token-a' ? '4999' : '4999',
+        'x-ratelimit-used': '1',
+        'x-ratelimit-reset': String(resetAt),
+      });
+    });
+
+    await githubRequest('https://api.github.com/repos/skillscat/one', {
+      token: ['token-a', 'token-b'],
+      rateLimitKV: kv as never,
+      rateLimitWritePolicy: 'rate_limit_only',
+    });
+    await githubRequest('https://api.github.com/repos/skillscat/two', {
+      token: ['token-a', 'token-b'],
+      rateLimitKV: kv as never,
+      rateLimitWritePolicy: 'rate_limit_only',
+    });
+
+    expect(seenAuth).toEqual(['Bearer token-a', 'Bearer token-b']);
+    expect(kv.putCalls).toBe(0);
+  });
+
+  it('fetches commit-pinned raw files with SHA-1 verification and falls back cleanly on mismatch', async () => {
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    const content = 'MIT\n';
+    // git hash-object for "MIT\n" => sha1("blob 4\0MIT\n")
+    const header = new TextEncoder().encode('blob 4\0MIT\n');
+    const digest = await crypto.subtle.digest('SHA-1', header);
+    const expectedBlobSha = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+
+    const fetchImpl = vi.fn(async () => new Response(content, { status: 200 })) as unknown as typeof fetch;
+    await expect(fetchRawGitHubText('org', 'repo', sha, 'LICENSE', {
+      maxBytes: 1024,
+      expectedBlobSha,
+      fetchImpl,
+    })).resolves.toBe(content);
+
+    await expect(fetchRawGitHubText('org', 'repo', sha, 'LICENSE', {
+      maxBytes: 1024,
+      expectedBlobSha: '0'.repeat(40),
+      fetchImpl,
+    })).resolves.toBeNull();
+
+    // Non-40-char refs never hit raw.githubusercontent.com.
+    fetchImpl.mockClear();
+    await expect(fetchRawGitHubText('org', 'repo', 'main', 'LICENSE', {
+      maxBytes: 1024,
+      fetchImpl,
+    })).resolves.toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

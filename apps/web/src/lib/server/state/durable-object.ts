@@ -30,7 +30,7 @@ interface StoredGitHubRateLimitReservation {
 interface GitHubRateLimitBudgetBody {
   keys: string[];
   reservationKey: string;
-  bucket: 'rest' | 'search' | 'graphql';
+  bucket: 'rest' | 'search' | 'repo_search' | 'graphql';
   requestCost: number;
   reservePerToken: number;
   maxAgeMs: number;
@@ -395,7 +395,7 @@ export class SkillscatStateDurableObject {
       || keys.length > 100
       || !reservationKey
       || reservationKey.length > 1800
-      || !['rest', 'search', 'graphql'].includes(bucket)
+      || !['rest', 'search', 'repo_search', 'graphql'].includes(bucket)
       || !Number.isFinite(requestCost)
       || requestCost < 0
       || !Number.isFinite(reservePerToken)

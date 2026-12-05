@@ -65,9 +65,9 @@ function canUseSharedCache(endpoint: ReturnType<typeof classifyGitHubEndpoint>, 
   if (method !== 'GET') return false;
   if (endpoint.cachePolicy !== 'shared') return false;
   if (endpoint.viewerScoped || options.viewerScoped) return false;
-  // Do not share cached responses across callers when auth is attached.
-  // Some REST GET endpoints can return private/token-scoped data.
-  if (hasAuthorizationContext(options)) return false;
+  // User OAuth / non-catalog authenticated calls can return private/viewer-scoped data.
+  // Platform public-catalog tokens explicitly opt in via publicCatalog: true.
+  if (hasAuthorizationContext(options) && !options.publicCatalog) return false;
   return true;
 }
 
@@ -97,8 +97,36 @@ async function getCacheOrNull(request: Request): Promise<Response | null> {
   }
 }
 
-async function putCacheIfPossible(request: Request, response: Response, ttlSeconds: number): Promise<void> {
+async function isSafeToShareCacheResponse(
+  endpoint: ReturnType<typeof classifyGitHubEndpoint>,
+  response: Response
+): Promise<boolean> {
+  if (!response.ok) return false;
+  // Never store non-public repository metadata in the shared catalog cache.
+  if (endpoint.id === 'repos_get') {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      try {
+        const body = await response.clone().json() as { private?: unknown; visibility?: unknown };
+        if (body.private === true || body.visibility === 'private' || body.visibility === 'internal') {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function putCacheIfPossible(
+  request: Request,
+  response: Response,
+  ttlSeconds: number,
+  endpoint?: ReturnType<typeof classifyGitHubEndpoint>
+): Promise<void> {
   try {
+    if (endpoint && !(await isSafeToShareCacheResponse(endpoint, response))) return;
     await caches.default.put(request, cloneResponseWithCacheHeaders(response.clone(), ttlSeconds));
   } catch {
     // Cache API unavailable in local dev or write failed. Ignore.
@@ -260,6 +288,12 @@ export async function sendGitHubRequestThroughGateway(
   }
 
   if (cachedResponse) {
+    // Immutable 40-char Git SHA endpoints (blobs, trees, commits, ref-pinned license)
+    // can be served straight from Cache API with zero GitHub API calls.
+    if (endpoint.immutableBySha) {
+      return cachedResponse;
+    }
+
     const validators = endpoint.supportsConditionalGet ? getConditionalValidators(cachedResponse) : { etag: null, lastModified: null };
 
     if (!validators.etag && !validators.lastModified) {
@@ -271,20 +305,23 @@ export async function sendGitHubRequestThroughGateway(
     await maybeRecordRateLimitFromResponse(url, conditionalResponse, conditionalOptions);
 
     if (conditionalResponse.status === 304) {
+      void conditionalResponse.body?.cancel().catch(() => undefined);
       return cachedResponse;
     }
+
+    void cachedResponse.body?.cancel().catch(() => undefined);
 
     if (isGitHubRateLimitResponse(conditionalResponse)) {
       const fallback = await maybeGraphqlFallback(url, method, options, endpoint, conditionalResponse.clone());
       if (fallback) {
-        if (cacheRequest) await putCacheIfPossible(cacheRequest, fallback.clone(), fallbackCacheTtl);
+        if (cacheRequest) await putCacheIfPossible(cacheRequest, fallback.clone(), fallbackCacheTtl, endpoint);
         return fallback;
       }
       return conditionalResponse;
     }
 
     if (conditionalResponse.ok && cacheRequest) {
-      await putCacheIfPossible(cacheRequest, conditionalResponse.clone(), cacheTtl);
+      await putCacheIfPossible(cacheRequest, conditionalResponse.clone(), cacheTtl, endpoint);
     }
 
     return conditionalResponse;
@@ -296,14 +333,14 @@ export async function sendGitHubRequestThroughGateway(
   if (isGitHubRateLimitResponse(response)) {
     const fallback = await maybeGraphqlFallback(url, method, options, endpoint, response.clone());
     if (fallback) {
-      if (cacheRequest) await putCacheIfPossible(cacheRequest, fallback.clone(), fallbackCacheTtl);
+      if (cacheRequest) await putCacheIfPossible(cacheRequest, fallback.clone(), fallbackCacheTtl, endpoint);
       return fallback;
     }
     return response;
   }
 
   if (response.ok && sharedCacheEnabled && cacheRequest) {
-    await putCacheIfPossible(cacheRequest, response.clone(), cacheTtl);
+    await putCacheIfPossible(cacheRequest, response.clone(), cacheTtl, endpoint);
   }
 
   return response;

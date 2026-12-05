@@ -163,3 +163,44 @@ describe('repo metadata queries', () => {
     ).resolves.toBeNull();
   });
 });
+
+describe('repository visibility observations', () => {
+  it('reports explicit non-public repositories and per-alias not-found once per repo and ignores unrelated nulls', async () => {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({
+      data: { repo0:{visibility:'PUBLIC',stargazerCount:1,forkCount:0}, repo1:{visibility:'PRIVATE'},
+        repo2:{visibility:'INTERNAL'}, repo3:null, repo4:null },
+      errors: [{type:'NOT_FOUND',path:['repo3'],message:'Could not resolve to a Repository with the name x.'}],
+    }));
+    const onUnavailable = vi.fn(async()=>{});
+    const repos = ['yes','private','internal','deleted','unknown','deleted'].map((name,i)=>({owner:'o',name,id:String(i)}));
+    const live = await graphqlBatchRepoMetadata(repos,{token:'test-token',onUnavailable});
+    expect([...live.keys()]).toEqual(['0']);
+    expect(onUnavailable.mock.calls).toEqual([
+      [expect.objectContaining({name:'private'}),'nonpublic'],[expect.objectContaining({name:'internal'}),'nonpublic'],
+      [expect.objectContaining({name:'deleted'}),'not_found'],
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rotates to the next token when GraphQL returns an HTTP 200 RATE_LIMITED error', async () => {
+    const seenAuth: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const auth = new Headers(init?.headers).get('Authorization') || '';
+      seenAuth.push(auth);
+      if (auth === 'Bearer token-a') {
+        return jsonResponse({
+          errors: [{ type: 'RATE_LIMITED', message: 'API rate limit already exceeded' }],
+        }, 200);
+      }
+      return jsonResponse({ data: { viewer: { login: 'ok' } } }, 200);
+    });
+
+    const result = await githubGraphqlRequest<{ viewer: { login: string } }>(
+      'query { viewer { login } }',
+      undefined,
+      { token: ['token-a', 'token-b'] }
+    );
+    expect(result.data.viewer.login).toBe('ok');
+    expect(seenAuth).toEqual(['Bearer token-a', 'Bearer token-b']);
+  });
+});

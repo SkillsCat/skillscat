@@ -4,15 +4,19 @@ import {
   type GitHubRateLimitBucket,
   type GitHubRateLimitSnapshot,
 } from './rate-limit-kv';
+import { getStateStoreScopeKey } from '../state/client';
 
 const TOKEN_SPLIT_PATTERN = /[\n,]+/;
 const TOKEN_HEALTH_MAX_AGE_MS = 5 * 60 * 1000;
 
 const tokenIdCache = new Map<string, Promise<string>>();
+const localTokenOverlayByScope = new WeakMap<object, Map<string, GitHubRateLimitSnapshot>>();
 
 export interface GitHubTokenEnv {
   GITHUB_TOKEN?: string;
   GITHUB_TOKENS?: string;
+  /** Optional dedicated pool for user-facing web requests so background workers cannot starve interactive flows. */
+  GITHUB_INTERACTIVE_TOKENS?: string;
   KV?: KVNamespace;
   STATE_DO?: DurableObjectNamespace;
 }
@@ -78,12 +82,86 @@ export function parseGitHubTokenInput(input: GitHubTokenInput): string[] {
   );
 }
 
-export function getGitHubTokenInputFromEnv(env: GitHubTokenEnv | null | undefined): string | undefined {
+export function getGitHubTokenInputFromEnv(
+  env: GitHubTokenEnv | null | undefined,
+  options?: { interactive?: boolean }
+): string | undefined {
+  if (options?.interactive) {
+    const interactive = env?.GITHUB_INTERACTIVE_TOKENS?.trim();
+    if (interactive) return interactive;
+  }
+
   const pooled = env?.GITHUB_TOKENS?.trim();
   if (pooled) return pooled;
 
   const single = env?.GITHUB_TOKEN?.trim();
   return single || undefined;
+}
+
+export function recordLocalTokenRateLimit(
+  kv: KVNamespace | undefined,
+  bucket: GitHubRateLimitBucket,
+  tokenId: string,
+  headers: Headers,
+  options?: { forceExhausted?: boolean; nowMs?: number }
+): void {
+  if (!kv) return;
+  const nowMs = options?.nowMs ?? Date.now();
+  const limitRaw = headers.get('x-ratelimit-limit');
+  const remainingRaw = headers.get('x-ratelimit-remaining');
+  const usedRaw = headers.get('x-ratelimit-used');
+  const resetRaw = headers.get('x-ratelimit-reset');
+  const retryAfterRaw = headers.get('retry-after');
+
+  const parsedRemaining = remainingRaw !== null && remainingRaw !== '' ? Number(remainingRaw) : Number.NaN;
+  const parsedReset = resetRaw !== null && resetRaw !== '' ? Number(resetRaw) : Number.NaN;
+  const parsedRetryAfter = retryAfterRaw !== null && retryAfterRaw !== '' ? Number(retryAfterRaw) : Number.NaN;
+
+  const remaining = options?.forceExhausted
+    ? 0
+    : Number.isFinite(parsedRemaining)
+      ? Math.max(0, Math.floor(parsedRemaining))
+      : null;
+  if (remaining === null) return;
+
+  const nowSec = Math.floor(nowMs / 1000);
+  const isSecondaryLimit = Boolean(
+    options?.forceExhausted && (!Number.isFinite(parsedRemaining) || parsedRemaining > 0)
+  );
+  const secondaryResetSec = Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
+    ? nowSec + Math.ceil(parsedRetryAfter)
+    : nowSec + 60;
+  const resetAtEpochSec = isSecondaryLimit
+    ? (Number.isFinite(parsedReset) && parsedReset > 0
+      ? Math.min(Math.floor(parsedReset), secondaryResetSec)
+      : secondaryResetSec)
+    : Number.isFinite(parsedReset) && parsedReset > 0
+      ? Math.floor(parsedReset)
+      : Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
+        ? nowSec + Math.ceil(parsedRetryAfter)
+        : nowSec + 60;
+
+  const parsedLimit = limitRaw !== null && limitRaw !== '' ? Number(limitRaw) : Number.NaN;
+  const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : Math.max(remaining, 1);
+  const parsedUsed = usedRaw !== null && usedRaw !== '' ? Number(usedRaw) : Number.NaN;
+  const used = Number.isFinite(parsedUsed) && parsedUsed >= 0 ? Math.floor(parsedUsed) : Math.max(0, limit - remaining);
+
+  const scope = getStateStoreScopeKey(kv);
+  let bucketMap = localTokenOverlayByScope.get(scope);
+  if (!bucketMap) {
+    bucketMap = new Map();
+    localTokenOverlayByScope.set(scope, bucketMap);
+  }
+  bucketMap.set(`${bucket}:${tokenId}`, {
+    bucket,
+    limit,
+    remaining,
+    used,
+    resetAtEpochSec,
+    updatedAtEpochMs: nowMs,
+    source: 'headers',
+    tokenId,
+  });
 }
 
 export function hasGitHubTokenConfigured(env: GitHubTokenEnv | null | undefined): boolean {
@@ -176,8 +254,13 @@ export async function orderGitHubTokenCandidates(
     tokenIds: candidates.map((candidate) => candidate.id),
   });
 
+  const localOverlay = localTokenOverlayByScope.get(getStateStoreScopeKey(options.kv));
   const entries = candidates.map((candidate, index) => {
-    const snapshot = snapshots[index] ?? null;
+    const persisted = snapshots[index] ?? null;
+    const local = localOverlay?.get(`${options.bucket}:${candidate.id}`) ?? null;
+    const snapshot = local && (!persisted || local.updatedAtEpochMs > persisted.updatedAtEpochMs)
+      ? local
+      : persisted;
 
     return {
       candidate,

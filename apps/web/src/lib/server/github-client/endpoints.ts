@@ -15,6 +15,7 @@ export type GitHubEndpointId =
   | 'repos_commits_list'
   | 'repos_git_blob_get'
   | 'repos_git_tree_get'
+  | 'repos_license_get'
   | 'users_get'
   | 'orgs_get';
 
@@ -24,6 +25,8 @@ export interface GitHubEndpointPolicy {
   supportsConditionalGet: boolean;
   supportsGraphqlFallback: boolean;
   viewerScoped: boolean;
+  /** Content-addressed by an immutable 40-char Git SHA; safe to serve directly from Cache API without conditional GET. */
+  immutableBySha?: boolean;
   cacheTtlSeconds?: number;
   fallbackCacheTtlSeconds?: number;
 }
@@ -217,37 +220,60 @@ export function classifyGitHubEndpoint(url: URL, methodInput?: string): GitHubEn
     }
 
     if (parts[3] === 'commits' && parts.length >= 5) {
+      const ref = parts.slice(4).join('/');
+      const isSha = /^[a-f0-9]{40}$/i.test(ref);
       return {
         id: 'repos_commit_get',
         cachePolicy: 'shared',
         supportsConditionalGet: true,
         supportsGraphqlFallback: true,
         viewerScoped: false,
-        cacheTtlSeconds: 300,
+        immutableBySha: isSha,
+        cacheTtlSeconds: isSha ? 86400 : 300,
         fallbackCacheTtlSeconds: 60,
       };
     }
 
     if (parts[3] === 'git' && parts[4] === 'blobs' && parts.length >= 6) {
+      const sha = parts[5];
+      const isSha = /^[a-f0-9]{40}$/i.test(sha);
       return {
         id: 'repos_git_blob_get',
         cachePolicy: 'shared',
         supportsConditionalGet: true,
         supportsGraphqlFallback: true,
         viewerScoped: false,
-        cacheTtlSeconds: 3600,
+        immutableBySha: isSha,
+        cacheTtlSeconds: isSha ? 86400 : 3600,
         fallbackCacheTtlSeconds: 60,
       };
     }
 
     if (parts[3] === 'git' && parts[4] === 'trees') {
+      const sha = parts[5] || '';
+      const isSha = /^[a-f0-9]{40}$/i.test(sha);
       return {
         id: 'repos_git_tree_get',
         cachePolicy: 'shared',
         supportsConditionalGet: true,
         supportsGraphqlFallback: false,
         viewerScoped: false,
-        cacheTtlSeconds: 60,
+        immutableBySha: isSha,
+        cacheTtlSeconds: isSha ? 86400 : 60,
+      };
+    }
+
+    if (parts[3] === 'license' && parts.length === 4) {
+      const ref = url.searchParams.get('ref') || '';
+      const isSha = /^[a-f0-9]{40}$/i.test(ref);
+      return {
+        id: 'repos_license_get',
+        cachePolicy: 'shared',
+        supportsConditionalGet: true,
+        supportsGraphqlFallback: false,
+        viewerScoped: false,
+        immutableBySha: isSha,
+        cacheTtlSeconds: isSha ? 86400 : 3600,
       };
     }
   }
@@ -270,6 +296,7 @@ interface GraphQLRepoOwner {
 }
 
 interface GraphQLRepositoryDetail {
+  visibility: string;
   databaseId?: number | null;
   name: string;
   owner: GraphQLRepoOwner;
@@ -299,6 +326,8 @@ function synthesizeRepoRest(owner: string, repo: string, repository: GraphQLRepo
     id: repoId,
     name: repository.name,
     full_name: `${owner}/${repo}`,
+    visibility: repository.visibility?.toLowerCase() ?? 'unknown',
+    private: repository.visibility !== 'PUBLIC',
     owner: {
       login: repository.owner.login,
       id: ownerId,
@@ -351,6 +380,7 @@ async function fallbackRepoGet(ctx: GitHubRestFallbackContext): Promise<Response
       forkCount
       watchers { totalCount }
       primaryLanguage { name }
+      visibility
       licenseInfo { key name spdxId }
       repositoryTopics(first: 100) { nodes { topic { name } } }
       defaultBranchRef { name }
@@ -358,6 +388,7 @@ async function fallbackRepoGet(ctx: GitHubRestFallbackContext): Promise<Response
   }`;
 
   const { data } = await githubGraphqlRequest<{ repository: GraphQLRepositoryDetail | null }>(query, repoInfo, {
+    fetch: ctx.options.fetch,
     token: ctx.options.token,
     userAgent: ctx.options.userAgent,
     apiVersion: ctx.options.apiVersion,
@@ -393,6 +424,7 @@ async function fallbackUserGet(ctx: GitHubRestFallbackContext): Promise<Response
       avatarUrl: string;
     } | null;
   }>(query, { login }, {
+    fetch: ctx.options.fetch,
     token: ctx.options.token,
     userAgent: ctx.options.userAgent,
     apiVersion: ctx.options.apiVersion,
@@ -415,6 +447,7 @@ async function fallbackOrgGet(ctx: GitHubRestFallbackContext): Promise<Response 
   if (!login) return null;
   const query = `query($login: String!) { organization(login: $login) { databaseId login avatarUrl } }`;
   const { data } = await githubGraphqlRequest<{ organization: { databaseId: number | null; login: string; avatarUrl: string } | null }>(query, { login }, {
+    fetch: ctx.options.fetch,
     token: ctx.options.token,
     userAgent: ctx.options.userAgent,
     apiVersion: ctx.options.apiVersion,
@@ -501,6 +534,7 @@ async function fetchRepositoryObject(
     query,
     { owner, name: repo, expression },
     {
+      fetch: options.fetch,
       token: options.token,
       userAgent: options.userAgent,
       apiVersion: options.apiVersion,
@@ -598,6 +632,7 @@ async function fallbackCommitGet(ctx: GitHubRestFallbackContext): Promise<Respon
   const { data } = await githubGraphqlRequest<{
     repository: { object: { __typename: string; oid?: string; committedDate?: string } | null } | null;
   }>(query, { owner, name: repo, expression: ref }, {
+    fetch: ctx.options.fetch,
     token: ctx.options.token,
     userAgent: ctx.options.userAgent,
     apiVersion: ctx.options.apiVersion,
@@ -682,6 +717,7 @@ async function fallbackCommitsList(ctx: GitHubRestFallbackContext): Promise<Resp
       } | null;
     } | null;
   }>(query, { owner: repoInfo.owner, name: repoInfo.repo, path, ...(sha ? { oid: sha } : {}) }, {
+    fetch: ctx.options.fetch,
     token: ctx.options.token,
     userAgent: ctx.options.userAgent,
     apiVersion: ctx.options.apiVersion,

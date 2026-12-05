@@ -6,6 +6,8 @@ import {
 const GITHUB_API_BASE = 'https://api.github.com';
 
 export interface GitHubFetchOptions {
+  fetch?: typeof fetch;
+  graphqlFallback?: 'off' | 'auto';
   token?: string | string[];
   apiVersion?: string;
   userAgent?: string;
@@ -38,6 +40,8 @@ export async function githubFetch<T>(
   } = options;
 
   const response = await githubRequest(url, {
+    fetch: options.fetch,
+    graphqlFallback: options.graphqlFallback,
     token,
     apiVersion,
     userAgent,

@@ -43,6 +43,8 @@ export interface GitHubCommit {
 }
 
 export interface GitHubRepo {
+  private?: boolean;
+  visibility?: string;
   id: number;
   name: string;
   full_name: string;
@@ -93,6 +95,10 @@ export interface GitHubRepoData {
 }
 
 export interface GitHubGraphQLRepoData {
+  visibility?: string;
+  nameWithOwner?: string;
+  defaultBranchRef?: { target?: { oid: string } | null } | null;
+  licenseInfo?: { spdxId?: string | null } | null;
   stargazerCount: number;
   forkCount: number;
   pushedAt: string | null;

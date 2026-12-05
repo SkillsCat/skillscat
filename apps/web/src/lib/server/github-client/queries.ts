@@ -1,4 +1,4 @@
-import { githubGraphqlRequest, type GitHubGraphqlRequestOptions } from './graphql';
+import { graphQLErrorLooksNotFound, githubGraphqlRequest, type GraphQLErrorItem, type GitHubGraphqlRequestOptions } from './graphql';
 
 export interface BatchRepoInput {
   owner: string;
@@ -7,6 +7,10 @@ export interface BatchRepoInput {
 }
 
 export interface BatchRepoMetadata {
+  visibility?: string;
+  nameWithOwner?: string;
+  defaultBranchRef?: { target?: { oid: string } | null } | null;
+  licenseInfo?: { spdxId?: string | null } | null;
   stargazerCount: number;
   forkCount: number;
   pushedAt: string | null;
@@ -18,6 +22,10 @@ export interface BatchRepoMetadata {
 
 export interface GitHubBatchRepoMetadataOptions extends GitHubGraphqlRequestOptions {
   includeExtendedMetadata?: boolean;
+  includePublicHead?: boolean;
+  includeLicenseHints?: boolean;
+  onUnavailable?: (repo: BatchRepoInput, reason: 'nonpublic' | 'not_found') => Promise<void>;
+  onChunkError?: (chunk: BatchRepoInput[], error: unknown) => void;
   continueOnChunkError?: boolean;
 }
 
@@ -54,6 +62,10 @@ export async function graphqlBatchRepoMetadata(
 ): Promise<Map<string, BatchRepoMetadata>> {
   const {
     includeExtendedMetadata = true,
+    includePublicHead = false,
+    includeLicenseHints = false,
+    onUnavailable,
+    onChunkError,
     continueOnChunkError = false,
     ...requestOptions
   } = options;
@@ -85,6 +97,9 @@ export async function graphqlBatchRepoMetadata(
         stargazerCount
         forkCount
         pushedAt
+        ${onUnavailable || includePublicHead ? 'visibility' : ''}
+        ${includePublicHead ? 'nameWithOwner defaultBranchRef { target { oid } }' : ''}
+        ${includeLicenseHints ? 'licenseInfo { spdxId }' : ''}
         ${includeExtendedMetadata ? `description
         repositoryTopics(first: 10) {
           nodes { topic { name } }
@@ -94,8 +109,9 @@ export async function graphqlBatchRepoMetadata(
 
     const query = `query { ${repoQueries} }`;
     let data: Record<string, BatchRepoMetadata | null>;
+    let errors: GraphQLErrorItem[];
     try {
-      ({ data } = await githubGraphqlRequest<Record<string, BatchRepoMetadata | null>>(query, undefined, {
+      ({ data, errors } = await githubGraphqlRequest<Record<string, BatchRepoMetadata | null>>(query, undefined, {
         ...requestOptions,
         allowPartialData: true,
       }));
@@ -103,18 +119,29 @@ export async function graphqlBatchRepoMetadata(
       if (!continueOnChunkError) {
         throw error;
       }
+      onChunkError?.(chunk.flatMap((repo) => repo.ids.map((id) => ({ owner: repo.owner, name: repo.name, id }))), error);
       console.error('GitHub GraphQL metadata chunk failed:', error);
       continue;
     }
 
-    chunk.forEach((repo, idx) => {
-      const repoData = data[`repo${idx}`];
-      if (!repoData) return;
-
-      for (const id of repo.ids) {
-        results.set(id, repoData);
+    for (const [idx, repo] of chunk.entries()) {
+      const alias = `repo${idx}`;
+      const repoData = data?.[alias];
+      if (onUnavailable && (repoData?.visibility === 'PRIVATE' || repoData?.visibility === 'INTERNAL')) {
+        await onUnavailable(repo, 'nonpublic');
+        continue;
       }
-    });
+      if (!repoData) {
+        // Only per-repository NOT_FOUND errors identify a missing repository.
+        // Rate limits, whole-query failures and unrelated nulls never remove data.
+        if (onUnavailable && errors?.some(e => e.path?.length === 1 && e.path[0] === alias
+          && graphQLErrorLooksNotFound(e))) {
+          await onUnavailable(repo, 'not_found');
+        }
+        continue;
+      }
+      for (const id of repo.ids) results.set(id, repoData);
+    }
   }
 
   return results;

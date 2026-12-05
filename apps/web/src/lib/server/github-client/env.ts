@@ -16,6 +16,10 @@ export type GitHubRequestEnv = GitHubTokenEnv & {
 interface GitHubRequestAuthOptions {
   includeRateLimitKV?: boolean;
   rateLimitMode?: 'off' | 'read_only' | 'read_write' | 'rate_limit_only';
+  /** Set true for user-facing interactive web routes to prefer GITHUB_INTERACTIVE_TOKENS when configured. */
+  interactive?: boolean;
+  /** Set false to opt out of shared public-catalog conditional caching. Defaults to true for platform tokens. */
+  publicCatalog?: boolean;
 }
 
 export function hasGitHubAuthConfigured(env: GitHubRequestEnv | null | undefined): boolean {
@@ -46,13 +50,13 @@ export function withGitHubRateLimitKVOverride<T extends GitHubRequestEnv>(
 export function getGitHubRequestAuthFromEnv(
   env: GitHubRequestEnv | null | undefined,
   options: GitHubRequestAuthOptions = {}
-): Pick<GitHubRequestOptions, 'token' | 'rateLimitKV' | 'rateLimitWritePolicy'> {
+): Pick<GitHubRequestOptions, 'token' | 'rateLimitKV' | 'rateLimitWritePolicy' | 'publicCatalog'> {
   const rateLimitMode = options.rateLimitMode
     ?? (options.includeRateLimitKV ? 'read_write' : 'rate_limit_only');
   const rateLimitKV = rateLimitMode === 'off' ? undefined : getGitHubRateLimitKVFromEnv(env);
 
   return {
-    token: getGitHubTokenInputFromEnv(env),
+    token: getGitHubTokenInputFromEnv(env, { interactive: options.interactive }),
     // Keep pooled-token budget awareness by default, but avoid writing snapshots
     // on successful requests unless a caller explicitly opts into read/write mode.
     rateLimitKV,
@@ -61,5 +65,6 @@ export function getGitHubRequestAuthFromEnv(
       : rateLimitMode === 'rate_limit_only'
         ? 'rate_limit_only'
         : 'off',
+    publicCatalog: options.publicCatalog ?? true,
   };
 }

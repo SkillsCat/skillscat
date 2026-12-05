@@ -54,6 +54,7 @@ export class GitHubGraphqlError extends Error {
 }
 
 export interface GitHubGraphqlRequestOptions {
+  fetch?: typeof fetch;
   token?: string | string[];
   userAgent?: string;
   apiVersion?: string;
@@ -87,7 +88,7 @@ function graphQLErrorLooksRateLimited(error: GraphQLErrorItem): boolean {
     || type.includes('abuse');
 }
 
-function graphQLErrorLooksNotFound(error: GraphQLErrorItem): boolean {
+export function graphQLErrorLooksNotFound(error: GraphQLErrorItem): boolean {
   const message = (error.message || '').toLowerCase();
   const type = (error.type || error.extensions?.type || error.extensions?.code || '').toLowerCase();
 
@@ -106,6 +107,7 @@ export async function githubGraphqlRequest<TData, TVariables = Record<string, un
   options: GitHubGraphqlRequestOptions = {}
 ): Promise<{ data: TData; response: Response; errors: GraphQLErrorItem[] }> {
   const response = await rawGitHubRequest(GITHUB_GRAPHQL_URL, {
+    fetch: options.fetch,
     method: 'POST',
     token: options.token,
     userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
@@ -118,6 +120,17 @@ export async function githubGraphqlRequest<TData, TVariables = Record<string, un
     maxRetries: options.maxRetries ?? 0,
     maxDelayMs: options.maxDelayMs,
     retryRateLimit: false,
+    isRateLimitedResponse: async (res) => {
+      if (isGitHubRateLimitResponse(res)) return true;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) return false;
+      try {
+        const body = await res.clone().json() as GraphQLResponseEnvelope<unknown>;
+        return envelopeLooksRateLimited(body);
+      } catch {
+        return false;
+      }
+    },
     cache: 'off',
     graphqlFallback: 'off',
     endpointId: options.endpointId ?? 'graphql',
@@ -139,7 +152,28 @@ export async function githubGraphqlRequest<TData, TVariables = Record<string, un
   }
 
   if (shouldWriteGraphqlRateLimitSnapshot(options.rateLimitWritePolicy, response, envelope)) {
-    await recordRateLimitFromHeaders(response.headers, 'graphql', {
+    const rateLimitedBody = envelope ? envelopeLooksRateLimited(envelope) : false;
+    const headersToRecord = rateLimitedBody ? new Headers(response.headers) : response.headers;
+    if (rateLimitedBody) {
+      const primaryRemaining = headersToRecord.get('x-ratelimit-remaining');
+      const retrySec = parseRetryAfterSeconds(response.headers) ?? 60;
+      const secondaryResetSec = Math.floor(Date.now() / 1000) + retrySec;
+      const existingResetSec = Number(headersToRecord.get('x-ratelimit-reset'));
+      headersToRecord.set('x-ratelimit-remaining', '0');
+      if (!headersToRecord.has('x-ratelimit-limit')) headersToRecord.set('x-ratelimit-limit', '5000');
+      if (!headersToRecord.has('x-ratelimit-used')) headersToRecord.set('x-ratelimit-used', headersToRecord.get('x-ratelimit-limit') || '5000');
+      if (primaryRemaining !== '0') {
+        headersToRecord.set(
+          'x-ratelimit-reset',
+          String(Number.isFinite(existingResetSec) && existingResetSec > 0
+            ? Math.min(Math.floor(existingResetSec), secondaryResetSec)
+            : secondaryResetSec)
+        );
+      } else if (!headersToRecord.has('x-ratelimit-reset')) {
+        headersToRecord.set('x-ratelimit-reset', String(secondaryResetSec));
+      }
+    }
+    await recordRateLimitFromHeaders(headersToRecord, 'graphql', {
       kv: options.rateLimitKV,
       keyPrefix: options.rateLimitKeyPrefix,
       endpointId: options.endpointId ?? 'graphql',
