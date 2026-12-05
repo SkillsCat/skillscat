@@ -4,6 +4,7 @@
   import { goto } from '$app/navigation';
   import { useSession } from '$lib/auth-client';
   import { useI18n } from '$lib/i18n/runtime';
+  import { supportCopy } from '$lib/i18n/support';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import {
     SparklesIcon,
@@ -11,6 +12,7 @@
     Key01Icon,
     UserCircleIcon,
     Mail01Icon,
+    Comment01Icon,
   } from '@hugeicons/core-free-icons';
 
   interface Props {
@@ -25,10 +27,10 @@
   const messages = $derived(i18n.messages());
   const unreadCount = $derived(data.unreadCount ?? 0);
 
-  // Auth guard - redirect to home if not authenticated
+  // Auth guard - redirect if not authenticated
   $effect(() => {
     if (!$session.isPending && !$session.data?.user) {
-      goto('/');
+      goto($page.url.pathname === '/user/feedback' ? '/support' : '/');
     }
   });
 
@@ -37,6 +39,7 @@
     { href: '/user/messages', label: messages.settingsLayout.messages, icon: Mail01Icon, badge: true },
     { href: '/user/organizations', label: messages.settingsLayout.organizations, icon: Building06Icon },
     { href: '/user/tokens', label: messages.settingsLayout.apiTokens, icon: Key01Icon },
+    { href: '/user/feedback', label: supportCopy[i18n.locale()].tab, icon: Comment01Icon },
     { href: '/user/account', label: messages.settingsLayout.account, icon: UserCircleIcon },
   ]);
 
@@ -49,6 +52,7 @@
   // Scroll active tab into view on mobile
   $effect(() => {
     $page.url.pathname;
+    i18n.locale();
     tick().then(() => {
       if (!navEl) return;
       const active = navEl.querySelector('.nav-item-active') as HTMLElement | null;
@@ -78,6 +82,7 @@
             href={i18n.href(item.href)}
             class="nav-item"
             class:nav-item-active={isActive(item.href)}
+            aria-current={isActive(item.href) ? 'page' : undefined}
           >
             <HugeiconsIcon icon={item.icon} size={18} />
             {item.label}

@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import { useI18n } from '$lib/i18n/runtime';
+  import { supportCopy } from '$lib/i18n/support';
   import type { CurrentUser } from '$lib/types';
   import { fly } from 'svelte/transition';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
@@ -12,7 +13,8 @@
     Settings01Icon,
     Logout01Icon,
     SparklesIcon,
-    Mail01Icon
+    Mail01Icon,
+    Comment01Icon
   } from '@hugeicons/core-free-icons';
 
   interface Props {
@@ -96,6 +98,10 @@
                 <a href={i18n.href('/user/account')} class="dropdown-item">
                   <HugeiconsIcon icon={Settings01Icon} size={16} />
                   {messages.userMenu.settings}
+                </a>
+                <a href={i18n.href('/user/feedback')} class="dropdown-item">
+                  <HugeiconsIcon icon={Comment01Icon} size={16} />
+                  {supportCopy[i18n.locale()].tab}
                 </a>
               </DropdownMenu.Group>
 

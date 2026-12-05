@@ -58,6 +58,7 @@
 
 /* ===== CSS 变量标准 (shadcn/bits-ui 兼容) ===== */
 :root {
+  color-scheme: light;
   /* ===== 背景色 (shadcn 兼容) ===== */
   --background: oklch(97.5% 0.015 85);
   --card: oklch(99% 0.008 85);
@@ -176,6 +177,7 @@
 
 /* ===== 暗色主题 ===== */
 :root.dark {
+  color-scheme: dark;
   /* ===== 背景色 (shadcn 兼容) ===== */
   --background: oklch(15% 0.015 85);
   --card: oklch(18% 0.02 85);

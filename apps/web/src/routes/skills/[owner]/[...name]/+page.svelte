@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rightsCopy } from '$lib/i18n/rights';
   import { onMount, tick } from 'svelte';
   import SEO from '$lib/components/common/SEO.svelte';
   import ReadmeBody from '$lib/components/skill/ReadmeBody.svelte';
@@ -994,6 +995,10 @@
           </a>
         {/if}
       </div>
+      <a
+        class="mt-3 inline-block text-sm text-fg-muted hover:text-fg underline underline-offset-2 transition-colors"
+        href={i18n.href('/support')}
+      >{rightsCopy[i18n.locale()].title}</a>
     {/snippet}
 
     {#snippet renderInstallCard()}

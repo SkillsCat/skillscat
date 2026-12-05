@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rightsCopy } from '$lib/i18n/rights';
   import Logo from '$lib/components/common/Logo.svelte';
   import LocaleSwitcher from '$lib/components/ui/LocaleSwitcher.svelte';
   import { useI18n } from '$lib/i18n/runtime';
@@ -90,6 +91,9 @@
             <a href={i18n.href('/privacy')} class="text-fg-muted hover:text-fg transition-colors">{messages.footer.privacyPolicy}</a>
           </li>
           <li>
+            <a href={i18n.href('/support')} class="text-fg-muted hover:text-fg transition-colors">{rightsCopy[i18n.locale()].title}</a>
+          </li>
+          <li>
             <a href={i18n.href('/terms')} class="text-fg-muted hover:text-fg transition-colors">{messages.footer.termsOfService}</a>
           </li>
         </ul>
@@ -106,11 +110,10 @@
         <p class="text-sm text-fg-subtle">
           © {new Date().getFullYear()} SkillsCat. {messages.footer.openSourceNotice}
         </p>
-        <div class="flex items-center gap-3 md:hidden text-sm">
+        <div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 md:hidden text-sm">
           <a href={i18n.href('/docs')} class="text-fg-subtle hover:text-fg transition-colors">{messages.footer.docs}</a>
-          <span class="text-fg-subtle">·</span>
           <a href={i18n.href('/privacy')} class="text-fg-subtle hover:text-fg transition-colors">{messages.footer.privacy}</a>
-          <span class="text-fg-subtle">·</span>
+          <a href={i18n.href('/support')} class="text-fg-subtle hover:text-fg transition-colors">{rightsCopy[i18n.locale()].title}</a>
           <a href={i18n.href('/terms')} class="text-fg-subtle hover:text-fg transition-colors">{messages.footer.terms}</a>
         </div>
       </div>

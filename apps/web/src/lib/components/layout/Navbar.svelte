@@ -8,6 +8,7 @@
   import { stripSeoLocale } from '$lib/seo/locale-path';
   import { buildSkillPath } from '$lib/skill-path';
   import { useI18n } from '$lib/i18n/runtime';
+  import { supportCopy } from '$lib/i18n/support';
   import type { CurrentUser } from '$lib/types';
   import { navigating, page } from '$app/stores';
   import { goto } from '$app/navigation';
@@ -24,6 +25,7 @@
     SparklesIcon,
     Mail01Icon,
     Bookmark02Icon,
+    Comment01Icon,
     Logout01Icon,
     Login03Icon,
   } from '@hugeicons/core-free-icons';
@@ -291,6 +293,10 @@
             <a href={i18n.href('/user/account')} class="mobile-link" onclick={() => mobileMenuOpen = false}>
               <HugeiconsIcon icon={Settings01Icon} size={16} strokeWidth={2} />
               {messages.userMenu.settings}
+            </a>
+            <a href={i18n.href('/user/feedback')} class="mobile-link" onclick={() => mobileMenuOpen = false}>
+              <HugeiconsIcon icon={Comment01Icon} size={16} strokeWidth={2} />
+              {supportCopy[i18n.locale()].tab}
             </a>
           </div>
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rightsCopy } from '$lib/i18n/rights';
   import SEO from '$lib/components/common/SEO.svelte';
   import { useI18n } from '$lib/i18n/runtime';
   import { getLegalDocument } from '$lib/i18n/legal';
@@ -37,6 +38,7 @@
     <h1>{legalDocument.title}</h1>
     <p class="lead">{legalDocument.lastUpdated}</p>
     <p>{@html legalDocument.lead}</p>
+    <p lang={i18n.htmlLang()}><a href={i18n.href('/support')}>{rightsCopy[i18n.locale()].title}</a></p>
 
     {#each legalDocument.sections as section}
       <h2>{section.title}</h2>

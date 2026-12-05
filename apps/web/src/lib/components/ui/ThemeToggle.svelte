@@ -8,10 +8,18 @@
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
 
+  function syncThemeDom(dark: boolean) {
+    document.documentElement.classList.toggle('dark', dark);
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute('content', dark ? 'dark' : 'light');
+    }
+  }
+
   function toggleTheme() {
     isDark = !isDark;
     if (browser) {
-      document.documentElement.classList.toggle('dark', isDark);
+      syncThemeDom(isDark);
       localStorage.setItem('theme', isDark ? 'dark' : 'light');
     }
   }
@@ -22,7 +30,7 @@
       const saved = localStorage.getItem('theme');
       const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
       isDark = saved === 'dark' || (!saved && prefersDark);
-      document.documentElement.classList.toggle('dark', isDark);
+      syncThemeDom(isDark);
     }
   });
 </script>
