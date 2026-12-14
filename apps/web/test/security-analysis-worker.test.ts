@@ -46,7 +46,7 @@ describe('security analysis worker helpers', () => {
       KV: {} as never,
       R2: {} as never,
       OPENROUTER_API_KEY: 'or-key',
-    })).toEqual(['deepseek/deepseek-v4-flash-0731', 'openrouter/free']);
+    })).toEqual(['deepseek/deepseek-v4.1-flash-1214', 'openrouter/free']);
 
     expect(getTierModelCandidates('premium', {
       DB: {} as never,
@@ -164,10 +164,11 @@ describe('security analysis worker helpers', () => {
     }));
   });
 
-  it('pins DeepSeek V4 Flash models to GMICloud and leaves the free pool unrouted', () => {
+  it('pins DeepSeek V4 / V4.1 Flash models to GMICloud and leaves the free pool unrouted', () => {
     const gmiRouting = {
       provider: { order: ['GMICloud'], allow_fallbacks: true },
     };
+    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash-0731')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('openrouter/free')).toEqual({});

@@ -9,7 +9,7 @@ const ROOT_DIR = resolve(__dirname, '..');
 const WEB_DIR = resolve(ROOT_DIR, 'apps/web');
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const DEFAULT_MODEL = 'deepseek/deepseek-v4-flash-0731';
+const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 const SUMMARY_SKILL_MD_EXCERPT_CHARS = 2000;
 const SUMMARY_MAX_OUTPUT_TOKENS = 220;
 const SUMMARY_MAX_STORED_CHARS = 600;
@@ -262,13 +262,19 @@ function sanitizeSummary(raw) {
 }
 
 /**
- * OpenRouter provider routing for DeepSeek V4 Flash: pin to GMICloud
+ * OpenRouter provider routing for DeepSeek V4 / V4.1 Flash: pin to GMICloud
  * (discounted serving) while allowing fallbacks. Mirrors the workers'
  * getOpenRouterProviderRouting().
  */
 function getProviderRouting(model) {
   const normalized = String(model || '').trim().toLowerCase();
-  if (normalized === 'deepseek/deepseek-v4-flash' || normalized === 'deepseek/deepseek-v4-flash-0731') {
+  if (
+    normalized === 'deepseek/deepseek-v4-flash' ||
+    normalized === 'deepseek/deepseek-v4-flash-0731' ||
+    normalized === 'deepseek/deepseek-v4.1-flash' ||
+    normalized === 'deepseek/deepseek-v4.1-flash-1017' ||
+    normalized === 'deepseek/deepseek-v4.1-flash-1214'
+  ) {
     return { provider: { order: ['GMICloud'], allow_fallbacks: true } };
   }
   return {};

@@ -4,7 +4,7 @@
 # 消费 security-analysis 队列，并定时回补 dirty / missing 的安全分析状态
 #
 # 常规打标优先使用 OpenRouter 免费模型，不可用后回退 Jev（可选 TYPESAFE_API_KEY）。
-# premium 仍由 OpenRouter 多轮复核；DeepSeek V4 Flash 路由 GMICloud。
+# premium 仍由 OpenRouter 多轮复核；DeepSeek V4.1 Flash 路由 GMICloud（允许 fallback）。
 
 name = "skillscat-security-analysis"
 main = "workers/security-analysis.ts"
@@ -53,9 +53,9 @@ script_name = "skillscat-state"
 [vars]
 TYPESAFE_MODEL = "jev-1.13.0"
 # SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
-SECURITY_FREE_MODEL = "deepseek/deepseek-v4-flash-0731"
+SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_FREE_MODELS = "openrouter/free"
-SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4-flash-0731"
+SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_MAX_AI_FILES = "8"
 SECURITY_MAX_AI_TEXT_BYTES = "48000"
 SECURITY_STABILITY_ROUNDS = "2"
@@ -99,9 +99,9 @@ script_name = "skillscat-state-production"
 [env.production.vars]
 TYPESAFE_MODEL = "jev-1.13.0"
 # SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
-SECURITY_FREE_MODEL = "deepseek/deepseek-v4-flash-0731"
+SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_FREE_MODELS = "openrouter/free"
-SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4-flash-0731"
+SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_MAX_AI_FILES = "8"
 SECURITY_MAX_AI_TEXT_BYTES = "48000"
 SECURITY_STABILITY_ROUNDS = "2"

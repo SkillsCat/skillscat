@@ -2,27 +2,33 @@ const OPENROUTER_FREE_PAUSE_KEY = 'openrouter:free:paused_until';
 const DEFAULT_OPENROUTER_FREE_PAUSE_MS = 15 * 60 * 1000;
 const MAX_OPENROUTER_ERROR_LOG_CHARS = 1_000;
 export const OPENROUTER_FREE_ROUTER_MODEL = 'openrouter/free';
-export const DEFAULT_OPENROUTER_MODEL = 'deepseek/deepseek-v4-flash-0731';
-export const DEFAULT_OPENROUTER_PAID_MODEL = 'deepseek/deepseek-v4-flash-0731';
+export const DEFAULT_OPENROUTER_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
+export const DEFAULT_OPENROUTER_PAID_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 
 type OpenRouterJsonTask = 'classification' | 'security';
 
 /**
  * Models known to support OpenAI-compatible JSON object mode, matched
- * case-insensitively. Covers the DeepSeek V4 Flash family on OpenRouter.
+ * case-insensitively. Covers the DeepSeek V4 / V4.1 Flash family on OpenRouter.
  */
 const JSON_OBJECT_MODEL_IDS = new Set([
   'deepseek/deepseek-v4-flash',
   'deepseek/deepseek-v4-flash-0731',
+  'deepseek/deepseek-v4.1-flash',
+  'deepseek/deepseek-v4.1-flash-1017',
+  'deepseek/deepseek-v4.1-flash-1214',
 ]);
 
 /**
- * DeepSeek V4 Flash variants that should be routed to GMICloud on OpenRouter
- * (discounted serving), matched case-insensitively on the normalized model ID.
+ * DeepSeek V4 / V4.1 Flash variants that should be routed to GMICloud on OpenRouter
+ * (discounted serving, with fallbacks allowed), matched case-insensitively on the normalized model ID.
  */
 const GMI_CLOUD_ROUTED_MODEL_IDS = new Set([
   'deepseek/deepseek-v4-flash',
   'deepseek/deepseek-v4-flash-0731',
+  'deepseek/deepseek-v4.1-flash',
+  'deepseek/deepseek-v4.1-flash-1017',
+  'deepseek/deepseek-v4.1-flash-1214',
 ]);
 
 export function getOpenRouterJsonGenerationOptions(
@@ -110,7 +116,14 @@ export function isOpenRouterFreeModel(model: string): boolean {
 export function normalizeOpenRouterModelId(model: string): string {
   const normalized = model.trim();
   if (normalized === 'openrouter:free') return OPENROUTER_FREE_ROUTER_MODEL;
-  if (normalized === 'deepseek-v4-flash') return DEFAULT_OPENROUTER_MODEL;
+  if (
+    normalized === 'deepseek-flash' ||
+    normalized === 'deepseek-v4-flash' ||
+    normalized === 'deepseek-v4.1-flash' ||
+    normalized === 'deepseek-v4.1-flash-1214'
+  ) {
+    return DEFAULT_OPENROUTER_MODEL;
+  }
   return normalized;
 }
 

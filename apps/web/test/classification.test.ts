@@ -47,7 +47,7 @@ describe('classification model helpers', () => {
       AI_MODEL: 'deepseek-v4-flash',
       FREE_MODELS: 'openrouter:free,deepseek/deepseek-v4-flash,vendor/paid-model',
     })).toEqual([
-      'deepseek/deepseek-v4-flash-0731',
+      'deepseek/deepseek-v4.1-flash-1214',
       'openrouter/free',
       'deepseek/deepseek-v4-flash',
       'vendor/paid-model',
@@ -62,7 +62,7 @@ describe('classification model helpers', () => {
     })).toEqual([
       'vendor/paid-model',
       'custom/model:free',
-      'deepseek/deepseek-v4-flash-0731',
+      'deepseek/deepseek-v4.1-flash-1214',
       'openrouter/free',
     ]);
   });
@@ -85,25 +85,31 @@ describe('classification model helpers', () => {
       KV: {} as never,
       R2: {} as never,
     })).toEqual([
-      'deepseek/deepseek-v4-flash-0731',
+      'deepseek/deepseek-v4.1-flash-1214',
       'openrouter/free',
     ]);
   });
 
-  it('uses DeepSeek V4 Flash 0731 as the permanent default OpenRouter model', () => {
-    expect(normalizeOpenRouterModelId('deepseek-v4-flash')).toBe('deepseek/deepseek-v4-flash-0731');
+  it('uses DeepSeek V4.1 Flash 1214 as the permanent default OpenRouter model', () => {
+    expect(normalizeOpenRouterModelId('deepseek-v4-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
+    expect(normalizeOpenRouterModelId('deepseek-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
+    expect(normalizeOpenRouterModelId('deepseek-v4.1-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
     expect(normalizeOpenRouterModelId('deepseek/deepseek-v4-flash')).toBe('deepseek/deepseek-v4-flash');
     expect(normalizeOpenRouterModelId('openrouter:free')).toBe('openrouter/free');
-    expect(getDefaultOpenRouterFreeModel()).toBe('deepseek/deepseek-v4-flash-0731');
+    expect(getDefaultOpenRouterFreeModel()).toBe('deepseek/deepseek-v4.1-flash-1214');
   });
 
   it('uses DeepSeek-compatible generation parameters', () => {
-    expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4-flash-0731', 'classification')).toEqual({
+    expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4.1-flash-1214', 'classification')).toEqual({
       temperature: 0.3,
       response_format: { type: 'json_object' },
     });
-    expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4-flash-0731', 'security')).toEqual({
+    expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4.1-flash-1214', 'security')).toEqual({
       temperature: 0.2,
+      response_format: { type: 'json_object' },
+    });
+    expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4-flash-0731', 'classification')).toEqual({
+      temperature: 0.3,
       response_format: { type: 'json_object' },
     });
     expect(getOpenRouterJsonGenerationOptions('deepseek/deepseek-v4-flash', 'classification')).toEqual({
@@ -115,10 +121,11 @@ describe('classification model helpers', () => {
     });
   });
 
-  it('routes DeepSeek V4 Flash models to GMICloud and leaves the free pool unrouted', () => {
+  it('routes DeepSeek V4 / V4.1 Flash models to GMICloud and leaves the free pool unrouted', () => {
     const gmiRouting = {
       provider: { order: ['GMICloud'], allow_fallbacks: true },
     };
+    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash-0731')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek-v4-flash')).toEqual(gmiRouting);
@@ -176,7 +183,7 @@ describe('classification model helpers', () => {
     expect(requestBodies.map((body) => body.model)).toEqual([
       'openrouter/free',
       'openrouter/free',
-      'deepseek/deepseek-v4-flash-0731',
+      'deepseek/deepseek-v4.1-flash-1214',
     ]);
     expect(requestBodies[0]?.response_format).toBeUndefined();
     expect(requestBodies[1]?.response_format).toBeUndefined();
@@ -210,7 +217,7 @@ describe('classification model helpers', () => {
         } as never,
         R2: {} as never,
         OPENROUTER_API_KEY: 'or-key',
-        AI_MODEL: 'deepseek/deepseek-v4-flash-0731',
+        AI_MODEL: 'deepseek/deepseek-v4.1-flash-1214',
       });
 
       expect(result.categories).toEqual(['automation']);
@@ -231,7 +238,7 @@ describe('classification model helpers', () => {
       response_format?: { type: string };
       provider?: { order: string[]; allow_fallbacks: boolean };
     };
-    expect(requestBody.model).toBe('deepseek/deepseek-v4-flash-0731');
+    expect(requestBody.model).toBe('deepseek/deepseek-v4.1-flash-1214');
     expect(requestBody.response_format).toEqual({ type: 'json_object' });
     expect(requestBody.provider).toEqual({ order: ['GMICloud'], allow_fallbacks: true });
   });
@@ -510,7 +517,7 @@ describe('classification queue preloading', () => {
       messages: Array<{ content: string }>;
     };
     expect(requestBody).toMatchObject({
-      model: 'deepseek/deepseek-v4-flash-0731',
+      model: 'deepseek/deepseek-v4.1-flash-1214',
     });
     expect(requestBody.messages[0]?.content).toContain('Use design for UI/UX direction');
     expect(requestBody.messages[0]?.content).toContain('Use embeddings only for real vector retrieval');
@@ -896,7 +903,7 @@ describe('classification queue preloading', () => {
 
     expect(writeDataPoint).toHaveBeenCalledTimes(1);
     expect(writeDataPoint).toHaveBeenCalledWith({
-      blobs: ['succeeded', 'openrouter/free', 'deepseek/deepseek-v4-flash-0731'],
+      blobs: ['succeeded', 'openrouter/free', 'deepseek/deepseek-v4.1-flash-1214'],
       doubles: [2, 2, 0, 0, 1, 0, 1],
       indexes: ['classification-batch'],
     });

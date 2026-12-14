@@ -57,9 +57,9 @@ crons = ["17 * * * *"]
 
 [vars]
 TYPESAFE_MODEL = "jev-1.13.0"
-AI_MODEL = "deepseek/deepseek-v4-flash-0731"
+AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 FREE_MODELS = "openrouter/free"
-CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4-flash-0731"
+CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 INDEXNOW_ENABLED = "0"
 # Introduction repair uses free models only; no independent paid fallback.
 SUMMARY_BACKFILL_BATCH_SIZE = "40"
@@ -95,9 +95,9 @@ dataset = "skillscat_classification_batches"
 
 [env.production.vars]
 TYPESAFE_MODEL = "jev-1.13.0"
-AI_MODEL = "deepseek/deepseek-v4-flash-0731"
+AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 FREE_MODELS = "openrouter/free"
-CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4-flash-0731"
+CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 INDEXNOW_ENABLED = "1"
 # Introduction repair uses free models only; no independent paid fallback.
 SUMMARY_BACKFILL_BATCH_SIZE = "40"
