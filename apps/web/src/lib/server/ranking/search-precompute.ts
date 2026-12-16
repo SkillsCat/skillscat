@@ -48,6 +48,16 @@ export interface SearchTermsDocument {
   tags?: string[] | null;
 }
 
+export interface SearchDocumentFingerprintInput {
+  name?: string | null;
+  slug?: string | null;
+  repoOwner?: string | null;
+  repoName?: string | null;
+  description?: string | null;
+  categoriesJson?: string | null;
+  tagsJson?: string | null;
+}
+
 export const DEFAULT_SEARCH_ALGO_VERSION = 'v1';
 const CACHE_VERSION_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 const SEARCH_STATE_BATCH_SIZE = 100;
@@ -105,6 +115,61 @@ export function normalizeSearchAlgoVersion(value: string | undefined | null): st
   return CACHE_VERSION_PATTERN.test(normalized) ? normalized : DEFAULT_SEARCH_ALGO_VERSION;
 }
 
+export function matchesSearchAlgoVersion(
+  storedAlgoVersion: string | null | undefined,
+  expectedAlgoVersion: string
+): boolean {
+  if (!storedAlgoVersion) return false;
+  return storedAlgoVersion === expectedAlgoVersion
+    || storedAlgoVersion.startsWith(`${expectedAlgoVersion}:`);
+}
+
+/**
+ * Deterministic 64-bit FNV-1a content fingerprint stamped into `skill_search_state.algo_version`
+ * as `${algoVersion}:${fnv1a64Hex}` so score-only refreshes skip tokenization and index rewrites.
+ */
+export function buildSearchDocumentVersion(
+  algoVersion: string,
+  doc: SearchDocumentFingerprintInput
+): string {
+  const normalizedVersion = normalizeSearchAlgoVersion(algoVersion);
+  let hi = 0xcbf29ce4;
+  let lo = 0x84222325;
+
+  const feedCode = (code: number): void => {
+    lo = (lo ^ code) >>> 0;
+    const p0 = (lo & 0xffff) * 0x1b3;
+    const p1 = (lo >>> 16) * 0x1b3;
+    const mid = (p0 >>> 16) + (p1 & 0xffff);
+    const carry = (p1 >>> 16) + (mid >>> 16);
+    hi = (Math.imul(hi, 0x1b3) + (lo << 8) + carry) >>> 0;
+    lo = (((mid & 0xffff) << 16) | (p0 & 0xffff)) >>> 0;
+  };
+
+  const feedField = (raw: string | null | undefined): void => {
+    const value = raw ?? '';
+    const header = `${value.length}:`;
+    for (let i = 0; i < header.length; i++) {
+      feedCode(header.charCodeAt(i));
+    }
+    for (let i = 0; i < value.length; i++) {
+      feedCode(value.charCodeAt(i));
+    }
+    feedCode(124); // '|'
+  };
+
+  feedField(doc.name);
+  feedField(doc.slug);
+  feedField(doc.repoOwner);
+  feedField(doc.repoName);
+  feedField(doc.description);
+  feedField(doc.categoriesJson);
+  feedField(doc.tagsJson);
+
+  const hex = (hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0');
+  return `${normalizedVersion}:${hex}`;
+}
+
 export function normalizeSearchText(value: string | null | undefined): string {
   return (value || '')
     .toLowerCase()
@@ -113,35 +178,49 @@ export function normalizeSearchText(value: string | null | undefined): string {
     .trim();
 }
 
-function normalizeSearchToken(token: string): string {
-  const normalized = normalizeSearchText(token)
-    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-  if (!normalized) return '';
-  return normalized.slice(0, MAX_TERM_LENGTH);
+const HAS_UPPERCASE_LETTER_REGEX = /\p{Lu}|\p{Lt}/u;
+
+function sliceCleanUtf16(value: string, maxLength: number): string {
+  let end = Math.min(value.length, maxLength);
+  if (end > 0) {
+    const lastCode = value.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return end > 0 ? value.slice(0, end) : '';
 }
 
 function splitTokens(value: string | null | undefined): string[] {
-  const normalized = normalizeSearchText(value);
+  let normalized = normalizeSearchText(value);
   if (!normalized) return [];
 
-  const tokens = normalized
-    .split(TOKEN_SPLIT_REGEX)
-    .map(normalizeSearchToken)
-    .filter(Boolean)
-    .filter((token) => token.length >= MIN_TERM_LENGTH);
+  // Compatibility decompositions like "™" -> "TM" can emit uppercase letters after NFKC;
+  // re-lowercasing once per field only when an uppercase letter survived avoids per-token NFKC calls.
+  if (HAS_UPPERCASE_LETTER_REGEX.test(normalized)) {
+    normalized = normalized.toLowerCase().normalize('NFKC');
+  }
+
+  const rawTokens = normalized.split(TOKEN_SPLIT_REGEX);
+  const tokens: string[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const raw = rawTokens[i];
+    if (!raw) continue;
+    const token = raw.length > MAX_TERM_LENGTH ? sliceCleanUtf16(raw, MAX_TERM_LENGTH) : raw;
+    if (token.length >= MIN_TERM_LENGTH) {
+      tokens.push(token);
+    }
+  }
 
   return tokens;
 }
 
-function mergeTerm(
+function mergeNormalizedTerm(
   map: Map<string, SearchTermEntry>,
-  rawTerm: string,
+  term: string,
   source: string,
-  baseWeight: number
+  weight: number
 ): void {
-  const term = normalizeSearchToken(rawTerm);
-  if (!term || term.length < MIN_TERM_LENGTH) return;
-  const weight = Math.max(0.1, Math.min(20, baseWeight));
   const existing = map.get(term);
   if (!existing) {
     map.set(term, { term, source, weight });
@@ -162,8 +241,9 @@ function addTextTerms(
 ): void {
   if (!value) return;
   const tokens = splitTokens(value);
-  for (const token of tokens) {
-    mergeTerm(map, token, source, SOURCE_WEIGHTS[source]);
+  const weight = Math.max(0.1, Math.min(20, SOURCE_WEIGHTS[source]));
+  for (let i = 0; i < tokens.length; i++) {
+    mergeNormalizedTerm(map, tokens[i], source, weight);
   }
 }
 
@@ -197,16 +277,12 @@ export function buildSearchTermEntries(document: SearchTermsDocument): SearchTer
     }));
 }
 
-function mergePrefix(
+function mergeNormalizedPrefix(
   map: Map<string, SearchPrefixEntry>,
-  rawPrefix: string,
+  prefix: string,
   source: string,
-  baseWeight: number
+  weight: number
 ): void {
-  const prefix = normalizeSearchToken(rawPrefix);
-  if (!prefix || prefix.length < SEARCH_SUGGESTION_MIN_PREFIX_LENGTH) return;
-
-  const weight = Math.max(0.1, Math.min(40, baseWeight));
   const existing = map.get(prefix);
   if (!existing) {
     map.set(prefix, { prefix, source, weight });
@@ -220,15 +296,20 @@ function mergePrefix(
   existing.weight = nextWeight;
 }
 
-export function buildSearchPrefixEntries(document: SearchTermsDocument): SearchPrefixEntry[] {
+function buildSearchPrefixEntriesFromTerms(terms: SearchTermEntry[]): SearchPrefixEntry[] {
   const map = new Map<string, SearchPrefixEntry>();
-  const terms = buildSearchTermEntries(document)
-    .filter((entry) => PREFIX_SOURCE_ALLOWLIST.has(entry.source));
 
-  for (const entry of terms) {
-    const maxPrefixLength = Math.min(SEARCH_SUGGESTION_MAX_PREFIX_LENGTH, entry.term.length);
+  for (let i = 0; i < terms.length; i++) {
+    const entry = terms[i];
+    if (!PREFIX_SOURCE_ALLOWLIST.has(entry.source)) continue;
+
+    const term = entry.term;
+    const maxPrefixLength = Math.min(SEARCH_SUGGESTION_MAX_PREFIX_LENGTH, term.length);
+    const weight = Math.max(0.1, Math.min(40, entry.weight));
     for (let length = SEARCH_SUGGESTION_MIN_PREFIX_LENGTH; length <= maxPrefixLength; length++) {
-      mergePrefix(map, entry.term.slice(0, length), entry.source, entry.weight);
+      const prefix = length < term.length ? sliceCleanUtf16(term, length) : term;
+      if (prefix.length < SEARCH_SUGGESTION_MIN_PREFIX_LENGTH) continue;
+      mergeNormalizedPrefix(map, prefix, entry.source, weight);
     }
   }
 
@@ -244,6 +325,19 @@ export function buildSearchPrefixEntries(document: SearchTermsDocument): SearchP
       source: entry.source || DEFAULT_SOURCE,
       weight: Math.max(0.1, Math.round(entry.weight * 100) / 100),
     }));
+}
+
+export function buildSearchTermAndPrefixEntries(document: SearchTermsDocument): {
+  terms: SearchTermEntry[];
+  prefixes: SearchPrefixEntry[];
+} {
+  const terms = buildSearchTermEntries(document);
+  const prefixes = buildSearchPrefixEntriesFromTerms(terms);
+  return { terms, prefixes };
+}
+
+export function buildSearchPrefixEntries(document: SearchTermsDocument): SearchPrefixEntry[] {
+  return buildSearchTermAndPrefixEntries(document).prefixes;
 }
 
 /**
@@ -340,30 +434,15 @@ export async function markSearchDirtyBatch(
   const uniqueIds = Array.from(new Set(skillIds.filter(Boolean)));
   if (uniqueIds.length === 0) return;
 
-  const statement = db.prepare(MARK_SEARCH_DIRTY_SQL);
-
   for (let i = 0; i < uniqueIds.length; i += SEARCH_STATE_BATCH_SIZE) {
     const chunk = uniqueIds.slice(i, i + SEARCH_STATE_BATCH_SIZE);
     await db.batch(
-      chunk.map((skillId) => statement.bind(skillId, now, now, now))
+      chunk.map((skillId) => db.prepare(MARK_SEARCH_DIRTY_SQL).bind(skillId, now, now, now))
     );
   }
 }
 
-export async function upsertSearchStateSuccess(
-  db: D1Database | undefined,
-  params: {
-    skillId: string;
-    tier: string | null | undefined;
-    algoVersion: string;
-    score: number;
-    now?: number;
-  }
-): Promise<void> {
-  if (!db) return;
-  const now = params.now ?? Date.now();
-  const nextUpdateAt = getNextSearchUpdateAt(params.tier, now);
-  await db.prepare(`
+const UPSERT_SEARCH_STATE_SUCCESS_SQL = `
     INSERT INTO skill_search_state (
       skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
       fail_count, last_error_at, created_at, updated_at
@@ -378,9 +457,36 @@ export async function upsertSearchStateSuccess(
       fail_count = 0,
       last_error_at = NULL,
       updated_at = excluded.updated_at
-  `)
-    .bind(params.skillId, nextUpdateAt, now, params.algoVersion, params.score, now, now)
-    .run();
+  `;
+
+export function buildUpsertSearchStateSuccessStatement(
+  db: D1Database,
+  params: {
+    skillId: string;
+    tier: string | null | undefined;
+    algoVersion: string;
+    score: number;
+    now?: number;
+  }
+): D1PreparedStatement {
+  const now = params.now ?? Date.now();
+  const nextUpdateAt = getNextSearchUpdateAt(params.tier, now);
+  return db.prepare(UPSERT_SEARCH_STATE_SUCCESS_SQL)
+    .bind(params.skillId, nextUpdateAt, now, params.algoVersion, params.score, now, now);
+}
+
+export async function upsertSearchStateSuccess(
+  db: D1Database | undefined,
+  params: {
+    skillId: string;
+    tier: string | null | undefined;
+    algoVersion: string;
+    score: number;
+    now?: number;
+  }
+): Promise<void> {
+  if (!db) return;
+  await buildUpsertSearchStateSuccessStatement(db, params).run();
 }
 
 export async function upsertSearchStateFailure(
@@ -411,6 +517,44 @@ export async function upsertSearchStateFailure(
     .run();
 }
 
+export function buildReplaceSearchTermsStatements(
+  db: D1Database,
+  params: {
+    skillId: string;
+    terms: SearchTermEntry[];
+    now?: number;
+  }
+): D1PreparedStatement[] {
+  const now = params.now ?? Date.now();
+  return buildReplaceSearchEntriesStatements(
+    db,
+    'skill_search_terms',
+    'term',
+    params.skillId,
+    params.terms.map((entry) => [entry.term, entry.source || DEFAULT_SOURCE, entry.weight]),
+    now
+  );
+}
+
+export function buildReplaceSearchPrefixesStatements(
+  db: D1Database,
+  params: {
+    skillId: string;
+    prefixes: SearchPrefixEntry[];
+    now?: number;
+  }
+): D1PreparedStatement[] {
+  const now = params.now ?? Date.now();
+  return buildReplaceSearchEntriesStatements(
+    db,
+    'skill_search_prefixes',
+    'prefix',
+    params.skillId,
+    params.prefixes.map((entry) => [entry.prefix, entry.source || DEFAULT_SOURCE, entry.weight]),
+    now
+  );
+}
+
 export async function replaceSearchTermsForSkill(
   db: D1Database | undefined,
   params: {
@@ -420,13 +564,7 @@ export async function replaceSearchTermsForSkill(
   }
 ): Promise<void> {
   if (!db) return;
-  const now = params.now ?? Date.now();
-  const skillId = params.skillId;
-
-  await replaceSearchEntries(
-    db, 'skill_search_terms', 'term', skillId,
-    params.terms.map((entry) => [entry.term, entry.source || DEFAULT_SOURCE, entry.weight]), now
-  );
+  await db.batch(buildReplaceSearchTermsStatements(db, params));
 }
 
 export async function replaceSearchPrefixesForSkill(
@@ -438,27 +576,21 @@ export async function replaceSearchPrefixesForSkill(
   }
 ): Promise<void> {
   if (!db) return;
-  const now = params.now ?? Date.now();
-  const skillId = params.skillId;
-
-  await replaceSearchEntries(
-    db, 'skill_search_prefixes', 'prefix', skillId,
-    params.prefixes.map((entry) => [entry.prefix, entry.source || DEFAULT_SOURCE, entry.weight]), now
-  );
+  await db.batch(buildReplaceSearchPrefixesStatements(db, params));
 }
 
 // D1 allows 100 bound parameters per statement. Six columns per row keeps
 // each insert at 96 parameters and avoids serializing a statement per token.
 const SEARCH_INSERT_ROWS_PER_STATEMENT = 16;
 
-async function replaceSearchEntries(
+function buildReplaceSearchEntriesStatements(
   db: D1Database,
   table: 'skill_search_terms' | 'skill_search_prefixes',
   column: 'term' | 'prefix',
   skillId: string,
   entries: Array<[string, string, number]>,
   now: number
-): Promise<void> {
+): D1PreparedStatement[] {
   // D1 batches are transactional: a failed insert must preserve the old index.
   const statements: D1PreparedStatement[] = [
     db.prepare(`DELETE FROM ${table} WHERE skill_id = ?`).bind(skillId),
@@ -470,5 +602,5 @@ async function replaceSearchEntries(
       VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ')}
     `).bind(...chunk.flatMap(([value, source, weight]) => [skillId, value, source, weight, now, now])));
   }
-  await db.batch(statements);
+  return statements;
 }

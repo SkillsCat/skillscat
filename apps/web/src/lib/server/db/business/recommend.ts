@@ -253,10 +253,32 @@ export function orderRecommendDiscoveryCategories(
     .map((entry) => entry.category);
 }
 
+interface CategoryStatsCacheSidecar {
+  seeds: Map<string, string[] | null>;
+  inflight: Map<string, Promise<void>>;
+}
+
+const categorySeedIdsSidecar = new WeakMap<Map<string, number>, CategoryStatsCacheSidecar>();
+
+function getCategorySeedIdsSidecar(
+  countsCache: Map<string, number>
+): CategoryStatsCacheSidecar {
+  let sidecar = categorySeedIdsSidecar.get(countsCache);
+  if (!sidecar) {
+    sidecar = {
+      seeds: new Map<string, string[] | null>(),
+      inflight: new Map<string, Promise<void>>(),
+    };
+    categorySeedIdsSidecar.set(countsCache, sidecar);
+  }
+  return sidecar;
+}
+
 async function loadRecommendDiscoveryCategories(
   db: D1Database,
   categories: string[],
-  timingCollector?: TimingCollector
+  timingCollector?: TimingCollector,
+  categoryCountsCache?: Map<string, number>
 ): Promise<RecommendCategoryDiscovery> {
   const normalizedCategories = orderRecommendDiscoveryCategories(categories, new Map());
   if (normalizedCategories.length === 0) {
@@ -271,28 +293,93 @@ async function loadRecommendDiscoveryCategories(
     };
   }
 
-  const placeholders = normalizedCategories.map(() => '?').join(',');
-
   try {
-    const result = await timedTask(
-      timingCollector,
-      'rel_t1_stats',
-      () => db.prepare(`
-        SELECT
-          category_slug as categorySlug,
-          public_skill_count as publicSkillCount,
-          top_skill_ids_json as topSkillIdsJson
-        FROM category_public_stats
-        WHERE license_reviewed = 1 AND category_slug IN (${placeholders})
-      `).bind(...normalizedCategories).all<CategoryStatRow>(),
-      'category rarity'
-    );
-
     const publicSkillCounts = new Map<string, number>();
     const categorySeedIds = new Map<string, string[]>();
-    for (const row of result.results) {
-      publicSkillCounts.set(row.categorySlug, Number(row.publicSkillCount) || 0);
-      categorySeedIds.set(row.categorySlug, parseRecommendSeedSkillIds(row.topSkillIdsJson));
+    const sidecar = categoryCountsCache ? getCategorySeedIdsSidecar(categoryCountsCache) : undefined;
+
+    if (sidecar) {
+      const pendingPromises = new Set<Promise<void>>();
+      for (const category of normalizedCategories) {
+        const pending = sidecar.inflight.get(category);
+        if (pending) pendingPromises.add(pending);
+      }
+      if (pendingPromises.size > 0) {
+        await Promise.all(pendingPromises);
+      }
+    }
+
+    const missingCategories = categoryCountsCache && sidecar
+      ? normalizedCategories.filter((category) => !categoryCountsCache.has(category) && !sidecar.seeds.has(category))
+      : normalizedCategories;
+
+    if (missingCategories.length > 0) {
+      const fetchMissing = async (): Promise<void> => {
+        const placeholders = missingCategories.map(() => '?').join(',');
+        const result = await timedTask(
+          timingCollector,
+          'rel_t1_stats',
+          () => db.prepare(`
+            SELECT
+              category_slug as categorySlug,
+              public_skill_count as publicSkillCount,
+              top_skill_ids_json as topSkillIdsJson
+            FROM category_public_stats
+            WHERE license_reviewed = 1 AND category_slug IN (${placeholders})
+          `).bind(...missingCategories).all<CategoryStatRow>(),
+          'category rarity'
+        );
+
+        const foundCategories = new Set<string>();
+        for (const row of result.results) {
+          const count = Number(row.publicSkillCount) || 0;
+          const seeds = parseRecommendSeedSkillIds(row.topSkillIdsJson);
+          foundCategories.add(row.categorySlug);
+          if (categoryCountsCache && sidecar) {
+            categoryCountsCache.set(row.categorySlug, count);
+            sidecar.seeds.set(row.categorySlug, seeds);
+          } else {
+            publicSkillCounts.set(row.categorySlug, count);
+            categorySeedIds.set(row.categorySlug, seeds);
+          }
+        }
+
+        if (sidecar) {
+          for (const category of missingCategories) {
+            if (!foundCategories.has(category)) {
+              sidecar.seeds.set(category, null);
+            }
+          }
+        }
+      };
+
+      if (sidecar) {
+        const loadPromise = fetchMissing().finally(() => {
+          for (const category of missingCategories) {
+            if (sidecar.inflight.get(category) === loadPromise) {
+              sidecar.inflight.delete(category);
+            }
+          }
+        });
+        for (const category of missingCategories) {
+          sidecar.inflight.set(category, loadPromise);
+        }
+        await loadPromise;
+      } else {
+        await fetchMissing();
+      }
+    } else {
+      timingCollector?.('rel_t1_stats', 0, 'cached category rarity');
+    }
+
+    if (categoryCountsCache && sidecar) {
+      for (const category of normalizedCategories) {
+        const cachedCount = categoryCountsCache.get(category);
+        if (cachedCount !== undefined) {
+          publicSkillCounts.set(category, cachedCount);
+          categorySeedIds.set(category, sidecar.seeds.get(category) ?? []);
+        }
+      }
     }
 
     const orderedCategories = orderRecommendDiscoveryCategories(normalizedCategories, publicSkillCounts);
@@ -611,7 +698,8 @@ export async function getRecommendedSkills(
   timingCollector?: TimingCollector,
   includeCategories: boolean = true,
   preloadedTags?: string[] | null,
-  publicCache?: PublicCandidateCache
+  publicCache?: PublicCandidateCache,
+  categoryCountsCache?: Map<string, number>
 ): Promise<SkillCardData[]> {
   const db = env.DB;
   if (!db) return [];
@@ -677,7 +765,12 @@ export async function getRecommendedSkills(
 
   // Tier 1: Category overlap
   if (hasCategories) {
-    const discovery = await loadRecommendDiscoveryCategories(db, recommendCategories, timingCollector);
+    const discovery = await loadRecommendDiscoveryCategories(
+      db,
+      recommendCategories,
+      timingCollector,
+      categoryCountsCache
+    );
     const categoryPlaceholders = discovery.orderedCategories.map(() => '?').join(',');
 
     if (!discovery.hasMissingStats && discovery.estimatedPoolSize <= EXACT_CATEGORY_OVERLAP_POOL_MAX) {

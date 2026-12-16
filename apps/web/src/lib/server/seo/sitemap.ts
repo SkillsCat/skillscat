@@ -2,9 +2,9 @@ import { getSitemapXmlCacheKey, SITEMAP_CACHE_PREFIX, SITEMAP_CACHE_VERSION } fr
 import { catalanArticles } from '$lib/content/catalan-blog';
 import { firstPublishedSql, seoFreshnessSql } from './freshness';
 import { localizeHref, isLocalizedPublicPath, getPathLocale } from '$lib/seo/locale-path';
-import { sanitizeSummary, SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
+import { SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
 import { CATEGORIES } from '$lib/constants/categories';
-import { invalidateCache, peekCachedText, putCachedText } from '$lib/server/cache';
+import { invalidateCache, peekCachedResponse, putCachedText } from '$lib/server/cache';
 import { buildSeoIndexableSkillWhere } from '$lib/server/seo/indexability';
 import { MIN_INDEXABLE_DYNAMIC_CATEGORY_SKILLS } from '$lib/seo/constants';
 import { encodeSkillSlugForPath } from '$lib/skill-path';
@@ -38,7 +38,7 @@ export const MAX_CORE_DYNAMIC_CATEGORIES = 50;
 export const RECENT_SITEMAP_WINDOW_DAYS = 14;
 export const RECENT_SITEMAP_URL_LIMIT = 1000;
 
-const inflightSitemapBuilds = new Map<string, Promise<string>>();
+const inflightSitemapBuilds = new Map<string, Promise<{ xml: string; changed: boolean }>>();
 const SITEMAP_SNAPSHOT_PREFIX = `cache/sitemaps/${SITEMAP_CACHE_VERSION}`;
 const SITEMAP_FULL_REFRESH_MARKER_KEY = `${SITEMAP_SNAPSHOT_PREFIX}/full-refresh-complete`;
 type WaitUntilFn = (promise: Promise<unknown>) => void;
@@ -649,10 +649,62 @@ export function buildSitemapPublicPaths(stats: SitemapIndexStats): string[] {
 interface SkillSitemapRow {
   slug: string; freshness: number; zh_summary: string | null; zh_updated_at: number | null;
 }
+
+const ZH_SUMMARY_NEEDS_NORMALIZE_REGEX = /^[\s"'`]|[\s"'`]$|[^\S ]|  /;
+const ZH_SUMMARY_FORBIDDEN_REGEX = /[{}<>]|```/;
+const ZH_SUMMARY_PROMPT_LEAK_REGEX = /(?:the user (?:wants|asks|requested)|let me (?:analy[sz]e|think|explain)|(?:my|the) (?:reasoning|analysis)|chain.of.thought|respond (?:only|with)|system prompt|as an ai|here is (?:the|a) summary|用户(?:要求|想要)|让我(?:分析|思考)|以下是.*摘要|思考过程)/i;
+const ZH_SUMMARY_END_REGEX = /[.!?。！？]["')）]?$/;
+const HAN_SCRIPT_CHAR_REGEX = /\p{Script=Han}/u;
+
+/**
+ * Zero-allocation fast check equivalent to `Boolean(sanitizeSummary(raw, 'zh-CN'))`
+ * that avoids per-row string copies and `text.match(/[\p{Script=Han}]/gu)` array allocations.
+ */
+export function hasValidZhSitemapSummary(raw: unknown): boolean {
+  if (typeof raw !== 'string' || raw.length < 24) return false;
+  const text = ZH_SUMMARY_NEEDS_NORMALIZE_REGEX.test(raw)
+    ? raw.trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, ' ').trim()
+    : raw;
+  const len = text.length;
+  if (len < 24 || len > 600) return false;
+  if (!ZH_SUMMARY_END_REGEX.test(text)) return false;
+
+  let minHan = Math.max(12, Math.floor(len / 5));
+  if (minHan < len * 0.2) minHan += 1;
+
+  let han = 0;
+  let hasRareNonAscii = false;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
+      han += 1;
+      if (han >= minHan) break;
+    } else if (code >= 0x2e80) {
+      hasRareNonAscii = true;
+    }
+  }
+
+  if (han < minHan) {
+    if (!hasRareNonAscii) return false;
+    han = 0;
+    for (const ch of text) {
+      if (HAN_SCRIPT_CHAR_REGEX.test(ch)) {
+        han += 1;
+        if (han >= minHan) break;
+      }
+    }
+    if (han < minHan) return false;
+  }
+
+  if (ZH_SUMMARY_FORBIDDEN_REGEX.test(text)) return false;
+  if (ZH_SUMMARY_PROMPT_LEAK_REGEX.test(text)) return false;
+  return true;
+}
+
 function skillRowsToSitemapPages(rows: SkillSitemapRow[]): SitemapPage[] {
   return rows.flatMap((row): SitemapPage[] => {
     const page: SitemapPage = { url: `/skills/${encodeSkillSlugForPath(row.slug)}`, priority: '0.6', changefreq: 'weekly', lastmod: toIsoDate(row.freshness) };
-    if (!sanitizeSummary(row.zh_summary, 'zh-CN')) return [page];
+    if (!hasValidZhSitemapSummary(row.zh_summary)) return [page];
     return [page, { ...page, url: localizeHref(page.url, 'zh-CN', true), lastmod: toIsoDate(Math.max(row.freshness, row.zh_updated_at ?? 0)) }];
   });
 }
@@ -799,19 +851,26 @@ export async function shouldRunSitemapFullRefresh(
   return new Date(now).getUTCHours() === scheduledHourUtc;
 }
 
+interface PersistSitemapSnapshotResult {
+  persisted: boolean;
+  changed: boolean;
+}
+
 async function persistSitemapSnapshot(
   r2: R2Bucket | undefined,
   cacheKey: string,
   xml: string
-): Promise<boolean> {
-  if (!r2) return false;
+): Promise<PersistSitemapSnapshotResult> {
+  if (!r2) return { persisted: false, changed: true };
 
   try {
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(xml));
     const contentHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
     const key = buildSitemapSnapshotKey(cacheKey);
     const previous = typeof r2.head === 'function' ? await r2.head(key) : null;
-    if (previous?.customMetadata?.contentHash === contentHash) return true;
+    if (previous?.customMetadata?.contentHash === contentHash) {
+      return { persisted: true, changed: false };
+    }
     await r2.put(key, xml, {
       httpMetadata: {
         contentType: 'application/xml; charset=utf-8',
@@ -821,10 +880,10 @@ async function persistSitemapSnapshot(
         contentHash,
       },
     });
-    return true;
+    return { persisted: true, changed: true };
   } catch (error) {
     console.error(`Failed to persist sitemap snapshot ${cacheKey}:`, error);
-    return false;
+    return { persisted: false, changed: false };
   }
 }
 
@@ -902,7 +961,7 @@ async function buildFreshSitemapXml(options: {
   waitUntil?: WaitUntilFn;
   r2?: R2Bucket;
   awaitCacheWrite?: boolean;
-}): Promise<string> {
+}): Promise<{ xml: string; changed: boolean }> {
   const { cacheKey, fetcher, ttl, waitUntil, r2, awaitCacheWrite = false } = options;
   const existing = inflightSitemapBuilds.get(cacheKey);
   if (existing) {
@@ -911,7 +970,7 @@ async function buildFreshSitemapXml(options: {
 
   const promise = (async () => {
     const xml = await fetcher();
-    const [persisted] = await Promise.all([
+    const [persistResult] = await Promise.all([
       persistSitemapSnapshot(r2, cacheKey, xml),
       putCachedText(cacheKey, xml, ttl, {
         waitUntil,
@@ -919,8 +978,10 @@ async function buildFreshSitemapXml(options: {
         awaitWrite: awaitCacheWrite,
       }),
     ]);
-    if (r2 && awaitCacheWrite && !persisted) throw new Error(`Sitemap snapshot write failed for ${cacheKey}`);
-    return xml;
+    if (r2 && awaitCacheWrite && !persistResult.persisted) {
+      throw new Error(`Sitemap snapshot write failed for ${cacheKey}`);
+    }
+    return { xml, changed: persistResult.changed };
   })().finally(() => {
     inflightSitemapBuilds.delete(cacheKey);
   });
@@ -936,16 +997,18 @@ export async function refreshSitemapSnapshot(options: {
   waitUntil?: WaitUntilFn;
   r2?: R2Bucket;
 }): Promise<string> {
-  return buildFreshSitemapXml({
+  const { xml } = await buildFreshSitemapXml({
     ...options,
     awaitCacheWrite: true,
   });
+  return xml;
 }
 
 export interface SitemapRefreshSummary {
   refreshed: string[];
   removed: string[];
   paths: string[];
+  changedPaths: string[];
 }
 
 export function buildSitemapPriorityPaths(): string[] {
@@ -960,6 +1023,7 @@ interface SitemapRefreshInput {
   ttl: number;
   fetcher: () => Promise<string>;
   debugTag: string;
+  publicPath?: string;
 }
 
 async function refreshSitemapInputs(
@@ -969,25 +1033,30 @@ async function refreshSitemapInputs(
     r2?: R2Bucket;
     concurrency?: number;
   }
-): Promise<string[]> {
+): Promise<{ refreshed: string[]; changedPaths: string[] }> {
   const refreshed: string[] = [];
+  const changedPaths: string[] = [];
   const concurrency = Math.max(1, options.concurrency ?? 4);
 
   for (let index = 0; index < inputs.length; index += concurrency) {
     const batch = inputs.slice(index, index + concurrency);
     await Promise.all(batch.map(async (input) => {
-      await refreshSitemapSnapshot({
+      const { changed } = await buildFreshSitemapXml({
         cacheKey: input.cacheKey,
         ttl: input.ttl,
         fetcher: input.fetcher,
         waitUntil: options.waitUntil,
         r2: options.r2,
+        awaitCacheWrite: true,
       });
       refreshed.push(input.debugTag);
+      if (changed && input.publicPath) {
+        changedPaths.push(input.publicPath);
+      }
     }));
   }
 
-  return refreshed;
+  return { refreshed, changedPaths };
 }
 
 export async function refreshPrioritySitemapSnapshots(options: {
@@ -1006,22 +1075,26 @@ export async function refreshPrioritySitemapSnapshots(options: {
       cacheKey: SITEMAP_CORE_CACHE_KEY,
       ttl: getSitemapHotCacheTtlSeconds(SITEMAP_CORE_CACHE_TTL, refreshMinIntervalSeconds),
       debugTag: 'core',
+      publicPath: '/sitemaps/core.xml',
       fetcher: async () => buildUrlSetXml(await getExpandedCoreSitemapPages(db)),
+    },
+    {
+      cacheKey: getSitemapXmlCacheKey('recent:skills'),
+      ttl: recentTtl,
+      debugTag: 'recent-skills',
+      publicPath: '/sitemaps/recent-skills.xml',
+      fetcher: async () => buildUrlSetXml(await loadRecentSkillsSitemapPages(db)),
     },
   ];
 
-  inputs.push({
-    cacheKey: getSitemapXmlCacheKey('recent:skills'),
-    ttl: recentTtl,
-    debugTag: 'recent-skills',
-    fetcher: async () => buildUrlSetXml(await loadRecentSkillsSitemapPages(db)),
-  });
-
-  const refreshed = await refreshSitemapInputs(inputs, { r2, waitUntil, concurrency: 4 });
+  const { refreshed, changedPaths } = await refreshSitemapInputs(inputs, { r2, waitUntil, concurrency: 4 });
+  const paths = buildSitemapPriorityPaths();
+  const changedSet = new Set(changedPaths);
   return {
     refreshed,
     removed: [],
-    paths: buildSitemapPriorityPaths(),
+    paths,
+    changedPaths: paths.filter((path) => changedSet.has(path)),
   };
 }
 
@@ -1119,10 +1192,18 @@ async function scanEntitySitemapShards(
         buffer = [];
       }
     }
-    // The input is already ordered by label. Stable sort preserves that order on ties.
-    recent = recent.sort((a, b) => b.freshness - a.freshness).slice(0, RECENT_SITEMAP_URL_LIMIT);
+    // Compact periodically when the buffer grows large; final stable sort runs once after the loop.
+    if (recent.length >= RECENT_SITEMAP_URL_LIMIT * 2) {
+      recent = recent.sort((a, b) => b.freshness - a.freshness).slice(0, RECENT_SITEMAP_URL_LIMIT);
+    }
     if (results.length < SITEMAP_SCAN_BATCH_SIZE) break;
     cursor = results[results.length - 1].label;
+  }
+  if (recent.length > 1) {
+    recent = recent.sort((a, b) => b.freshness - a.freshness);
+  }
+  if (recent.length > RECENT_SITEMAP_URL_LIMIT) {
+    recent = recent.slice(0, RECENT_SITEMAP_URL_LIMIT);
   }
   if (buffer.length) await publish(kind, ++shard, buffer);
   return {
@@ -1147,15 +1228,21 @@ export async function refreshAllSitemapSnapshots(options: {
   if (!db) throw new Error('Sitemap refresh requires D1');
   const refreshed: string[] = [];
   const removed: string[] = [];
+  const changedPathSet = new Set<string>();
 
   const refresh = async (input: SitemapRefreshInput) => {
-    refreshed.push(...await refreshSitemapInputs([input], { r2, waitUntil, concurrency: 1 }));
+    const result = await refreshSitemapInputs([input], { r2, waitUntil, concurrency: 1 });
+    refreshed.push(...result.refreshed);
+    for (const changedPath of result.changedPaths) {
+      changedPathSet.add(changedPath);
+    }
   };
 
   await refresh({
     cacheKey: SITEMAP_CORE_CACHE_KEY,
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_CORE_CACHE_TTL, refreshMinIntervalSeconds),
     debugTag: 'core',
+    publicPath: '/sitemaps/core.xml',
     fetcher: async () => buildUrlSetXml(await getExpandedCoreSitemapPages(db)),
   });
 
@@ -1163,13 +1250,15 @@ export async function refreshAllSitemapSnapshots(options: {
     cacheKey: getSitemapXmlCacheKey('recent:skills'),
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_RECENT_CACHE_TTL, refreshMinIntervalSeconds),
     debugTag: 'recent-skills',
+    publicPath: '/sitemaps/recent-skills.xml',
     fetcher: async () => buildUrlSetXml(await loadRecentSkillsSitemapPages(db)),
   });
 
   const shardTtl = getSitemapHotCacheTtlSeconds(SITEMAP_DYNAMIC_CACHE_TTL, refreshMinIntervalSeconds);
   const publish: PublishShard = async (kind, page, pages) => refresh({
     cacheKey: getSitemapXmlCacheKey(`${kind}:${page}`), ttl: shardTtl,
-    debugTag: `${kind}-${page}`, fetcher: async () => buildUrlSetXml(pages),
+    debugTag: `${kind}-${page}`, publicPath: `/sitemaps/${kind}-${page}.xml`,
+    fetcher: async () => buildUrlSetXml(pages),
   });
   const cutoff = getRecentCutoffTimestamp();
   const skills = await scanSkillSitemapShards(db, publish, cutoff);
@@ -1192,6 +1281,7 @@ export async function refreshAllSitemapSnapshots(options: {
     cacheKey: getSitemapXmlCacheKey('index'),
     ttl: getSitemapHotCacheTtlSeconds(SITEMAP_INDEX_CACHE_TTL, refreshMinIntervalSeconds),
     debugTag: 'index',
+    publicPath: '/sitemap.xml',
     fetcher: async () => buildSitemapIndexXml(buildSitemapIndexEntries(stats)),
   });
 
@@ -1207,10 +1297,12 @@ export async function refreshAllSitemapSnapshots(options: {
     });
   }
 
+  const paths = buildSitemapPublicPaths(stats);
   return {
     refreshed,
     removed,
-    paths: buildSitemapPublicPaths(stats),
+    paths,
+    changedPaths: paths.filter((path) => changedPathSet.has(path)),
   };
 }
 
@@ -1276,12 +1368,14 @@ export async function createCachedSitemapResponse(options: {
   const refreshStaleSnapshot = options.refreshStaleSnapshot ?? true;
 
   try {
-    const cached = await peekCachedText(cacheKey, {
+    const cached = await peekCachedResponse(cacheKey, {
       waitUntil,
       allowLegacyFallback: false,
     });
     if (cached !== null) {
-      return new Response(cached, {
+      return new Response(cached.body, {
+        status: cached.status,
+        statusText: cached.statusText,
         headers: {
           'Content-Type': 'application/xml; charset=utf-8',
           'Cache-Control': cacheControl,
@@ -1337,7 +1431,7 @@ export async function createCachedSitemapResponse(options: {
     }
 
     if ('onSnapshotMiss' in options) return await options.onSnapshotMiss();
-    const xml = await buildFreshSitemapXml({
+    const { xml } = await buildFreshSitemapXml({
       cacheKey,
       fetcher: options.fetcher,
       ttl,

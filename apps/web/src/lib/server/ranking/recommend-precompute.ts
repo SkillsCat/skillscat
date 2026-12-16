@@ -37,6 +37,7 @@ export interface RecommendStateRow {
 }
 
 export const DEFAULT_RECOMMEND_ALGO_VERSION = 'v2';
+export const RECOMMEND_PRECOMPUTE_RESPONSE_LIMIT = 6;
 const RECOMMEND_PRECOMPUTE_R2_PREFIX = 'cache/recommend';
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -128,6 +129,48 @@ export async function readRecommendPrecomputedPayload(
   } catch {
     return null;
   }
+}
+
+export function buildRecommendPrecomputedPayload(params: {
+  skillId: string;
+  algoVersion: string;
+  computedAt?: number;
+  recommendSkills: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    description: string | null;
+    repoOwner: string;
+    repoName: string;
+    stars: number;
+    forks: number;
+    trendingScore: number;
+    updatedAt: number;
+    authorAvatar?: string | null;
+  }>;
+}): RecommendPrecomputedPayload {
+  return {
+    version: 'v1',
+    algoVersion: params.algoVersion,
+    skillId: params.skillId,
+    computedAt: params.computedAt ?? Date.now(),
+    recommendSkills: params.recommendSkills
+      .slice(0, RECOMMEND_PRECOMPUTE_RESPONSE_LIMIT)
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        slug: item.slug,
+        description: item.description,
+        repoOwner: item.repoOwner,
+        repoName: item.repoName,
+        stars: item.stars,
+        forks: item.forks,
+        trendingScore: item.trendingScore,
+        updatedAt: item.updatedAt,
+        authorAvatar: item.authorAvatar ?? null,
+        categories: [],
+      })),
+  };
 }
 
 export async function writeRecommendPrecomputedPayload(

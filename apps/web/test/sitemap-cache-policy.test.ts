@@ -1,13 +1,15 @@
 import { createMigratedDb } from './helpers/migrated-db';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { peekCachedText, putCachedText } = vi.hoisted(() => ({
+const { peekCachedResponse, peekCachedText, putCachedText } = vi.hoisted(() => ({
+  peekCachedResponse: vi.fn(),
   peekCachedText: vi.fn(),
   putCachedText: vi.fn(),
 }));
 
 vi.mock('$lib/server/cache', () => ({
   invalidateCache: vi.fn(),
+  peekCachedResponse,
   peekCachedText,
   putCachedText,
 }));
@@ -72,6 +74,7 @@ function createRefreshR2Mock(putKeys: string[]) {
 describe('sitemap snapshot policy', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    peekCachedResponse.mockResolvedValue(null);
     peekCachedText.mockResolvedValue(null);
     putCachedText.mockResolvedValue(undefined);
   });
@@ -149,10 +152,42 @@ describe('sitemap snapshot policy', () => {
     await expect(response.text()).resolves.toBe('<stable-index />');
     expect(fetcher).not.toHaveBeenCalled();
     expect(putCachedText).toHaveBeenCalledOnce();
-    expect(peekCachedText).toHaveBeenCalledWith(
+    expect(peekCachedResponse).toHaveBeenCalledWith(
       'sitemap:v5:index:xml',
       expect.objectContaining({ allowLegacyFallback: false })
     );
+  });
+
+  it('streams cached sitemap responses directly without decoding or reading R2', async () => {
+    const encoded = new TextEncoder().encode('<urlset />');
+    const cachedResponse = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoded);
+          controller.close();
+        },
+      }),
+      { status: 200 }
+    );
+    const textSpy = vi.spyOn(cachedResponse, 'text');
+    peekCachedResponse.mockResolvedValueOnce(cachedResponse);
+    const r2Get = vi.fn();
+
+    const response = await createCachedSitemapResponse({
+      cacheKey: 'sitemap:v5:core:licensed-v1:xml',
+      ttl: 86400,
+      cacheControl: 'public, max-age=3600, s-maxage=86400',
+      debugTag: 'core',
+      r2: { get: r2Get } as unknown as R2Bucket,
+      fetcher: async () => '<rebuilt />',
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-cache')).toBe('HIT');
+    expect(response.headers.get('x-sitemap')).toBe('core');
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(r2Get).not.toHaveBeenCalled();
+    await expect(response.text()).resolves.toBe('<urlset />');
   });
 
   it('serves a short-lived cold index without saving it as a completed snapshot', async () => {
