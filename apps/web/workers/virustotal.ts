@@ -10,6 +10,14 @@ import {
 import {
   normalizeVirusTotalStats,
 } from '../src/lib/server/security';
+import {
+  getGitHubRateLimitKVFromEnv,
+  withGitHubRateLimitKVOverride,
+} from '../src/lib/server/github-client/env';
+import {
+  createMemoizedDurableObjectKvStore,
+  isDurableObjectKvStore,
+} from '../src/lib/server/state/client';
 const log = createLogger('VirusTotal');
 const VT_API_BASE = 'https://www.virustotal.com/api/v3';
 const DEFAULT_DAILY_REQUEST_BUDGET = 300;
@@ -33,6 +41,19 @@ interface BudgetCounter {
   bucket: string;
   count: number;
 }
+
+const VT_BUDGET_SESSION: unique symbol = Symbol('vt-budget-session');
+
+interface VirusTotalBudgetSession {
+  getRemainingCapacity(now?: Date): Promise<number>;
+  hasCapacity(amount?: number, now?: Date): Promise<boolean>;
+  tryConsume(amount?: number, now?: Date): Promise<boolean>;
+  flush(): Promise<void>;
+}
+
+type VirusTotalRuntimeEnv = VirusTotalEnv & {
+  [VT_BUDGET_SESSION]?: VirusTotalBudgetSession;
+};
 
 function hasBytes<T extends { bytes?: Uint8Array }>(file: T): file is T & { bytes: Uint8Array } {
   return Boolean(file.bytes);
@@ -80,7 +101,88 @@ function getVirusTotalBudgetStore(env: VirusTotalEnv): KVNamespace {
   return env.KV;
 }
 
+async function createVirusTotalBudgetSession(
+  env: VirusTotalEnv,
+  initialNow: Date = new Date()
+): Promise<VirusTotalBudgetSession> {
+  const dailyLimit = parsePositiveInt(env.VT_DAILY_REQUEST_BUDGET, DEFAULT_DAILY_REQUEST_BUDGET);
+  const minuteLimit = parsePositiveInt(env.VT_MINUTE_REQUEST_BUDGET, DEFAULT_MINUTE_REQUEST_BUDGET);
+  const budgetStore = getVirusTotalBudgetStore(env);
+  const dayKey = 'vt:budget:day';
+  const minuteKey = 'vt:budget:minute';
+
+  let dayBucket = formatDayKey(initialNow);
+  let minuteBucket = formatMinuteKey(initialNow);
+  let [dayCount, minuteCount] = await Promise.all([
+    getBudgetCount(budgetStore, dayKey, dayBucket),
+    getBudgetCount(budgetStore, minuteKey, minuteBucket),
+  ]);
+  let dayDirty = false;
+  let minuteDirty = false;
+
+  const flush = async (): Promise<void> => {
+    const writes: Promise<void>[] = [];
+    if (dayDirty) {
+      dayDirty = false;
+      writes.push(incrementBudget(budgetStore, dayKey, dayBucket, dayCount, 2 * 24 * 60 * 60));
+    }
+    if (minuteDirty) {
+      minuteDirty = false;
+      writes.push(incrementBudget(budgetStore, minuteKey, minuteBucket, minuteCount, 5 * 60));
+    }
+    if (writes.length > 0) {
+      await Promise.all(writes);
+    }
+  };
+
+  const syncBuckets = async (now: Date): Promise<void> => {
+    const nextDayBucket = formatDayKey(now);
+    const nextMinuteBucket = formatMinuteKey(now);
+    if (nextDayBucket === dayBucket && nextMinuteBucket === minuteBucket) {
+      return;
+    }
+
+    await flush();
+    if (nextDayBucket !== dayBucket) {
+      dayBucket = nextDayBucket;
+      dayCount = await getBudgetCount(budgetStore, dayKey, dayBucket);
+    }
+    if (nextMinuteBucket !== minuteBucket) {
+      minuteBucket = nextMinuteBucket;
+      minuteCount = await getBudgetCount(budgetStore, minuteKey, minuteBucket);
+    }
+  };
+
+  return {
+    async getRemainingCapacity(now: Date = new Date()): Promise<number> {
+      await syncBuckets(now);
+      return Math.max(0, Math.min(dailyLimit - dayCount, minuteLimit - minuteCount));
+    },
+    async hasCapacity(amount: number = 1, now: Date = new Date()): Promise<boolean> {
+      await syncBuckets(now);
+      return dayCount + amount <= dailyLimit && minuteCount + amount <= minuteLimit;
+    },
+    async tryConsume(amount: number = 1, now: Date = new Date()): Promise<boolean> {
+      await syncBuckets(now);
+      if (dayCount + amount > dailyLimit || minuteCount + amount > minuteLimit) {
+        return false;
+      }
+      dayCount += amount;
+      minuteCount += amount;
+      dayDirty = true;
+      minuteDirty = true;
+      return true;
+    },
+    flush,
+  };
+}
+
 export async function tryConsumeBudget(env: VirusTotalEnv, amount: number = 1): Promise<boolean> {
+  const session = (env as VirusTotalRuntimeEnv)[VT_BUDGET_SESSION];
+  if (session) {
+    return session.tryConsume(amount);
+  }
+
   const now = new Date();
   const dayBucket = formatDayKey(now);
   const minuteBucket = formatMinuteKey(now);
@@ -113,6 +215,11 @@ export async function tryConsumeBudget(env: VirusTotalEnv, amount: number = 1): 
  * before the actual API request.
  */
 export async function hasBudgetCapacity(env: VirusTotalEnv, amount: number = 1): Promise<boolean> {
+  const session = (env as VirusTotalRuntimeEnv)[VT_BUDGET_SESSION];
+  if (session) {
+    return session.hasCapacity(amount);
+  }
+
   const now = new Date();
   const dayBucket = formatDayKey(now);
   const minuteBucket = formatMinuteKey(now);
@@ -134,7 +241,14 @@ function buildHeaders(apiKey: string): HeadersInit {
   };
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+export function toZipBlobPart(bytes: Uint8Array): BlobPart {
+  if (
+    bytes.buffer instanceof ArrayBuffer
+    && bytes.byteOffset === 0
+    && bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes as unknown as BlobPart;
+  }
   if (bytes.buffer instanceof ArrayBuffer) {
     return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   }
@@ -213,7 +327,13 @@ async function updateVirusTotalState(
     .run();
 }
 
-export async function loadPendingSkills(db: D1Database, now: number): Promise<PendingVirusTotalRow[]> {
+export async function loadPendingSkills(
+  db: D1Database,
+  now: number,
+  limit: number = VT_PROCESSING_LIMIT
+): Promise<PendingVirusTotalRow[]> {
+  const hydrationLimit = Math.max(0, Math.min(VT_PROCESSING_LIMIT, Math.trunc(limit)));
+  if (hydrationLimit === 0) return [];
   // Bound reads before joining or sorting by skill popularity. Global priority
   // sorting made LIMIT 10 scan the entire backlog on every minute's cron.
   // An oldest-due window ensures progress; a separate priority window lets
@@ -282,10 +402,10 @@ export async function loadPendingSkills(db: D1Database, now: number): Promise<Pe
       || stars.get(b.skill_id)! - stars.get(a.skill_id)!
       || a.updated_at - b.updated_at
       || a.skill_id.localeCompare(b.skill_id))
-    .slice(0, VT_PROCESSING_LIMIT).map((row) => row.skill_id);
+    .slice(0, hydrationLimit).map((row) => row.skill_id);
   if (!selectedIds.length) return [];
 
-  // Hydrate large readme/file_structure fields only for the selected ten IDs.
+  // Hydrate large readme/file_structure fields only for the budget-capped selected IDs.
   const result = await db.prepare(`
     SELECT
       ss.skill_id,
@@ -300,6 +420,7 @@ export async function loadPendingSkills(db: D1Database, now: number): Promise<Pe
       s.repo_owner,
       s.repo_name,
       s.skill_path,
+      s.commit_sha,
       s.readme,
       s.visibility,
       s.source_type,
@@ -363,7 +484,7 @@ async function fetchAnalysis(apiKey: string, analysisId: string): Promise<Respon
 
 async function uploadBundle(apiKey: string, fileName: string, zipBytes: Uint8Array): Promise<Response> {
   const form = new FormData();
-  form.append('file', new Blob([toArrayBuffer(zipBytes)], { type: 'application/zip' }), fileName);
+  form.append('file', new Blob([toZipBlobPart(zipBytes)], { type: 'application/zip' }), fileName);
   return fetch(`${VT_API_BASE}/files`, {
     method: 'POST',
     headers: buildHeaders(apiKey),
@@ -436,6 +557,7 @@ async function processPendingSkill(
     repo_owner: row.repo_owner,
     repo_name: row.repo_name,
     skill_path: row.skill_path,
+    commit_sha: row.commit_sha ?? null,
     readme: row.readme,
     visibility: row.visibility,
     source_type: row.source_type,
@@ -682,34 +804,57 @@ export default {
       return;
     }
 
-    const now = Date.now();
-    if (!await hasBudgetCapacity(env)) {
-      return;
-    }
-    const pending = await loadPendingSkills(env.DB, now);
-    log.log(`Processing ${pending.length} pending VirusTotal candidates`);
+    const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
+    const rateLimitWrappedEnv = withGitHubRateLimitKVOverride(
+      env,
+      isDurableObjectKvStore(sharedRateLimitKV)
+        ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
+        : sharedRateLimitKV
+    );
 
-    for (const row of pending) {
-      try {
-        if (!await hasBudgetCapacity(env)) break;
-        const claimed = await tryClaimVirusTotalWork(env.DB, {
-          skillId: row.skill_id,
-          status: row.vt_status,
-          now,
-        });
-        if (!claimed) {
-          continue;
-        }
-        await processPendingSkill(row, env);
-      } catch (error) {
-        log.error(`VirusTotal processing failed for ${row.skill_id}:`, error);
-        await updateVirusTotalState(env.DB, {
-          skillId: row.skill_id,
-          status: row.vt_status,
-          nextAttemptAt: now + 15 * 60 * 1000,
-          errorMessage: error instanceof Error ? error.message : String(error),
-        });
+    const now = Date.now();
+    const budgetSession = await createVirusTotalBudgetSession(rateLimitWrappedEnv, new Date(now));
+    const runtimeEnv: VirusTotalRuntimeEnv = Object.assign({}, rateLimitWrappedEnv, {
+      [VT_BUDGET_SESSION]: budgetSession,
+    });
+
+    try {
+      const remainingBudget = await budgetSession.getRemainingCapacity(new Date(now));
+      if (remainingBudget < 1) {
+        return;
       }
+
+      const pending = await loadPendingSkills(
+        runtimeEnv.DB,
+        now,
+        Math.min(VT_PROCESSING_LIMIT, remainingBudget)
+      );
+      log.log(`Processing ${pending.length} pending VirusTotal candidates`);
+
+      for (const row of pending) {
+        try {
+          if (!await hasBudgetCapacity(runtimeEnv)) break;
+          const claimed = await tryClaimVirusTotalWork(runtimeEnv.DB, {
+            skillId: row.skill_id,
+            status: row.vt_status,
+            now,
+          });
+          if (!claimed) {
+            continue;
+          }
+          await processPendingSkill(row, runtimeEnv);
+        } catch (error) {
+          log.error(`VirusTotal processing failed for ${row.skill_id}:`, error);
+          await updateVirusTotalState(runtimeEnv.DB, {
+            skillId: row.skill_id,
+            status: row.vt_status,
+            nextAttemptAt: now + 15 * 60 * 1000,
+            errorMessage: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    } finally {
+      await budgetSession.flush();
     }
   },
 };

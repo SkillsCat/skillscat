@@ -30,6 +30,7 @@ import type {
   GitHubTreeResponse,
   DirectoryFile,
   FileStructure,
+  SkillTier,
 } from './shared/types';
 import {
   githubFetch,
@@ -63,11 +64,13 @@ import {
   isDurableObjectKvStore,
 } from '../src/lib/server/state/client';
 import { invalidateCache } from '../src/lib/server/cache';
+import { invalidateCategoryCaches } from '../src/lib/server/cache/categories';
 import {
   getSkillPageCacheInvalidationKeys,
   getSkillSourceCacheKey,
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
 } from '../src/lib/server/cache/keys';
+import { syncCategoryPublicStats } from '../src/lib/server/db/business/stats';
 import { markRecommendDirty } from '../src/lib/server/ranking/recommend-precompute';
 import { deleteSkillArtifactsAndInvalidateCaches } from '../src/lib/server/skill/delete';
 import { getSkillDetailCacheKeys } from '../src/lib/server/skill/detail';
@@ -81,7 +84,6 @@ import {
   type CanonicalSkillCandidate,
 } from '../src/lib/server/skill/dedup';
 import { normalizeExtractedSkillTitle, stripYamlInlineComment } from '../src/lib/server/skill/title';
-import { resolveSkillRelativePath } from '../src/lib/server/skill/scope';
 import { buildSecurityContentFingerprint } from '../src/lib/server/security';
 import {
   buildSecurityAnalysisMessage,
@@ -89,6 +91,7 @@ import {
   queueSecurityAnalysis,
 } from '../src/lib/server/security/state';
 import {
+  buildIndexNowCategoryUrls,
   buildIndexNowSkillUrls,
   isIndexNowEnabled,
   loadIndexNowSkillTarget,
@@ -100,9 +103,23 @@ import {
   buildGithubSkillR2Prefix,
 } from '../src/lib/skill-path';
 import { canonicalizeCategorySlug } from './shared/classification/categories';
-import { GithubLicenseReader } from './shared/github-license';
+import {
+  normalizeSkillTier,
+  persistSkillClassification,
+  resolveDeterministicClassification,
+  runStatementsBatchedOrSequential,
+} from './shared/classification/deterministic';
+import {
+  GithubLicenseReader,
+  getOrBuildRepositoryTreeIndex,
+  type RepositoryTreeIndex,
+} from './shared/github-license';
 import { GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
-import { assessSkillQuality, type SkillQualityAssessment } from '../src/lib/server/skill/quality';
+import {
+  assessSkillQuality,
+  QUALITY_MAX_CONTENT_CHARS,
+  type SkillQualityAssessment,
+} from '../src/lib/server/skill/quality';
 import {
   isGitHubPublicFallbackEnabled,
   PublicGitHubRepositoryReader,
@@ -126,6 +143,7 @@ function getIndexingStateStore(env: IndexingEnv): KVNamespace {
 const MAX_FILES = 50;              // 最大文件数
 const MAX_FILE_SIZE = 512 * 1024;  // 单文件最大 512KB
 const MAX_TOTAL_SIZE = 5 * 1024 * 1024; // 总大小最大 5MB
+const R2_CACHE_PUT_CONCURRENCY = 6;
 const MAX_DISCOVERED_SKILLS_PER_REPO = 100;
 const INDEXING_PROCESSED_TTL_SECONDS = 30 * 24 * 60 * 60;
 const INDEXING_PENDING_TTL_SECONDS = 6 * 60 * 60;
@@ -325,9 +343,13 @@ interface IndexingBatchContext {
   syncedRepoMetrics: Map<string, Promise<void>>;
   latestCommitByRepoRef: Map<string, Promise<{ sha: string; branch: string } | null>>;
   repositoryTreeByRepoRef: Map<string, Promise<RepositoryTreeData>>;
+  repositoryTreeIndexByRepoRef: Map<string, RepositoryTreeIndex>;
+  repoMessageCounts: Map<string, number>;
   skillCommitDatesByPath: Map<string, Promise<{ lastCommitAt: number | null; firstCommitAt: number | null }>>;
   publicRepositoryReaders: Map<string, PublicGitHubRepositoryReader>;
   indexNowUrls: Set<string>;
+  affectedCategorySlugs: Set<string>;
+  pendingDiscoveryInvalidation: boolean;
   newSkillsBySource: Map<string, number>;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
@@ -539,9 +561,13 @@ function createIndexingBatchContext(): IndexingBatchContext {
     syncedRepoMetrics: new Map(),
     latestCommitByRepoRef: new Map(),
     repositoryTreeByRepoRef: new Map(),
+    repositoryTreeIndexByRepoRef: new Map(),
+    repoMessageCounts: new Map(),
     skillCommitDatesByPath: new Map(),
     publicRepositoryReaders: new Map(),
     indexNowUrls: new Set(),
+    affectedCategorySlugs: new Set(),
+    pendingDiscoveryInvalidation: false,
     newSkillsBySource: new Map(),
   };
 }
@@ -645,12 +671,38 @@ function getOrCreateBatchPromise<T>(
 }
 
 function getLineIndent(line: string): number {
-  return line.match(/^(\s*)/)?.[1].length ?? 0;
+  let indent = 0;
+  while (indent < line.length) {
+    const ch = line.charCodeAt(indent);
+    if (ch !== 32 /* ' ' */ && ch !== 9 /* '\t' */ && ch !== 13 /* '\r' */) break;
+    indent++;
+  }
+  return indent;
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+const PRECOMPILED_YAML_KEY_PATTERNS = new Map<string, RegExp>();
+
+function getYamlKeyPattern(key: string): RegExp {
+  let pattern = PRECOMPILED_YAML_KEY_PATTERNS.get(key);
+  if (!pattern) {
+    pattern = new RegExp(`^(\\s*)${escapeRegExp(key)}:\\s*(.*)$`);
+    PRECOMPILED_YAML_KEY_PATTERNS.set(key, pattern);
+  }
+  return pattern;
+}
+
+for (const yamlKey of ['name', 'description', 'category', 'categories', 'keywords', 'tags', 'metadata']) {
+  getYamlKeyPattern(yamlKey);
+}
+
+const YAML_LIST_ITEM_PATTERN = /^[-*]\s+(.+)$/;
+const YAML_DESCRIPTION_BLOCK_SCALAR_PATTERN = /^([|>][-+]?)\s*$/;
+const YAML_NAME_LINE_PATTERN = /^name:\s*(.+)$/m;
+const YAML_DESC_LINE_PATTERN = /^description:\s*(.+)$/m;
 
 function extractYamlFieldFromLines(
   lines: string[],
@@ -660,7 +712,7 @@ function extractYamlFieldFromLines(
   minIndent: number,
   maxIndent: number | null
 ): string | null {
-  const keyPattern = new RegExp(`^(\\s*)${escapeRegExp(key)}:\\s*(.*)$`);
+  const keyPattern = getYamlKeyPattern(key);
 
   for (let i = startIndex; i < endIndex; i++) {
     const match = lines[i].match(keyPattern);
@@ -684,7 +736,7 @@ function extractYamlFieldFromLines(
       if (nextIndent <= indent) break;
 
       const trimmed = nextLine.trim();
-      const listMatch = trimmed.match(/^[-*]\s+(.+)$/);
+      const listMatch = trimmed.match(YAML_LIST_ITEM_PATTERN);
       values.push((listMatch ? listMatch[1] : trimmed).trim());
     }
 
@@ -694,14 +746,12 @@ function extractYamlFieldFromLines(
   return null;
 }
 
-function extractYamlRootField(yamlContent: string, key: string): string | null {
-  const lines = yamlContent.split('\n');
+function extractYamlRootFieldFromLines(lines: string[], key: string): string | null {
   return extractYamlFieldFromLines(lines, key, 0, lines.length, 0, 0);
 }
 
-function extractYamlNestedField(yamlContent: string, parentKey: string, key: string): string | null {
-  const lines = yamlContent.split('\n');
-  const parentPattern = new RegExp(`^(\\s*)${escapeRegExp(parentKey)}:\\s*(.*)$`);
+function extractYamlNestedFieldFromLines(lines: string[], parentKey: string, key: string): string | null {
+  const parentPattern = getYamlKeyPattern(parentKey);
 
   for (let i = 0; i < lines.length; i++) {
     const parentMatch = lines[i].match(parentPattern);
@@ -798,21 +848,26 @@ function normalizeTags(tagsString: string): string[] {
  * Parse YAML multi-line block scalar (| or >) and format for display
  * Joins all lines with spaces and removes extra whitespace
  */
-function parseYamlBlockScalar(yamlContent: string, key: string): string | null {
-  // Match the key followed by | or > (with optional modifiers like |-, >+, etc.)
-  const blockMatch = yamlContent.match(new RegExp(`^${key}:\\s*([|>][-+]?)\\s*$`, 'm'));
-  if (!blockMatch) return null;
+function parseYamlBlockScalarFromLines(lines: string[], key: string): string | null {
+  const keyPattern = getYamlKeyPattern(key);
+  let blockStartLine = -1;
 
-  const keyLineIndex = yamlContent.indexOf(blockMatch[0]);
-  const afterKey = yamlContent.slice(keyLineIndex + blockMatch[0].length);
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(keyPattern);
+    if (!match || match[1].length !== 0) continue;
+    if (YAML_DESCRIPTION_BLOCK_SCALAR_PATTERN.test(match[2])) {
+      blockStartLine = i + 1;
+    }
+    break;
+  }
 
-  // Find all indented lines that follow
-  const lines = afterKey.split('\n');
+  if (blockStartLine === -1) return null;
+
   const contentLines: string[] = [];
   let baseIndent: number | null = null;
 
-  for (const line of lines) {
-    // Empty lines are preserved in block scalars
+  for (let i = blockStartLine; i < lines.length; i++) {
+    const line = lines[i];
     if (line.trim() === '') {
       if (baseIndent !== null) {
         contentLines.push('');
@@ -820,34 +875,58 @@ function parseYamlBlockScalar(yamlContent: string, key: string): string | null {
       continue;
     }
 
-    // Check indentation
-    const indent = line.match(/^(\s*)/)?.[1].length || 0;
+    const indent = getLineIndent(line);
 
-    // First non-empty line sets the base indentation
     if (baseIndent === null) {
-      if (indent === 0) break; // No indentation means end of block
+      if (indent === 0) break;
       baseIndent = indent;
       contentLines.push(line.slice(baseIndent));
       continue;
     }
 
-    // If line has less indentation than base, block ends
     if (indent < baseIndent) break;
 
-    // Add line with base indentation removed
     contentLines.push(line.slice(baseIndent));
   }
 
   if (contentLines.length === 0) return null;
 
-  // Handle different block scalar types
-  // For display purposes, always join lines with spaces and clean up
   return contentLines
-    .map(line => line.trim())
-    .filter(line => line.length > 0)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function splitSkillFrontmatterDocument(content: string): { yamlContent: string; body: string } | null {
+  if (!content.startsWith('---\n')) {
+    return null;
+  }
+
+  let searchFrom = 4;
+  while (searchFrom <= content.length) {
+    const fenceIdx = content.indexOf('\n---', searchFrom);
+    if (fenceIdx === -1) {
+      return null;
+    }
+    const afterFence = fenceIdx + 4;
+    if (afterFence === content.length) {
+      return {
+        yamlContent: content.slice(4, fenceIdx),
+        body: '',
+      };
+    }
+    if (content.charCodeAt(afterFence) === 10 /* '\n' */) {
+      return {
+        yamlContent: content.slice(4, fenceIdx),
+        body: content.slice(afterFence + 1),
+      };
+    }
+    searchFrom = fenceIdx + 1;
+  }
+
+  return null;
 }
 
 /**
@@ -866,43 +945,43 @@ function parseYamlBlockScalar(yamlContent: string, key: string): string | null {
  * ---
  */
 export function parseSkillFrontmatter(content: string): ParsedSkillMd {
-  const match = content.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
-  if (!match) {
+  const splitDoc = splitSkillFrontmatterDocument(content);
+  if (!splitDoc) {
     return { frontmatter: null, body: content };
   }
 
-  const yamlContent = match[1];
-  const body = match[2];
+  const { yamlContent, body } = splitDoc;
+  const lines = yamlContent.split('\n');
   const frontmatter: SkillFrontmatter = {};
 
   // Parse name
-  const nameMatch = yamlContent.match(/^name:\s*(.+)$/m);
+  const nameMatch = yamlContent.match(YAML_NAME_LINE_PATTERN);
   if (nameMatch) frontmatter.name = stripYamlInlineComment(nameMatch[1]);
 
   // Parse description (supports multi-line block scalars)
-  const blockDesc = parseYamlBlockScalar(yamlContent, 'description');
+  const blockDesc = parseYamlBlockScalarFromLines(lines, 'description');
   if (blockDesc) {
     frontmatter.description = blockDesc;
   } else {
-    const descMatch = yamlContent.match(/^description:\s*(.+)$/m);
+    const descMatch = yamlContent.match(YAML_DESC_LINE_PATTERN);
     if (descMatch) frontmatter.description = descMatch[1].trim();
   }
 
   // Parse category (single, root level)
-  const categoryValue = extractYamlRootField(yamlContent, 'category');
+  const categoryValue = extractYamlRootFieldFromLines(lines, 'category');
   if (categoryValue) frontmatter.category = stripYamlInlineComment(categoryValue.trim());
 
   // Parse categories (multiple, root level)
-  const categoriesValue = extractYamlRootField(yamlContent, 'categories');
+  const categoriesValue = extractYamlRootFieldFromLines(lines, 'categories');
   if (categoriesValue) frontmatter.categories = stripYamlInlineComment(categoriesValue.trim());
 
   // Parse keywords (alias for tags, root level; supports inline and list formats)
-  const keywordsValue = extractYamlRootField(yamlContent, 'keywords');
+  const keywordsValue = extractYamlRootFieldFromLines(lines, 'keywords');
   if (keywordsValue) frontmatter.keywords = keywordsValue.trim();
 
   // Parse tags (prefer metadata.tags, fallback to root tags)
-  const metadataTags = extractYamlNestedField(yamlContent, 'metadata', 'tags');
-  const rootTags = extractYamlRootField(yamlContent, 'tags');
+  const metadataTags = extractYamlNestedFieldFromLines(lines, 'metadata', 'tags');
+  const rootTags = metadataTags ? null : extractYamlRootFieldFromLines(lines, 'tags');
   const tagsValue = metadataTags || rootTags;
   if (tagsValue) {
     frontmatter.metadata = frontmatter.metadata || {};
@@ -910,17 +989,21 @@ export function parseSkillFrontmatter(content: string): ParsedSkillMd {
   }
 
   // Parse metadata.category (nested)
-  const metadataCategoryValue = extractYamlNestedField(yamlContent, 'metadata', 'category');
-  if (metadataCategoryValue && !frontmatter.category) {
-    frontmatter.metadata = frontmatter.metadata || {};
-    frontmatter.metadata.category = stripYamlInlineComment(metadataCategoryValue.trim());
+  if (!frontmatter.category) {
+    const metadataCategoryValue = extractYamlNestedFieldFromLines(lines, 'metadata', 'category');
+    if (metadataCategoryValue) {
+      frontmatter.metadata = frontmatter.metadata || {};
+      frontmatter.metadata.category = stripYamlInlineComment(metadataCategoryValue.trim());
+    }
   }
 
   // Parse metadata.categories (nested)
-  const metadataCategoriesValue = extractYamlNestedField(yamlContent, 'metadata', 'categories');
-  if (metadataCategoriesValue && !frontmatter.categories) {
-    frontmatter.metadata = frontmatter.metadata || {};
-    frontmatter.metadata.categories = stripYamlInlineComment(metadataCategoriesValue.trim());
+  if (!frontmatter.categories) {
+    const metadataCategoriesValue = extractYamlNestedFieldFromLines(lines, 'metadata', 'categories');
+    if (metadataCategoriesValue) {
+      frontmatter.metadata = frontmatter.metadata || {};
+      frontmatter.metadata.categories = stripYamlInlineComment(metadataCategoriesValue.trim());
+    }
   }
 
   return { frontmatter, body };
@@ -1207,27 +1290,46 @@ export async function getSkillCommitDates(
 }
 
 function getSkillPathFromSkillMdPath(path: string): string | null {
-  const normalizedPath = path.replace(/^\/+/, '');
-  const parts = normalizedPath.split('/');
-  parts.pop();
-  const skillPath = parts.join('/');
-  return skillPath || null;
+  const normalizedPath = path.charCodeAt(0) === 47 /* '/' */ ? path.replace(/^\/+/, '') : path;
+  const lastSlash = normalizedPath.lastIndexOf('/');
+  if (lastSlash <= 0) return null;
+  return normalizedPath.slice(0, lastSlash);
 }
 
 function normalizeSkillPath(path: string | null | undefined): string {
-  return (path || '').replace(/^\/+|\/+$/g, '');
+  if (!path) return '';
+  if (path.charCodeAt(0) !== 47 /* '/' */ && path.charCodeAt(path.length - 1) !== 47 /* '/' */) {
+    return path;
+  }
+  return path.replace(/^\/+|\/+$/g, '');
 }
 
-function findSkillMdFilePathFromTree(
+function getBatchRepositoryTreeIndex(
   treeData: GitHubTreeResponse,
-  skillPath: string | null | undefined
+  batchContext?: IndexingBatchContext,
+  owner?: string,
+  name?: string,
+  commitSha?: string
+): RepositoryTreeIndex {
+  if (batchContext && owner && name && commitSha) {
+    const key = getRepoRefCacheKey(owner, name, commitSha);
+    let cached = batchContext.repositoryTreeIndexByRepoRef.get(key);
+    if (!cached) {
+      cached = getOrBuildRepositoryTreeIndex(treeData);
+      batchContext.repositoryTreeIndexByRepoRef.set(key, cached);
+    }
+    return cached;
+  }
+  return getOrBuildRepositoryTreeIndex(treeData);
+}
+
+export function findSkillMdFilePathFromTree(
+  treeData: GitHubTreeResponse,
+  skillPath: string | null | undefined,
+  treeIndex?: RepositoryTreeIndex
 ): string | undefined {
-  const normalizedSkillPath = normalizeSkillPath(skillPath);
-  return treeData.tree.find((item) => {
-    if (item.type !== 'blob') return false;
-    if (item.path.split('/').pop()?.toLowerCase() !== 'skill.md') return false;
-    return normalizeSkillPath(getSkillPathFromSkillMdPath(item.path)) === normalizedSkillPath;
-  })?.path;
+  const index = treeIndex ?? getOrBuildRepositoryTreeIndex(treeData);
+  return index.skillMdByDir.get(normalizeSkillPath(skillPath))?.path;
 }
 
 export async function getRepositoryTree(
@@ -1275,41 +1377,35 @@ async function getRepositoryTreeCached(
   env: IndexingEnv,
   batchContext: IndexingBatchContext,
   publicReader?: PublicGitHubRepositoryReader,
-  captureBasePath?: string | null
+  captureBasePath?: string | null,
+  requestedRepoKey?: string
 ): Promise<RepositoryTreeData> {
-  // The public fallback snapshot captures file bytes per basePath, so trees
-  // loaded with different capture scopes must not share a batch entry. On
-  // the fallback path each distinct capture scope costs a full ZIP archive
-  // download (up to MAX_DISCOVERED_SKILLS_PER_REPO scopes per repo), not
-  // just an extra Trees API call; that is still cheaper than hydrating a
-  // whole skill directory file-by-file when the fallback path is taken.
-  const captureScope = captureBasePath === undefined ? '' : `@capture:${captureBasePath ?? ''}`;
+  // Share a single tree (and public ZIP download if fallback triggers) per
+  // repo@commitSha across the entire batch. When multiple messages in the batch
+  // target the same repository with different skillPaths, capture from the root
+  // scope once so we never download & fflate-decompress a 20 MB ZIP N times.
+  const canonicalKey = getRepoCacheKey(owner, name);
+  const messageCount = Math.max(
+    batchContext.repoMessageCounts.get(canonicalKey) ?? 0,
+    requestedRepoKey ? (batchContext.repoMessageCounts.get(requestedRepoKey) ?? 0) : 0
+  );
+  const effectiveCaptureBasePath = messageCount > 1 ? null : captureBasePath;
   return getOrCreateBatchPromise(
     batchContext.repositoryTreeByRepoRef,
-    `${getRepoRefCacheKey(owner, name, commitSha)}${captureScope}`,
-    () => getRepositoryTree(owner, name, commitSha, env, publicReader, captureBasePath)
+    getRepoRefCacheKey(owner, name, commitSha),
+    () => getRepositoryTree(owner, name, commitSha, env, publicReader, effectiveCaptureBasePath)
   );
 }
 
-function scanRepositorySkillPathsFromTree(treeData: GitHubTreeResponse): string[] {
-  const discoveredPaths = new Set<string>();
-  for (const item of treeData.tree) {
-    if (item.type !== 'blob') continue;
-    const fileName = item.path.split('/').pop()?.toLowerCase();
-    if (fileName !== 'skill.md') continue;
-
-    discoveredPaths.add(getSkillPathFromSkillMdPath(item.path) || '');
-    if (discoveredPaths.size >= MAX_DISCOVERED_SKILLS_PER_REPO) {
-      break;
-    }
+export function scanRepositorySkillPathsFromTree(
+  treeData: GitHubTreeResponse,
+  treeIndex?: RepositoryTreeIndex
+): string[] {
+  const index = treeIndex ?? getOrBuildRepositoryTreeIndex(treeData);
+  if (index.discoveredSkillPaths.length <= MAX_DISCOVERED_SKILLS_PER_REPO) {
+    return [...index.discoveredSkillPaths];
   }
-
-  return [...discoveredPaths].sort((left, right) => {
-    const leftDepth = left ? left.split('/').length : 0;
-    const rightDepth = right ? right.split('/').length : 0;
-    if (leftDepth !== rightDepth) return leftDepth - rightDepth;
-    return left.localeCompare(right);
-  });
+  return index.discoveredSkillPaths.slice(0, MAX_DISCOVERED_SKILLS_PER_REPO);
 }
 
 async function scanRepositorySkillPaths(
@@ -1319,7 +1415,8 @@ async function scanRepositorySkillPaths(
   env: IndexingEnv,
   batchContext: IndexingBatchContext,
   publicReader?: PublicGitHubRepositoryReader,
-  captureBasePath?: string | null
+  captureBasePath?: string | null,
+  requestedRepoKey?: string
 ): Promise<string[]> {
   const treeData = await getRepositoryTreeCached(
     owner,
@@ -1328,9 +1425,11 @@ async function scanRepositorySkillPaths(
     env,
     batchContext,
     publicReader,
-    captureBasePath
+    captureBasePath,
+    requestedRepoKey
   );
-  return scanRepositorySkillPathsFromTree(treeData);
+  const treeIndex = getBatchRepositoryTreeIndex(treeData, batchContext, owner, name, commitSha);
+  return scanRepositorySkillPathsFromTree(treeData, treeIndex);
 }
 
 /**
@@ -1338,6 +1437,7 @@ async function scanRepositorySkillPaths(
  */
 export interface ExistingSkillSnapshot {
   inheritedLicenseSource?: string | null;
+  tier?: string | null;
   id: string;
   slug: string;
   sourceType: string;
@@ -1468,6 +1568,7 @@ export async function getExistingSkillSnapshot(
       slug,
       source_type AS sourceType,
       CASE WHEN license_status = 'redistributable' THEN license_source END AS inheritedLicenseSource,
+      tier,
       visibility,
       repo_owner AS repoOwner,
       repo_name AS repoName,
@@ -1737,10 +1838,13 @@ async function getOrCreateSkillSource(
   seed?: {
     visibleSkillId?: string | null;
     currentCommitSha?: string | null;
-  }
+  },
+  knownExisting?: ExistingSourceState | null
 ): Promise<SkillSourceRecord> {
   const normalizedPath = skillPath || '';
-  const existing = await getExistingSourceState(owner, repo, skillPath, env);
+  const existing = knownExisting !== undefined
+    ? knownExisting
+    : await getExistingSourceState(owner, repo, skillPath, env);
   if (existing) {
     return {
       id: existing.id,
@@ -1756,6 +1860,7 @@ async function getOrCreateSkillSource(
 
   const sourceId = generateId();
   const now = Date.now();
+  let insertedCleanly = false;
 
   try {
     await env.DB.prepare(`
@@ -1781,11 +1886,25 @@ async function getOrCreateSkillSource(
         now
       )
       .run();
+    insertedCleanly = true;
   } catch (error) {
     const message = String(error);
     if (!message.includes('skill_sources_repo_path_unique')) {
       throw error;
     }
+  }
+
+  if (insertedCleanly) {
+    return {
+      id: sourceId,
+      visibleSkillId: seed?.visibleSkillId ?? null,
+      currentSnapshotId: null,
+      currentCommitSha: seed?.currentCommitSha ?? null,
+      latestVersionId: null,
+      lineageRootSnapshotId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   const created = await getExistingSourceState(owner, repo, skillPath, env);
@@ -1808,74 +1927,128 @@ async function getOrCreateSkillSource(
 async function getOrCreateSkillSnapshot(
   fingerprint: SnapshotFingerprintInput,
   db: D1Database
-): Promise<SkillSnapshotRecord> {
+): Promise<{ snapshot: SkillSnapshotRecord; snapshotState: SnapshotCanonicalState }> {
   const existing = await getSnapshotCanonicalStateByExactFingerprint(
     fingerprint.bundleExactFingerprint,
     db
   );
 
   if (existing) {
-    await db.prepare(`
-      UPDATE skill_snapshots
-      SET
-        bundle_semantic_fingerprint = COALESCE(bundle_semantic_fingerprint, ?),
-        skill_md_blob_sha = COALESCE(skill_md_blob_sha, ?),
-        skill_md_normalized_sha256 = COALESCE(skill_md_normalized_sha256, ?),
-        updated_at = ?
-      WHERE id = ?
-    `)
-      .bind(
-        fingerprint.bundleSemanticFingerprint,
-        fingerprint.skillMdBlobSha,
-        fingerprint.skillMdNormalizedSha256,
-        Date.now(),
-        existing.id
-      )
-      .run();
+    const needsMetadataBackfill =
+      (!existing.bundleSemanticFingerprint && Boolean(fingerprint.bundleSemanticFingerprint))
+      || (!existing.skillMdBlobSha && Boolean(fingerprint.skillMdBlobSha))
+      || (!existing.skillMdNormalizedSha256 && Boolean(fingerprint.skillMdNormalizedSha256));
+
+    if (needsMetadataBackfill) {
+      await db.prepare(`
+        UPDATE skill_snapshots
+        SET
+          bundle_semantic_fingerprint = COALESCE(bundle_semantic_fingerprint, ?),
+          skill_md_blob_sha = COALESCE(skill_md_blob_sha, ?),
+          skill_md_normalized_sha256 = COALESCE(skill_md_normalized_sha256, ?),
+          updated_at = ?
+        WHERE id = ?
+      `)
+        .bind(
+          fingerprint.bundleSemanticFingerprint,
+          fingerprint.skillMdBlobSha,
+          fingerprint.skillMdNormalizedSha256,
+          Date.now(),
+          existing.id
+        )
+        .run();
+    }
+
+    const updatedState: SnapshotCanonicalState = {
+      ...existing,
+      bundleSemanticFingerprint: existing.bundleSemanticFingerprint ?? fingerprint.bundleSemanticFingerprint,
+      skillMdBlobSha: existing.skillMdBlobSha ?? fingerprint.skillMdBlobSha,
+      skillMdNormalizedSha256: existing.skillMdNormalizedSha256 ?? fingerprint.skillMdNormalizedSha256,
+    };
 
     return {
-      id: existing.id,
-      bundleExactFingerprint: existing.bundleExactFingerprint,
-      bundleSemanticFingerprint: existing.bundleSemanticFingerprint,
-      skillMdBlobSha: existing.skillMdBlobSha,
-      skillMdNormalizedSha256: existing.skillMdNormalizedSha256,
-      canonicalSourceId: existing.canonicalSourceId,
-      canonicalSkillId: existing.canonicalSkillId,
-      canonicalSlug: existing.canonicalSlug,
-      canonicalRepoOwner: existing.canonicalRepoOwner,
-      canonicalRepoName: existing.canonicalRepoName,
-      canonicalSkillPath: existing.canonicalSkillPath,
-      canonicalVersionId: existing.canonicalVersionId,
-      canonicalCommitSha: existing.canonicalCommitSha,
-      canonicalCommitAt: existing.canonicalCommitAt,
+      snapshot: {
+        id: updatedState.id,
+        bundleExactFingerprint: updatedState.bundleExactFingerprint,
+        bundleSemanticFingerprint: updatedState.bundleSemanticFingerprint,
+        skillMdBlobSha: updatedState.skillMdBlobSha,
+        skillMdNormalizedSha256: updatedState.skillMdNormalizedSha256,
+        canonicalSourceId: updatedState.canonicalSourceId,
+        canonicalSkillId: updatedState.canonicalSkillId,
+        canonicalSlug: updatedState.canonicalSlug,
+        canonicalRepoOwner: updatedState.canonicalRepoOwner,
+        canonicalRepoName: updatedState.canonicalRepoName,
+        canonicalSkillPath: updatedState.canonicalSkillPath,
+        canonicalVersionId: updatedState.canonicalVersionId,
+        canonicalCommitSha: updatedState.canonicalCommitSha,
+        canonicalCommitAt: updatedState.canonicalCommitAt,
+      },
+      snapshotState: updatedState,
     };
   }
 
   const snapshotId = generateId();
   const now = Date.now();
-  await db.prepare(`
-    INSERT INTO skill_snapshots (
-      id,
-      bundle_exact_fingerprint,
-      bundle_semantic_fingerprint,
-      skill_md_blob_sha,
-      skill_md_normalized_sha256,
-      created_at,
-      updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-  `)
-    .bind(
-      snapshotId,
-      fingerprint.bundleExactFingerprint,
-      fingerprint.bundleSemanticFingerprint,
-      fingerprint.skillMdBlobSha,
-      fingerprint.skillMdNormalizedSha256,
-      now,
-      now
-    )
-    .run();
+  let insertedCleanly = false;
+  try {
+    await db.prepare(`
+      INSERT INTO skill_snapshots (
+        id,
+        bundle_exact_fingerprint,
+        bundle_semantic_fingerprint,
+        skill_md_blob_sha,
+        skill_md_normalized_sha256,
+        created_at,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `)
+      .bind(
+        snapshotId,
+        fingerprint.bundleExactFingerprint,
+        fingerprint.bundleSemanticFingerprint,
+        fingerprint.skillMdBlobSha,
+        fingerprint.skillMdNormalizedSha256,
+        now,
+        now
+      )
+      .run();
+    insertedCleanly = true;
+  } catch (error) {
+    if (!String(error).includes('UNIQUE')) {
+      throw error;
+    }
+  }
 
-  return {
+  if (!insertedCleanly) {
+    const raced = await getSnapshotCanonicalStateByExactFingerprint(
+      fingerprint.bundleExactFingerprint,
+      db
+    );
+    if (!raced) {
+      throw new Error(`Failed to reload raced skill snapshot ${fingerprint.bundleExactFingerprint}`);
+    }
+    return {
+      snapshot: {
+        id: raced.id,
+        bundleExactFingerprint: raced.bundleExactFingerprint,
+        bundleSemanticFingerprint: raced.bundleSemanticFingerprint,
+        skillMdBlobSha: raced.skillMdBlobSha,
+        skillMdNormalizedSha256: raced.skillMdNormalizedSha256,
+        canonicalSourceId: raced.canonicalSourceId,
+        canonicalSkillId: raced.canonicalSkillId,
+        canonicalSlug: raced.canonicalSlug,
+        canonicalRepoOwner: raced.canonicalRepoOwner,
+        canonicalRepoName: raced.canonicalRepoName,
+        canonicalSkillPath: raced.canonicalSkillPath,
+        canonicalVersionId: raced.canonicalVersionId,
+        canonicalCommitSha: raced.canonicalCommitSha,
+        canonicalCommitAt: raced.canonicalCommitAt,
+      },
+      snapshotState: raced,
+    };
+  }
+
+  const freshSnapshot: SkillSnapshotRecord = {
     id: snapshotId,
     bundleExactFingerprint: fingerprint.bundleExactFingerprint,
     bundleSemanticFingerprint: fingerprint.bundleSemanticFingerprint,
@@ -1890,6 +2063,29 @@ async function getOrCreateSkillSnapshot(
     canonicalVersionId: null,
     canonicalCommitSha: null,
     canonicalCommitAt: null,
+  };
+
+  return {
+    snapshot: freshSnapshot,
+    snapshotState: {
+      ...freshSnapshot,
+      canonicalSourceLineageRootSnapshotId: null,
+      canonicalSourceCurrentSnapshotId: null,
+      canonicalSourceVisibleSkillId: null,
+      candidateSkillId: null,
+      candidateSlug: null,
+      candidateRepoOwner: null,
+      candidateRepoName: null,
+      candidateSkillPath: null,
+      candidateSourceType: null,
+      candidateVisibility: null,
+      candidateStars: null,
+      candidateLastCommitAt: null,
+      candidateSkillMdFirstCommitAt: null,
+      candidateRepoCreatedAt: null,
+      candidateCreatedAt: null,
+      candidateIndexedAt: null,
+    },
   };
 }
 
@@ -2212,7 +2408,8 @@ async function fetchDirectoryFiles(
   previousFileShas?: Map<string, string>,
   publicReader?: PublicGitHubRepositoryReader,
   commitSha?: string,
-  prefetchedSkillMd?: { path: string; content: string } | null
+  prefetchedSkillMd?: { path: string; content: string } | null,
+  treeIndex?: RepositoryTreeIndex
 ): Promise<{ files: DirectoryFile[]; textContents: Map<string, string> }> {
   const files: DirectoryFile[] = [];
   const textContents = new Map<string, string>();
@@ -2221,16 +2418,19 @@ async function fetchDirectoryFiles(
   let totalSize = 0;
   let reusedFromR2 = 0;
 
-  for (const item of treeData.tree) {
+  const index = treeIndex ?? getOrBuildRepositoryTreeIndex(treeData);
+  const normalizedScope = (skillPath || '').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+  const prefixLength = normalizedScope ? normalizedScope.length + 1 : 0;
+  const scopedBlobs = index.getBlobsForSkillPath(normalizedScope);
+
+  for (let i = 0; i < scopedBlobs.length; i++) {
     if (fileCount >= MAX_FILES) {
       log.log(`Reached max file limit (${MAX_FILES})`);
       break;
     }
 
-    if (item.type !== 'blob') continue;
-
-    // Filter by skill path prefix
-    const relativePath = resolveSkillRelativePath(item.path, skillPath);
+    const { item, normPath } = scopedBlobs[i];
+    const relativePath = prefixLength > 0 ? normPath.slice(prefixLength) : normPath;
     if (!relativePath) continue;
 
     const capturedFile = treeData.publicSnapshot?.capturedFiles.get(item.path) ?? null;
@@ -2378,7 +2578,7 @@ async function fetchDirectoryFiles(
 }
 
 /**
- * Cache directory files to R2
+ * Cache directory files to R2 with bounded concurrency.
  */
 async function cacheDirectoryFiles(
   skillId: string,
@@ -2394,49 +2594,41 @@ async function cacheDirectoryFiles(
   if (!r2Prefix) {
     throw new Error(`Unable to build GitHub skill R2 prefix for ${owner}/${name}`);
   }
-  const fileByPath = new Map(directoryFiles.map((file) => [file.path, file]));
-
-  for (const [relativePath, content] of textContents) {
-    const r2Path = `${r2Prefix}${relativePath}`;
-    const fileMeta = fileByPath.get(relativePath);
-
-    await env.R2.put(r2Path, content, {
-      httpMetadata: {
-        contentType: 'text/plain',
-      },
-      customMetadata: {
-        skillId,
-        commitSha,
-        blobSha: fileMeta?.sha || '',
-        indexedAt: new Date().toISOString(),
-      },
-    });
+  const entries = Array.from(textContents.entries());
+  if (entries.length === 0) {
+    log.log(`Cached 0 text files to R2 with prefix: ${r2Prefix}`);
+    return;
   }
 
+  const fileByPath = new Map(directoryFiles.map((file) => [file.path, file]));
+  const indexedAt = new Date().toISOString();
+  let nextIndex = 0;
+  const workerCount = Math.min(R2_CACHE_PUT_CONCURRENCY, entries.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < entries.length) {
+        const currentIndex = nextIndex++;
+        const [relativePath, content] = entries[currentIndex];
+        const r2Path = `${r2Prefix}${relativePath}`;
+        const fileMeta = fileByPath.get(relativePath);
+
+        await env.R2.put(r2Path, content, {
+          httpMetadata: {
+            contentType: 'text/plain',
+          },
+          customMetadata: {
+            skillId,
+            commitSha,
+            blobSha: fileMeta?.sha || '',
+            indexedAt,
+          },
+        });
+      }
+    })
+  );
+
   log.log(`Cached ${textContents.size} text files to R2 with prefix: ${r2Prefix}`);
-}
-
-async function updateSkillMetadata(
-  skillId: string,
-  commitSha: string,
-  fileStructure: FileStructure,
-  lastCommitAt: number | null,
-  env: IndexingEnv
-): Promise<void> {
-  const updatedAt = lastCommitAt ?? null;
-
-  await env.DB.prepare(`
-    UPDATE skills SET
-      commit_sha = ?,
-      file_structure = ?,
-      last_commit_at = COALESCE(?, last_commit_at),
-      updated_at = COALESCE(?, updated_at)
-    WHERE id = ?
-  `)
-    .bind(commitSha, JSON.stringify(fileStructure), lastCommitAt, updatedAt, skillId)
-    .run();
-
-  log.log(`Updated skill metadata: ${skillId}, commitSha: ${commitSha}, files: ${fileStructure.files.length}, lastCommitAt: ${lastCommitAt}`);
 }
 
 async function getRepoInfo(
@@ -2889,16 +3081,15 @@ async function saveSkillTags(
   if (tags.length === 0) return [];
 
   const now = Date.now();
-
-  for (const tag of tags) {
-    await env.DB.prepare(`
+  const statements = tags.map((tag) =>
+    env.DB.prepare(`
       INSERT INTO skill_tags (skill_id, tag, created_at)
       VALUES (?, ?, ?)
       ON CONFLICT(skill_id, tag) DO NOTHING
-    `)
-      .bind(skillId, tag, now)
-      .run();
-  }
+    `).bind(skillId, tag, now)
+  );
+
+  await runStatementsBatchedOrSequential(env.DB, statements);
 
   log.log(`Saved ${tags.length} tags for skill ${skillId}: ${tags.join(', ')}`);
   return tags;
@@ -3018,7 +3209,8 @@ export async function queueDiscoveredSkillPaths(
   headSha: string,
   skillPaths: string[],
   env: IndexingEnv,
-  treeData?: GitHubTreeResponse
+  treeData?: GitHubTreeResponse,
+  treeIndex?: RepositoryTreeIndex
 ): Promise<number> {
   let queued = 0;
   const shouldUsePendingMarker = !message.forceReindex;
@@ -3036,6 +3228,7 @@ export async function queueDiscoveredSkillPaths(
   }
   const pathLimit = Math.min(25, skillPaths.length - offset > reserved ? reserved - 1 : reserved);
   const batchPaths = skillPaths.slice(offset, offset + pathLimit);
+  const resolvedTreeIndex = treeData ? (treeIndex ?? getOrBuildRepositoryTreeIndex(treeData)) : undefined;
   try {
   for (const discoveredSkillPath of batchPaths) {
     if (!discoveredSkillPath) continue;
@@ -3062,7 +3255,7 @@ export async function queueDiscoveredSkillPaths(
 
     try {
       const skillFilePath = treeData
-        ? findSkillMdFilePathFromTree(treeData, discoveredSkillPath)
+        ? findSkillMdFilePathFromTree(treeData, discoveredSkillPath, resolvedTreeIndex)
         : undefined;
       await env.INDEXING_QUEUE.send({
         type: 'check_skill',
@@ -3221,6 +3414,8 @@ async function processMessage(
   let discoveredRepositorySkillPaths: string[] | null = null;
   let discoveredSkillFilePath = message.skillFilePath;
   let repositoryTree: RepositoryTreeData | null = null;
+  let repositoryTreeIndex: RepositoryTreeIndex | null = null;
+  const requestedRepoKey = getRepoCacheKey(repoOwner, repoName);
 
   try {
     if (!skillPath) {
@@ -3232,10 +3427,18 @@ async function processMessage(
           env,
           batchContext,
           publicReader,
-          null
+          null,
+          requestedRepoKey
         );
-        discoveredRepositorySkillPaths = scanRepositorySkillPathsFromTree(repositoryTree);
-        discoveredSkillFilePath = findSkillMdFilePathFromTree(repositoryTree, null);
+        repositoryTreeIndex = getBatchRepositoryTreeIndex(
+          repositoryTree,
+          batchContext,
+          canonicalRepoOwner,
+          canonicalRepoName,
+          latestCommit.sha
+        );
+        discoveredRepositorySkillPaths = scanRepositorySkillPathsFromTree(repositoryTree, repositoryTreeIndex);
+        discoveredSkillFilePath = findSkillMdFilePathFromTree(repositoryTree, null, repositoryTreeIndex);
         const queuedDiscoveredPaths = await queueDiscoveredSkillPaths(
           message,
           canonicalRepoOwner,
@@ -3243,7 +3446,8 @@ async function processMessage(
           latestCommit.sha,
           discoveredRepositorySkillPaths.filter(Boolean),
           env,
-          repositoryTree
+          repositoryTree,
+          repositoryTreeIndex
         );
         if (queuedDiscoveredPaths > 0) {
           log.log(`Queued ${queuedDiscoveredPaths} discovered nested skill paths for ${canonicalRepoOwner}/${canonicalRepoName}`);
@@ -3306,51 +3510,108 @@ async function processMessage(
       return;
     }
 
-    // Step 4: Verify SKILL.md exists for the requested path.
-    const skillMd = await getSkillMd(
-      canonicalRepoOwner,
-      canonicalRepoName,
-      latestCommit.sha,
-      env,
-      skillPath,
-      publicReader,
-      discoveredSkillFilePath
-    );
-    if (!skillMd && !skillPath) {
-      const repositorySkillPaths = discoveredRepositorySkillPaths || await scanRepositorySkillPaths(
+    // Step 4 & 5: Resolve SKILL.md from the single-pass repository tree index first
+    // so we avoid a redundant Base64 JSON /contents REST call whenever the tree is available.
+    if (!repositoryTree) {
+      try {
+        repositoryTree = await getRepositoryTreeCached(
+          canonicalRepoOwner,
+          canonicalRepoName,
+          latestCommit.sha,
+          env,
+          batchContext,
+          publicReader,
+          skillPath || null,
+          requestedRepoKey
+        );
+        repositoryTreeIndex = getBatchRepositoryTreeIndex(
+          repositoryTree,
+          batchContext,
+          canonicalRepoOwner,
+          canonicalRepoName,
+          latestCommit.sha
+        );
+      } catch (treeLoadError) {
+        log.warn(`Tree lookup unavailable for ${canonicalRepoOwner}/${canonicalRepoName}; falling back to /contents`, treeLoadError);
+        repositoryTree = null;
+        repositoryTreeIndex = null;
+      }
+    }
+
+    let skillMd: { path: string; sha: string; size: number; content?: string } | null = null;
+    const normalizedRequestedPath = normalizeSkillPath(skillPath);
+    const treeSkillMd = repositoryTreeIndex?.skillMdByDir.get(normalizedRequestedPath);
+
+    if (
+      treeSkillMd
+      && (/^100(644|755)$/.test(treeSkillMd.mode) || Boolean(repositoryTree?.publicSnapshot))
+    ) {
+      skillMd = {
+        path: treeSkillMd.path,
+        sha: treeSkillMd.sha,
+        size: treeSkillMd.size ?? 0,
+      };
+    } else if (repositoryTree && !repositoryTree.truncated) {
+      log.log(`No SKILL.md found: ${canonicalRepoOwner}/${canonicalRepoName}${skillPath ? `/${skillPath}` : ''}`);
+      shouldMarkProcessed = true;
+      return;
+    } else {
+      const restSkillMd = await getSkillMd(
         canonicalRepoOwner,
         canonicalRepoName,
         latestCommit.sha,
         env,
-        batchContext,
+        skillPath,
         publicReader,
-        null
+        discoveredSkillFilePath
       );
-      const discoveredSkillPaths = repositorySkillPaths.filter((candidatePath) => candidatePath);
+      if (!restSkillMd && !skillPath) {
+        const repositorySkillPaths = discoveredRepositorySkillPaths || await scanRepositorySkillPaths(
+          canonicalRepoOwner,
+          canonicalRepoName,
+          latestCommit.sha,
+          env,
+          batchContext,
+          publicReader,
+          null,
+          requestedRepoKey
+        );
+        const discoveredSkillPaths = repositorySkillPaths.filter((candidatePath) => candidatePath);
 
-      if (!repositorySkillPaths.includes('')) {
-        if (discoveredRepositorySkillPaths === null && discoveredSkillPaths.length > 0) {
-          const queuedDiscoveredPaths = await queueDiscoveredSkillPaths(
-            message,
-            canonicalRepoOwner,
-            canonicalRepoName,
-            latestCommit.sha,
-            discoveredSkillPaths,
-            env,
-            repositoryTree || undefined
-          );
-          if (queuedDiscoveredPaths > 0) {
-            log.log(`Queued ${queuedDiscoveredPaths} discovered skill paths for ${canonicalRepoOwner}/${canonicalRepoName}`);
+        if (!repositorySkillPaths.includes('')) {
+          if (discoveredRepositorySkillPaths === null && discoveredSkillPaths.length > 0) {
+            const queuedDiscoveredPaths = await queueDiscoveredSkillPaths(
+              message,
+              canonicalRepoOwner,
+              canonicalRepoName,
+              latestCommit.sha,
+              discoveredSkillPaths,
+              env,
+              repositoryTree || undefined,
+              repositoryTreeIndex || undefined
+            );
+            if (queuedDiscoveredPaths > 0) {
+              log.log(`Queued ${queuedDiscoveredPaths} discovered skill paths for ${canonicalRepoOwner}/${canonicalRepoName}`);
+            }
           }
-        }
 
-        if (discoveredSkillPaths.length === 0) {
-          log.log(`No SKILL.md found anywhere in repository: ${canonicalRepoOwner}/${canonicalRepoName}`);
-        } else {
-          log.log(`No root SKILL.md found in repository ${canonicalRepoOwner}/${canonicalRepoName}; nested skills were queued separately`);
+          if (discoveredSkillPaths.length === 0) {
+            log.log(`No SKILL.md found anywhere in repository: ${canonicalRepoOwner}/${canonicalRepoName}`);
+          } else {
+            log.log(`No root SKILL.md found in repository ${canonicalRepoOwner}/${canonicalRepoName}; nested skills were queued separately`);
+          }
+          shouldMarkProcessed = true;
+          return;
         }
-        shouldMarkProcessed = true;
-        return;
+      }
+
+      if (restSkillMd) {
+        skillMd = {
+          path: restSkillMd.path,
+          sha: restSkillMd.sha,
+          size: restSkillMd.size,
+          content: restSkillMd.content,
+        };
       }
     }
 
@@ -3380,9 +3641,19 @@ async function processMessage(
         env,
         batchContext,
         publicReader,
-        skillPath || null
+        skillPath || null,
+        requestedRepoKey
       );
       repositoryTree = treeForDirectory;
+      if (!repositoryTreeIndex) {
+        repositoryTreeIndex = getBatchRepositoryTreeIndex(
+          treeForDirectory,
+          batchContext,
+          canonicalRepoOwner,
+          canonicalRepoName,
+          latestCommit.sha
+        );
+      }
       let prefetchedSkillMd: { path: string; content: string } | null = null;
       if (skillMd.content) {
         try {
@@ -3403,10 +3674,17 @@ async function processMessage(
         previousFileShas,
         publicReader,
         latestCommit.sha,
-        prefetchedSkillMd
+        prefetchedSkillMd,
+        repositoryTreeIndex
       );
       directoryFiles = result.files;
       textContents = result.textContents;
+      if (!skillMd.sha) {
+        const fetchedSkillMdMeta = directoryFiles.find((file) => file.path.toLowerCase() === 'skill.md');
+        if (fetchedSkillMdMeta?.sha) {
+          skillMd.sha = fetchedSkillMdMeta.sha;
+        }
+      }
     } catch (err) {
       log.error(`Failed to fetch directory files: ${canonicalRepoOwner}/${canonicalRepoName}`, err);
       // Fallback: just use SKILL.md content
@@ -3423,9 +3701,27 @@ async function processMessage(
             const publicFile = await publicReader.getFile(skillMd.path, MAX_FILE_SIZE);
             if (publicFile) {
               skillMdContent = new TextDecoder().decode(publicFile.bytes);
+              if (!skillMd.sha) skillMd.sha = publicFile.blobSha;
             }
           } catch (publicError) {
             log.warn(`Public SKILL.md fallback failed for ${skillMd.path}`, publicError);
+          }
+        }
+
+        if (!skillMdContent) {
+          const rawSkillMd = await fetchRawGitHubText(
+            canonicalRepoOwner,
+            canonicalRepoName,
+            latestCommit.sha,
+            skillMd.path,
+            {
+              maxBytes: MAX_FILE_SIZE,
+              expectedBlobSha: skillMd.sha || undefined,
+              userAgent: 'SkillsCat-Indexing-Worker/1.0',
+            }
+          );
+          if (rawSkillMd !== null) {
+            skillMdContent = rawSkillMd;
           }
         }
 
@@ -3457,7 +3753,8 @@ async function processMessage(
       if (fallbackFileSize > MAX_FILE_SIZE) {
         throw new Error(`SKILL.md exceeds ${MAX_FILE_SIZE} bytes: ${skillMd.path}`);
       }
-      const fallbackFileName = skillMd.path.split('/').pop();
+      const lastSlash = skillMd.path.lastIndexOf('/');
+      const fallbackFileName = lastSlash === -1 ? skillMd.path : skillMd.path.slice(lastSlash + 1);
       const fallbackRelativePath = fallbackFileName === 'skill.md' ? 'skill.md' : 'SKILL.md';
       textContents.set(fallbackRelativePath, skillMdContent);
       directoryFiles = [{
@@ -3478,12 +3775,17 @@ async function processMessage(
 
     log.log(`SKILL.md content length: ${skillMdContent.length} chars`);
 
-    // Step 6: Parse YAML frontmatter
+    // Step 6: Parse YAML frontmatter once and share pre-sliced body across downstream consumers
     const parsedSkillMd = parseSkillFrontmatter(skillMdContent);
     const { frontmatter } = parsedSkillMd;
     if (frontmatter) {
       log.log(`Frontmatter parsed: name=${frontmatter.name}, description=${frontmatter.description?.slice(0, 50)}..., tags=${frontmatter.metadata?.tags}`);
     }
+
+    const canReusePreSlicedBody =
+      frontmatter !== null
+      && !skillMdContent.startsWith('\uFEFF')
+      && !parsedSkillMd.body.trimStart().startsWith('---');
 
     const skillMetadata = resolveSkillMetadata(repo, parsedSkillMd);
     const { fullHash, normalizedHash } = await computeSkillMdHashes(skillMdContent);
@@ -3509,7 +3811,10 @@ async function processMessage(
       repoCreatedAt: repo.created_at ? new Date(repo.created_at).getTime() : null,
     };
     const mergedPersistenceMetadata = mergeSkillPersistenceMetadata(existingSkill, persistenceMetadata);
-    const opening = getReadmeOpeningSource(skillMdContent);
+    const opening = getReadmeOpeningSource(
+      canReusePreSlicedBody ? parsedSkillMd.body : skillMdContent,
+      skillMdContent.length
+    );
     const fileStructure: FileStructure = {
       ...(opening ? { readmeOpening: { hash: fullHash, markdown: opening } } : {}),
       commitSha: latestCommit.sha,
@@ -3527,21 +3832,15 @@ async function processMessage(
       {
         visibleSkillId: existingSkill?.id ?? null,
         currentCommitSha: storedCommitSha,
-      }
+      },
+      existingSource
     );
-    const snapshot = await getOrCreateSkillSnapshot({
+    const { snapshot, snapshotState } = await getOrCreateSkillSnapshot({
       bundleExactFingerprint: exactBundleFingerprint,
       bundleSemanticFingerprint: bundleManifestHash,
       skillMdBlobSha: skillMd.sha || null,
       skillMdNormalizedSha256: normalizedHash,
     }, env.DB);
-    const snapshotState = await getSnapshotCanonicalStateByExactFingerprint(
-      exactBundleFingerprint,
-      env.DB
-    );
-    if (!snapshotState) {
-      throw new Error(`Failed to reload skill snapshot ${exactBundleFingerprint}`);
-    }
 
     const currentCanonicalCandidate = buildCanonicalCandidateForSource({
       sourceId: source.id,
@@ -3631,19 +3930,29 @@ async function processMessage(
       batchContext.licenseReaders.set(repoKey, reader);
     }
     const licenseTree = repositoryTree?.publicSnapshot ? null : repositoryTree;
+    const licenseTreeIndex = licenseTree ? repositoryTreeIndex : null;
     const license = await reader.review(latestCommit.sha, skillPath || '', licenseTree ? {
-      tree: licenseTree, markdown: skillMdContent, contents: textContents,
+      tree: licenseTree, treeIndex: licenseTreeIndex, markdown: skillMdContent, contents: textContents,
     } : undefined).catch((error): LicenseAssessment => {
       log.warn(`License review deferred for ${repoKey}`, error);
       return { status: 'pending', label: null, source: 'github_unavailable' };
     });
 
     if (license.status !== 'pending') {
-      await reader.observeCurrentRoot(env.DB, latestCommit.sha, batchContext.startedAt, existingSkill?.inheritedLicenseSource, licenseTree);
+      await reader.observeCurrentRoot(
+        env.DB,
+        latestCommit.sha,
+        batchContext.startedAt,
+        existingSkill?.inheritedLicenseSource,
+        licenseTree,
+        licenseTreeIndex
+      );
     }
 
     let skillId: string | null = existingSkill?.id ?? null;
     let skillSlug: string | null = existingSkill?.slug ?? null;
+    let isBrandNewSkillRow = false;
+    let resolvedExistingTier: string | null = existingSkill?.tier ?? null;
 
     if (existingSkill) {
       const updatedId = await updateSkill(
@@ -3682,7 +3991,7 @@ async function processMessage(
         skillId = curationResult.skillId;
         skillSlug = curationResult.slug || null;
         log.log(`Curation: Converted private skill to public canonical skill: ${skillSlug || skillId}`);
-        await invalidatePublicDiscoveryCaches(`curation publish ${skillSlug || skillId}`);
+        batchContext.pendingDiscoveryInvalidation = true;
         // The converted skill predates this submission, so attribute it with
         // the created_at guard relaxed.
         await recordPersistedUserSubmission(env.DB, message, curationResult.skillId, {
@@ -3717,6 +4026,7 @@ async function processMessage(
         skillSlug = createResult.slug;
 
         if (createResult.existingSnapshot) {
+          resolvedExistingTier = createResult.existingSnapshot.tier ?? null;
           const createMergedPersistenceMetadata = mergeSkillPersistenceMetadata(
             createResult.existingSnapshot,
             persistenceMetadata
@@ -3740,9 +4050,10 @@ async function processMessage(
           skillId = updatedId;
           skillSlug = createResult.existingSnapshot.slug;
         } else {
+          isBrandNewSkillRow = true;
           const source = message.discoverySource ?? 'user-submit';
           batchContext.newSkillsBySource.set(source, (batchContext.newSkillsBySource.get(source) ?? 0) + 1);
-          await invalidatePublicDiscoveryCaches(`github publish ${canonicalRepoOwner}/${canonicalRepoName}${skillPath ? `/${skillPath}` : ''}`);
+          batchContext.pendingDiscoveryInvalidation = true;
         }
 
         log.log(`Created canonical skill: ${skillId}`);
@@ -3771,6 +4082,11 @@ async function processMessage(
       lineageRootSnapshot,
     });
 
+    const qualityInput =
+      canReusePreSlicedBody && skillMdContent.length <= QUALITY_MAX_CONTENT_CHARS
+        ? parsedSkillMd.body
+        : skillMdContent;
+
     await updateVisibleSkillLineageMetadata(env.DB, {
       skillId,
       sourceId: source.id,
@@ -3778,7 +4094,7 @@ async function processMessage(
       currentVersionId: versionRecord.id,
       origin: originMetadata,
       commitSha: latestCommit.sha,
-      quality: assessSkillQuality(skillMdContent, directoryFiles.map((file) => file.path)),
+      quality: assessSkillQuality(qualityInput, directoryFiles.map((file) => file.path)),
     });
     await updateSkillSourceState(env.DB, {
       sourceId: source.id,
@@ -3875,7 +4191,40 @@ async function processMessage(
       throw r2Error;
     }
 
-    await updateSkillMetadata(skillId, latestCommit.sha, fileStructure, lastCommitAt, env);
+    // Step 9: Run deterministic classification inline when no AI generation is needed
+    const deterministicClassification = resolveDeterministicClassification({
+      frontmatterCategories,
+      stars: repo.stargazers_count,
+      tier: resolvedExistingTier,
+      skillMdContent,
+      tags,
+    });
+
+    if (deterministicClassification) {
+      const affectedCategorySlugs = await persistSkillClassification(
+        env.DB,
+        skillId,
+        deterministicClassification.result,
+        deterministicClassification.method,
+        {
+          updatedAt: mergedPersistenceMetadata.lastCommitAt ?? Date.now(),
+          skipPreviousCategoriesRead: isBrandNewSkillRow,
+          skipMarkRecommendDirty: true,
+        }
+      );
+      for (const categorySlug of affectedCategorySlugs) {
+        batchContext.affectedCategorySlugs.add(categorySlug);
+      }
+      if (isIndexNowEnabled(env) && affectedCategorySlugs.length > 0) {
+        for (const url of buildIndexNowCategoryUrls(affectedCategorySlugs, env)) {
+          batchContext.indexNowUrls.add(url);
+        }
+      }
+      log.log(
+        `Saved inline ${deterministicClassification.method} classification for ${skillId}: ${deterministicClassification.result.categories.join(', ')}`
+      );
+    }
+
     await invalidateSkillCaches(
       skillId,
       skillSlug,
@@ -3903,31 +4252,40 @@ async function processMessage(
       contentFingerprint: securityContentFingerprint,
     });
 
-    // Step 10: Send to classification queue
-    const classificationMessage: ClassificationMessage & { tags?: string[] } = {
-      type: 'classify',
-      skillId,
-      ...(skillSlug ? { skillSlug } : {}),
-      repoOwner: canonicalRepoOwner,
-      repoName: canonicalRepoName,
-      skillMdPath: r2Path,
-    };
+    // Step 10: Only enqueue to classification worker when AI inference is required
+    if (!deterministicClassification) {
+      const normalizedExistingTier = normalizeSkillTier(resolvedExistingTier);
+      const classificationMessage: ClassificationMessage & {
+        tags?: string[];
+        stars?: number;
+        tier?: SkillTier | null;
+      } = {
+        type: 'classify',
+        skillId,
+        ...(skillSlug ? { skillSlug } : {}),
+        repoOwner: canonicalRepoOwner,
+        repoName: canonicalRepoName,
+        skillMdPath: r2Path,
+        stars: repo.stargazers_count,
+        ...(normalizedExistingTier ? { tier: normalizedExistingTier } : {}),
+      };
 
-    if (frontmatterCategories.length > 0) {
-      classificationMessage.frontmatterCategories = frontmatterCategories;
-    }
+      if (frontmatterCategories.length > 0) {
+        classificationMessage.frontmatterCategories = frontmatterCategories;
+      }
 
-    if (tags.length > 0) {
-      classificationMessage.tags = tags;
-    }
+      if (tags.length > 0) {
+        classificationMessage.tags = tags;
+      }
 
-    log.log(`Sending to classification queue: ${skillId}`, JSON.stringify(classificationMessage));
-    try {
-      await env.CLASSIFICATION_QUEUE.send(classificationMessage);
-      log.log(`Successfully sent to classification queue: ${skillId}`);
-    } catch (classificationError) {
-      log.error(`Failed to send to classification queue: ${skillId}`, classificationError);
-      throw classificationError;
+      log.log(`Sending to classification queue: ${skillId}`, JSON.stringify(classificationMessage));
+      try {
+        await env.CLASSIFICATION_QUEUE.send(classificationMessage);
+        log.log(`Successfully sent to classification queue: ${skillId}`);
+      } catch (classificationError) {
+        log.error(`Failed to send to classification queue: ${skillId}`, classificationError);
+        throw classificationError;
+      }
     }
 
     try {
@@ -4023,6 +4381,10 @@ export default {
 
     const batchContext = createIndexingBatchContext();
     batchContext.waitUntil = ctx?.waitUntil?.bind(ctx);
+    for (const message of messagesToProcess) {
+      const repoKey = getRepoCacheKey(message.body.repoOwner, message.body.repoName);
+      batchContext.repoMessageCounts.set(repoKey, (batchContext.repoMessageCounts.get(repoKey) ?? 0) + 1);
+    }
 
     const completedBySource = new Map<string, number>();
     const failedBySource = new Map<string, number>();
@@ -4049,6 +4411,22 @@ export default {
       }
     }
 
+    if (batchContext.pendingDiscoveryInvalidation) {
+      await invalidatePublicDiscoveryCaches(`indexing batch (${batch.messages.length} messages)`);
+    }
+    if (batchContext.affectedCategorySlugs.size > 0) {
+      try {
+        await syncCategoryPublicStats(env.DB, batchContext.affectedCategorySlugs);
+      } catch (error) {
+        log.error('Failed to sync category public stats after inline classification:', error);
+      }
+
+      try {
+        await invalidateCategoryCaches(batchContext.affectedCategorySlugs);
+      } catch (error) {
+        log.error('Failed to invalidate category caches after inline classification:', error);
+      }
+    }
     if (batchContext.newSkillsBySource.size && env.R2) await env.R2.delete(TRENDING_SNAPSHOT_KEY);
     for (const source of new Set([...completedBySource.keys(), ...failedBySource.keys(), ...batchContext.newSkillsBySource.keys()])) {
       await recordDiscoveryStats(env.DB, source, { completed: completedBySource.get(source), failed: failedBySource.get(source), indexed: batchContext.newSkillsBySource.get(source) });

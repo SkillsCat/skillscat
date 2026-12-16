@@ -1,5 +1,5 @@
 import { sanitizeSummary, parseLocalizedSummaries, SUMMARY_GENERATION_VERSION, type SummaryLocale } from '../src/lib/seo/summary';
-import { persistSkillLocalizations, readSkillLocalizations, recordLocalizationFailure } from '../src/lib/server/seo/localizations';
+import { persistSkillLocalizations, recordLocalizationFailure } from '../src/lib/server/seo/localizations';
 /**
  * Classification Worker
  *
@@ -19,13 +19,20 @@ import type {
   ClassificationMethod,
   SkillTier,
 } from './shared/types';
-import { TIER_CONFIG } from './shared/types';
 import {
   CATEGORIES,
   canonicalizeCategorySlug,
   canonicalizeCategorySlugs,
   getCategorySlugs,
 } from './shared/classification/categories';
+import {
+  classifyByKeywords,
+  determineClassificationMethod,
+  normalizeSkillTier,
+  persistSkillClassification,
+  tryDirectCategoryMatch,
+} from './shared/classification/deterministic';
+export { classifyByKeywords, determineClassificationMethod };
 import {
   DEFAULT_OPENROUTER_PAID_MODEL,
   getDefaultOpenRouterFreeModel,
@@ -52,8 +59,6 @@ import {
   getSkillSourceCacheKey,
 } from '../src/lib/server/cache/keys';
 import { syncCategoryPublicStats } from '../src/lib/server/db/business/stats';
-import { markRecommendDirty } from '../src/lib/server/ranking/recommend-precompute';
-import { markSearchDirty } from '../src/lib/server/ranking/search-precompute';
 import { getSkillDetailCacheKeys } from '../src/lib/server/skill/detail';
 import {
   buildIndexNowCategoryUrls,
@@ -63,67 +68,17 @@ import {
 const log = createLogger('Classification');
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const KEYWORD_SCORE_CAP_PER_KEYWORD = 3;
-const KEYWORD_SLUG_TAG_MATCH_BOOST = 6;
-const KEYWORD_TAG_MATCH_BOOST = 4;
-const KEYWORD_MIN_SECONDARY_SCORE = 3;
-const KEYWORD_SECONDARY_SCORE_RATIO = 0.5;
-const KEYWORD_MIN_TERTIARY_SCORE = 5;
-const KEYWORD_TERTIARY_SCORE_RATIO = 0.85;
-const DESIGN_DIRECTION_SIGNAL_BOOST = 3;
-const DESIGN_STRONG_SIGNAL_THRESHOLD = 2;
-const DESIGN_DIRECTION_BONUS = 4;
-const SPARSE_SIGNAL_BOOST = 2;
-const SPARSE_SIGNAL_THRESHOLD = 2;
 const SUMMARY_SKILL_MD_EXCERPT_CHARS = 2000;
 const SUMMARY_MAX_OUTPUT_TOKENS = 220;
 const SUMMARY_BACKFILL_CURSOR_KV_KEY = 'summary-backfill:cursor:v2';
 const SUMMARY_BACKFILL_DEFAULT_BATCH_SIZE = 40;
 const SUMMARY_BACKFILL_MAX_BATCH_SIZE = 200;
 
-const DESIGN_DIRECTION_SIGNALS = [
-  'ui/ux',
-  'ui design',
-  'ux design',
-  'user experience',
-  'product design',
-  'visual design',
-  'figma',
-  'wireframe',
-  'prototype',
-  'mockup',
-  'mock-up',
-  'typography',
-  'palette',
-  'brand',
-  'branding',
-  'brand identity',
-  'style guide',
-  'visual hierarchy',
-  'visual polish',
-  'design system',
-  'design token',
-  'design tokens',
-  'user flow',
-  'art direction',
-  'design critique',
-  'design review',
-  'interface critique',
-];
+const CLASSIFICATION_CATEGORIES_DESCRIPTION = CATEGORIES.map(
+  (c) => `- ${c.slug}: ${c.name} - ${c.description} (keywords: ${c.keywords.join(', ')})`
+).join('\n');
 
-const UI_IMPLEMENTATION_SIGNALS = [
-  'component',
-  'component library',
-  'html',
-  'css',
-  'tailwind',
-  'shadcn',
-  'react',
-  'vue',
-  'svelte',
-  'jsx',
-  'tsx',
-];
+const VALID_CATEGORY_SLUG_SET = new Set(getCategorySlugs());
 
 async function invalidateSkillCaches(
   skillId: string,
@@ -155,37 +110,6 @@ async function invalidateSkillCaches(
 
   await Promise.all([...cacheKeys].map((cacheKey) => invalidateCache(cacheKey)));
 }
-
-const SPARSE_CATEGORY_SIGNAL_TERMS: Partial<Record<(typeof CATEGORIES)[number]['slug'], string[]>> = {
-  accessibility: ['a11y', 'accessibility', 'aria', 'wcag', 'keyboard navigation', 'screen reader'],
-  comments: ['comment', 'comments', 'annotation', 'annotate', 'docstring', 'inline comment', 'code comment'],
-  finance: ['finance', 'financial', 'accounting', 'bookkeeping', 'budget', 'valuation', 'forecast'],
-  'game-dev': ['game development', 'gamedev', 'unity', 'unreal', 'godot', 'gameplay', 'shader'],
-  i18n: ['i18n', 'l10n', 'localization', 'translation', 'multilingual'],
-  research: [
-    'information gathering',
-    'information synthesis',
-    'source gathering',
-    'source collection',
-    'web research',
-    'enterprise search',
-    'market research',
-    'market intelligence',
-    'competitive intelligence',
-    'sales intelligence',
-    'account research',
-    'company research',
-    'competitor research',
-    'user research',
-    'source management',
-    'source attribution',
-    'news digest',
-    'news monitoring',
-  ],
-  responsive: ['responsive', 'responsive design', 'mobile-first', 'breakpoint', 'media query', 'viewport', 'tablet'],
-  templates: ['template', 'templates', 'starter kit', 'blueprint', 'skeleton'],
-  'web3-crypto': ['web3', 'crypto', 'blockchain', 'solidity', 'smart contract', 'onchain', 'wallet'],
-};
 
 // Extended classification result with optional suggested category
 interface ExtendedClassificationResult extends ClassificationResult {
@@ -321,92 +245,7 @@ export async function loadSkillMdForClassification(
   return skill.readme;
 }
 
-/**
- * Restrict AI classification to hot-worthy skills so we keep spend focused.
- * We prefer the stored tier when available, and fall back to the hot star threshold
- * for newly indexed skills that have not been tiered yet.
- */
-export function determineClassificationMethod(
-  stars: number,
-  tier?: SkillTier | null
-): ClassificationMethod {
-  if (tier === 'hot' || stars >= TIER_CONFIG.hot.minStars) {
-    return 'ai';
-  }
-
-  // All other repos get keyword classification (never skip)
-  return 'keyword';
-}
-
-function normalizeSkillTier(tier: string | null | undefined): SkillTier | null {
-  if (tier === 'hot' || tier === 'warm' || tier === 'cool' || tier === 'cold' || tier === 'archived') {
-    return tier;
-  }
-
-  return null;
-}
-
-/**
- * Try to match frontmatter categories directly to valid category slugs
- * This is the cheapest classification method - no AI or keyword matching needed
- * Returns null if no valid categories found, triggering fallback to AI/keyword
- */
-function tryDirectCategoryMatch(
-  frontmatterCategories: string[] | undefined
-): ClassificationResult | null {
-  if (!frontmatterCategories || frontmatterCategories.length === 0) {
-    return null;
-  }
-
-  const validCategories = canonicalizeCategorySlugs(frontmatterCategories).slice(0, 3);
-
-  if (validCategories.length === 0) {
-    return null; // No valid categories, fall back to AI/keyword
-  }
-
-  return {
-    categories: validCategories,
-    confidence: 1.0, // Author-specified categories have highest confidence
-    reasoning: 'Directly matched from SKILL.md frontmatter',
-  };
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function countKeywordMatches(contentLower: string, keyword: string): number {
-  const escapedKeyword = escapeRegExp(keyword.toLowerCase());
-  const pattern = new RegExp(`(^|[^a-z0-9])${escapedKeyword}(?=$|[^a-z0-9])`, 'g');
-  return [...contentLower.matchAll(pattern)].length;
-}
-
-function countSignalMatches(
-  contentLower: string,
-  keywords: string[],
-  normalizedTags: string[]
-): number {
-  let score = 0;
-
-  for (const keyword of keywords) {
-    const matches = countKeywordMatches(contentLower, keyword);
-    if (matches > 0) {
-      score += Math.min(matches, KEYWORD_SCORE_CAP_PER_KEYWORD);
-    }
-
-    if (normalizedTags.includes(keyword.toLowerCase())) {
-      score += 1;
-    }
-  }
-
-  return score;
-}
-
 function buildClassificationPrompt(skillMdContent: string, tags?: string[]): string {
-  const categoriesDescription = CATEGORIES.map(
-    (c) => `- ${c.slug}: ${c.name} - ${c.description} (keywords: ${c.keywords.join(', ')})`
-  ).join('\n');
-
   let tagsHint = '';
   if (tags && tags.length > 0) {
     tagsHint = `\n\nAuthor-provided tags (use as hints for classification): ${tags.join(', ')}\n`;
@@ -427,7 +266,7 @@ IMPORTANT RULES:
 10. Suggested categories should be specific and useful for developers (not too broad or too niche)
 
 Available categories:
-${categoriesDescription}
+${CLASSIFICATION_CATEGORIES_DESCRIPTION}
 ${tagsHint}
 SKILL.md content:
 ---
@@ -574,12 +413,25 @@ export async function generateSkillSummary(
   return (await generateFreeLocalizedSummaries(skillMdContent, description, env)).en ?? null;
 }
 
+export interface PreloadedLocalizationState {
+  locale: SummaryLocale;
+  summary: string | null;
+  source_hash: string | null;
+  generation_version: string | null;
+  next_attempt_at: number | null;
+}
+
 interface EnsureSkillSummaryParams {
   skillId: string;
   skillSlug?: string | null;
   skillMdPath?: string;
   skillMdContent?: string | null;
   preloadedSkill?: ClassificationSkillStorageLocation | null;
+  preloadedSummaryState?: {
+    description: string | null;
+    sourceHash: string;
+    localizations?: PreloadedLocalizationState[];
+  };
   summaries?: Partial<Record<SummaryLocale, string>>;
   sourceHash?: string;
   allowGeneration?: boolean;
@@ -594,18 +446,47 @@ export async function ensureSkillSummary(
   env: ClassificationEnv, params: EnsureSkillSummaryParams
 ): Promise<string | null> {
   try {
-    const row = await env.DB.prepare(`SELECT summary, description,
-      COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
-      FROM skills WHERE id = ? LIMIT 1`)
-      .bind(params.skillId).first<{ summary: string | null; description: string | null; sourceHash: string }>();
-    if (!row || (params.sourceHash && params.sourceHash !== row.sourceHash)) return null;
-    const existing = await readSkillLocalizations(env.DB, params.skillId, row.sourceHash);
-    if (existing.en && existing['zh-CN']) return null;
-    if (params.allowGeneration !== false) {
-      const retry = await env.DB.prepare(`SELECT next_attempt_at FROM skill_localizations WHERE skill_id = ? AND locale = 'zh-CN' AND source_hash = ?`)
-        .bind(params.skillId, row.sourceHash).first<{ next_attempt_at: number }>();
-      if (retry && retry.next_attempt_at > Date.now()) return null;
+    if (params.allowGeneration === false && !params.summaries?.en && !params.summaries?.['zh-CN']) {
+      return null;
     }
+
+    const row = params.preloadedSummaryState
+      ? {
+        description: params.preloadedSummaryState.description,
+        sourceHash: params.preloadedSummaryState.sourceHash,
+      }
+      : await env.DB.prepare(`SELECT description,
+          COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
+          FROM skills WHERE id = ? LIMIT 1`)
+          .bind(params.skillId).first<{ description: string | null; sourceHash: string }>();
+    if (!row || (params.sourceHash && params.sourceHash !== row.sourceHash)) return null;
+
+    const localizationRows = params.preloadedSummaryState?.localizations
+      ?? ((await env.DB.prepare(`
+        SELECT locale, summary, source_hash, generation_version, next_attempt_at
+        FROM skill_localizations
+        WHERE skill_id = ? AND locale IN ('en', 'zh-CN')
+      `).bind(params.skillId).all<PreloadedLocalizationState>()).results || []);
+
+    const existing: Partial<Record<SummaryLocale, string>> = {};
+    let zhNextAttemptAt: number | null = null;
+    for (const loc of localizationRows) {
+      if (loc.source_hash === row.sourceHash) {
+        if (loc.locale === 'zh-CN' && typeof loc.next_attempt_at === 'number') {
+          zhNextAttemptAt = loc.next_attempt_at;
+        }
+        if (loc.generation_version === SUMMARY_GENERATION_VERSION && loc.summary !== null) {
+          const valid = sanitizeSummary(loc.summary, loc.locale);
+          if (valid) existing[loc.locale] = valid;
+        }
+      }
+    }
+
+    if (existing.en && existing['zh-CN']) return null;
+    if (params.allowGeneration !== false && zhNextAttemptAt !== null && zhNextAttemptAt > Date.now()) {
+      return null;
+    }
+
     let summaries = params.summaries ?? {};
     if (!summaries.en && !summaries['zh-CN'] && params.allowGeneration !== false) {
       const content = params.skillMdContent ?? (params.skillMdPath
@@ -640,8 +521,16 @@ export function normalizeSummaryBackfillBatchSize(raw: string | undefined): numb
 interface SummaryBackfillCandidateRow extends ClassificationSkillStorageLocation {
   rowid: number;
   id: string;
+  description: string | null;
   eligible: number;
   sourceHash: string;
+  zhSummary: string | null;
+  zhSourceHash: string | null;
+  zhGenerationVersion: string | null;
+  zhNextAttemptAt: number | null;
+  enSummary: string | null;
+  enSourceHash: string | null;
+  enGenerationVersion: string | null;
 }
 
 /**
@@ -675,12 +564,16 @@ async function loadSummaryBackfillCandidates(
   const result = await env.DB.prepare(`
     WITH candidates AS MATERIALIZED (
       SELECT rowid, id, slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
-        visibility, indexed_at, last_accessed_at,
+        description, visibility, indexed_at, last_accessed_at,
         COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
       FROM skills WHERE rowid < ? ORDER BY rowid DESC LIMIT ?
     )
     SELECT c.rowid, c.id, c.slug, c.source_type, c.repo_owner, c.repo_name,
-      c.skill_path, c.readme, c.tier, c.sourceHash,
+      c.skill_path, c.readme, c.tier, c.description, c.sourceHash,
+      l.summary AS zhSummary, l.source_hash AS zhSourceHash,
+      l.generation_version AS zhGenerationVersion, l.next_attempt_at AS zhNextAttemptAt,
+      en.summary AS enSummary, en.source_hash AS enSourceHash,
+      en.generation_version AS enGenerationVersion,
       CASE WHEN c.visibility = 'public' AND c.tier <> 'archived'
         AND (c.indexed_at >= ? OR c.last_accessed_at >= ?)
         AND (l.summary IS NULL OR l.source_hash <> c.sourceHash OR l.generation_version <> ?
@@ -743,6 +636,25 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
     if (Date.now() - startedAt >= 20000) break;
     maxRowid = Math.min(maxRowid, candidate.rowid);
     if (!candidate.eligible) continue;
+    const preloadedLocalizations: PreloadedLocalizationState[] = [];
+    if (candidate.zhSourceHash !== null || candidate.zhSummary !== null || candidate.zhNextAttemptAt !== null) {
+      preloadedLocalizations.push({
+        locale: 'zh-CN',
+        summary: candidate.zhSummary,
+        source_hash: candidate.zhSourceHash,
+        generation_version: candidate.zhGenerationVersion,
+        next_attempt_at: candidate.zhNextAttemptAt,
+      });
+    }
+    if (candidate.enSourceHash !== null || candidate.enSummary !== null) {
+      preloadedLocalizations.push({
+        locale: 'en',
+        summary: candidate.enSummary,
+        source_hash: candidate.enSourceHash,
+        generation_version: candidate.enGenerationVersion,
+        next_attempt_at: null,
+      });
+    }
     const summary = await ensureSkillSummary(env, {
       skillId: candidate.id,
       sourceHash: candidate.sourceHash,
@@ -756,6 +668,11 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
         skill_path: candidate.skill_path,
         readme: candidate.readme,
         tier: candidate.tier,
+      },
+      preloadedSummaryState: {
+        description: candidate.description,
+        sourceHash: candidate.sourceHash,
+        localizations: preloadedLocalizations,
       },
     });
     if (summary) {
@@ -831,7 +748,6 @@ function parseClassificationResult(content: string): ExtendedClassificationResul
   }
 
   const result = JSON.parse(jsonMatch[0]);
-  const validSlugs = new Set(getCategorySlugs());
   const categories = canonicalizeCategorySlugs(result.categories || []).slice(0, 3);
 
   // Ensure at least one category
@@ -851,7 +767,7 @@ function parseClassificationResult(content: string): ExtendedClassificationResul
       // Validate slug format (kebab-case)
       /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(suggested.slug) &&
       // Ensure it doesn't conflict with existing categories
-      !validSlugs.has(suggested.slug) &&
+      !VALID_CATEGORY_SLUG_SET.has(suggested.slug) &&
       // Reasonable length limits
       suggested.slug.length <= 50 &&
       suggested.name.length <= 30 &&
@@ -901,99 +817,6 @@ function getClassificationPaidModel(env: ClassificationEnv): string {
     env.CLASSIFICATION_PAID_MODEL?.trim() || DEFAULT_OPENROUTER_PAID_MODEL
   );
   return isOpenRouterFreeModel(configured) ? DEFAULT_OPENROUTER_PAID_MODEL : configured;
-}
-
-export function classifyByKeywords(content: string, tags?: string[]): ClassificationResult {
-  const contentLower = content.toLowerCase();
-  const normalizedTags = (tags || []).map((tag) => tag.toLowerCase().trim()).filter(Boolean);
-  const canonicalTagSlugs = new Set(
-    normalizedTags
-      .map((tag) => canonicalizeCategorySlug(tag))
-      .filter((slug): slug is string => typeof slug === 'string' && slug.length > 0)
-  );
-  const scores: Record<string, number> = {};
-
-  for (const category of CATEGORIES) {
-    let score = 0;
-    for (const keyword of category.keywords) {
-      const matches = countKeywordMatches(contentLower, keyword);
-      if (matches > 0) {
-        score += Math.min(matches, KEYWORD_SCORE_CAP_PER_KEYWORD);
-      }
-
-      // Boost score if tag matches category keyword
-      if (normalizedTags.includes(keyword.toLowerCase())) {
-        score += KEYWORD_TAG_MATCH_BOOST;
-      }
-    }
-
-    // Also check if any tag directly matches the category slug
-    if (canonicalTagSlugs.has(category.slug)) {
-      score += KEYWORD_SLUG_TAG_MATCH_BOOST;
-    }
-
-    if (score > 0) {
-      scores[category.slug] = score;
-    }
-  }
-
-  const designDirectionScore = countSignalMatches(contentLower, DESIGN_DIRECTION_SIGNALS, normalizedTags);
-  const uiImplementationScore = countSignalMatches(contentLower, UI_IMPLEMENTATION_SIGNALS, normalizedTags);
-
-  if (designDirectionScore > 0) {
-    scores.design = (scores.design || 0) + (designDirectionScore * DESIGN_DIRECTION_SIGNAL_BOOST);
-
-    if (
-      designDirectionScore >= DESIGN_STRONG_SIGNAL_THRESHOLD &&
-      uiImplementationScore <= designDirectionScore
-    ) {
-      scores.design += DESIGN_DIRECTION_BONUS;
-    }
-  }
-
-  for (const [slug, signalTerms] of Object.entries(SPARSE_CATEGORY_SIGNAL_TERMS)) {
-    const signalScore = countSignalMatches(contentLower, signalTerms || [], normalizedTags);
-    if (signalScore >= SPARSE_SIGNAL_THRESHOLD) {
-      scores[slug] = (scores[slug] || 0) + (signalScore * SPARSE_SIGNAL_BOOST);
-    }
-  }
-
-  const sorted = Object.entries(scores)
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-
-  if (sorted.length === 0) {
-    return {
-      categories: ['productivity'],
-      confidence: 0.3,
-      reasoning: 'No keywords matched, defaulting to productivity',
-    };
-  }
-
-  const [topSlug, topScore] = sorted[0];
-  const selected: string[] = [topSlug];
-
-  for (const [slug, score] of sorted.slice(1)) {
-    if (selected.length >= 3) break;
-
-    const shouldIncludeAsSecondary =
-      selected.length === 1 &&
-      score >= KEYWORD_MIN_SECONDARY_SCORE &&
-      score / topScore >= KEYWORD_SECONDARY_SCORE_RATIO;
-    const shouldIncludeAsTertiary =
-      selected.length === 2 &&
-      score >= KEYWORD_MIN_TERTIARY_SCORE &&
-      score / topScore >= KEYWORD_TERTIARY_SCORE_RATIO;
-
-    if (shouldIncludeAsSecondary || shouldIncludeAsTertiary) {
-      selected.push(slug);
-    }
-  }
-
-  return {
-    categories: selected,
-    confidence: Math.min(0.85, 0.4 + topScore * 0.05 + (selected.length - 1) * 0.05),
-    reasoning: `Classified by weighted keyword matching${normalizedTags.length > 0 ? ' with tag boosts' : ''}`,
-  };
 }
 
 /**
@@ -1089,76 +912,10 @@ async function saveClassification(
   env: ClassificationEnv,
   knownSlug?: string | null
 ): Promise<string[]> {
-  const now = Date.now();
-  const previousCategories = await env.DB.prepare('SELECT category_slug FROM skill_categories WHERE skill_id = ?')
-    .bind(skillId)
-    .all<{ category_slug: string }>();
-  const previousCategorySlugs = (previousCategories.results || []).map((row) => row.category_slug);
-  const assignedCategorySlugs = new Set<string>();
-
-  await env.DB.prepare('DELETE FROM skill_categories WHERE skill_id = ?')
-    .bind(skillId)
-    .run();
-
-  // If there's a suggested category, save it to the categories table first
-  if (result.suggestedCategory) {
-    const { slug, name, description } = result.suggestedCategory;
-    const categoryId = `cat_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-
-    try {
-      // Check if category already exists (might have been suggested by another skill)
-      const existing = await env.DB.prepare('SELECT id FROM categories WHERE slug = ?')
-        .bind(slug)
-        .first<{ id: string }>();
-
-      if (!existing) {
-        // Insert new AI-suggested category
-        await env.DB.prepare(`
-          INSERT INTO categories (id, slug, name, description, type, suggested_by_skill_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'ai-suggested', ?, ?, ?)
-        `)
-          .bind(categoryId, slug, name, description, skillId, now, now)
-          .run();
-
-        log.log(`Created new AI-suggested category: ${slug} (${name})`);
-      }
-
-      // Add the suggested category to the skill's categories
-      await env.DB.prepare(`
-        INSERT OR IGNORE INTO skill_categories (skill_id, category_slug)
-        VALUES (?, ?)
-      `)
-        .bind(skillId, slug)
-        .run();
-      assignedCategorySlugs.add(slug);
-    } catch (error) {
-      log.error(`Failed to save suggested category ${slug}:`, error);
-      // Continue with predefined categories even if suggested category fails
-    }
-  }
-
-  // Save predefined categories
-  for (let i = 0; i < result.categories.length; i++) {
-    const categorySlug = result.categories[i];
-
-    await env.DB.prepare(`
-      INSERT OR IGNORE INTO skill_categories (skill_id, category_slug)
-      VALUES (?, ?)
-    `)
-      .bind(skillId, categorySlug)
-      .run();
-    assignedCategorySlugs.add(categorySlug);
-  }
-
-  // Update skill with classification method
-  await env.DB.prepare('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')
-    .bind(method, now, skillId)
-    .run();
-
-  const affectedCategorySlugs = new Set<string>([
-    ...previousCategorySlugs,
-    ...Array.from(assignedCategorySlugs),
-  ]);
+  const affectedCategorySlugs = await persistSkillClassification(env.DB, skillId, result, method, {
+    onLog: (message) => log.log(message),
+    onError: (message, error) => log.error(message, error),
+  });
 
   try {
     await invalidateSkillCaches(skillId, env, knownSlug);
@@ -1166,9 +923,7 @@ async function saveClassification(
     log.error(`Failed to invalidate skill caches after classification for ${skillId}:`, error);
   }
 
-  await markRecommendDirty(env.DB, skillId, now);
-  await markSearchDirty(env.DB, skillId, now);
-  return [...affectedCategorySlugs];
+  return affectedCategorySlugs;
 }
 
 function writeClassificationBatchMetric(
@@ -1245,9 +1000,11 @@ async function processMessage(
   const method = determineClassificationMethod(stars, resolvedTier);
   log.log(`Method for ${skillId}: ${method} (stars: ${stars}, tier: ${resolvedTier ?? 'unknown'}${isReclassification ? ', reclassification' : ''})`);
 
-  // Capture the source version before loading content or starting inference.
-  const generationSource = await env.DB.prepare('SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills WHERE id = ?')
-    .bind(skillId).first<{ sourceHash: string }>();
+  // Capture the source version before starting AI inference when summary extraction may run.
+  const generationSource = method === 'ai'
+    ? await env.DB.prepare('SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills WHERE id = ?')
+      .bind(skillId).first<{ sourceHash: string }>()
+    : null;
   // Get SKILL.md content
   log.log(`Fetching SKILL.md from R2: ${skillMdPath}`);
   const skillMdContent = await loadSkillMdForClassification(env, skillId, skillMdPath, preloadedSkill);

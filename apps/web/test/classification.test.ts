@@ -37,6 +37,11 @@ import {
   getOpenRouterProviderRouting,
   normalizeOpenRouterModelId,
 } from '../workers/shared/ai/openrouter';
+import {
+  KEYWORD_SCAN_MAX_CHARS,
+  PRECOMPILED_KEYWORD_PATTERNS,
+  countKeywordMatches,
+} from '../workers/shared/classification/deterministic';
 
 describe('classification model helpers', () => {
   it('keeps explicitly configured model candidates ordered and deduplicated', () => {
@@ -1227,5 +1232,89 @@ describe('validated bilingual introduction generation', () => {
       await runSummaryBackfill(env);
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally { fetch.mockRestore(); sqlite.close(); }
+  });
+
+  it('reuses preloaded candidate and localization state during summary backfill without per-row SELECTs', async () => {
+    const { env, sqlite, queries } = setup();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ en, 'zh-CN': zh }) } }] })));
+    try {
+      queries.length = 0;
+      const result = await runSummaryBackfill(env);
+      expect(result.generated).toBe(1);
+      // Only the single materialized candidate batch SELECT should read from skills/skill_localizations.
+      const selectQueries = queries.filter(({ sql }) => sql.trim().toUpperCase().startsWith('SELECT') || sql.trim().toUpperCase().startsWith('WITH'));
+      expect(selectQueries).toHaveLength(1);
+      expect(selectQueries[0]?.sql).toContain('WITH candidates AS MATERIALIZED');
+    } finally { fetch.mockRestore(); sqlite.close(); }
+  });
+});
+
+describe('precompiled deterministic classification and batched D1 persistence', () => {
+  it('precompiles all predefined keyword and signal patterns at module load and caps scan length', () => {
+    expect(PRECOMPILED_KEYWORD_PATTERNS.size).toBeGreaterThan(250);
+    const initialSize = PRECOMPILED_KEYWORD_PATTERNS.size;
+
+    const result = classifyByKeywords(
+      'This skill automates git commit and branch workflows with vitest unit tests.',
+      ['git', 'testing']
+    );
+    expect(result.categories).toContain('git');
+    expect(PRECOMPILED_KEYWORD_PATTERNS.size).toBe(initialSize);
+
+    // Content beyond 32 KiB is ignored so pathological files do not burn CPU.
+    const beyondCap = `${'a'.repeat(KEYWORD_SCAN_MAX_CHARS + 32)} kubernetes helm pod deployment`;
+    expect(classifyByKeywords(beyondCap).categories).toEqual(['productivity']);
+
+    // countKeywordMatches resets lastIndex cleanly and caps matches per keyword.
+    const gitPattern = PRECOMPILED_KEYWORD_PATTERNS.get('git')!;
+    expect(countKeywordMatches('git git git git git', gitPattern, 3)).toBe(3);
+    expect(gitPattern.lastIndex).toBe(0);
+  });
+
+  it('batches skill_categories and classification_method writes when D1 batch is available', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    const now = Date.now();
+    const batchSpy = vi.spyOn(db, 'batch');
+
+    try {
+      sqlite.prepare(`
+        INSERT INTO skills (id, name, slug, readme, content_hash, indexed_at, created_at)
+        VALUES ('skill-batched', 'Git Helper', 'owner/git-helper', 'Automates git commit and branch management.', 'h1', ?, ?)
+      `).run(now, now);
+
+      await classificationWorker.queue({
+        messages: [{
+          id: 'msg-batched',
+          body: {
+            type: 'classify',
+            skillId: 'skill-batched',
+            skillSlug: 'owner/git-helper',
+            repoOwner: 'owner',
+            repoName: 'git-helper',
+            skillMdPath: 'skills/github/owner/git-helper/SKILL.md',
+            frontmatterCategories: ['git', 'automation'],
+          },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        }],
+      } as never, {
+        DB: db,
+        KV: kv,
+        R2: { get: vi.fn(async () => null) } as unknown as R2Bucket,
+      } as never, {} as never);
+
+      expect(batchSpy).toHaveBeenCalledTimes(1);
+      expect(sqlite.prepare('SELECT classification_method FROM skills WHERE id = ?').get('skill-batched'))
+        .toEqual({ classification_method: 'direct' });
+      expect(
+        sqlite.prepare('SELECT category_slug FROM skill_categories WHERE skill_id = ? ORDER BY category_slug').all('skill-batched')
+      ).toEqual([
+        { category_slug: 'automation' },
+        { category_slug: 'git' },
+      ]);
+    } finally {
+      sqlite.close();
+    }
   });
 });

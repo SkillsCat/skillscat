@@ -8,6 +8,229 @@ import {
   type LicenseAssessment,
 } from '../../src/lib/server/skill/license';
 
+const DEFAULT_MAX_DISCOVERED_SKILLS_PER_REPO = 100;
+const EMPTY_INDEXED_BLOBS: readonly IndexedTreeBlob[] = [];
+const REGULAR_BLOB_MODE = /^100(644|755)$/;
+
+export interface IndexedTreeBlob {
+  readonly item: GitHubTreeItem;
+  readonly normPath: string;
+  readonly order: number;
+}
+
+export interface RepositoryTreeIndex {
+  readonly skillMdByDir: ReadonlyMap<string, GitHubTreeItem>;
+  readonly exactSkillMdByDir: ReadonlyMap<string, GitHubTreeItem>;
+  readonly licenseBlobsByDir: ReadonlyMap<string, GitHubTreeItem[]>;
+  readonly licenseBlobs: readonly GitHubTreeItem[];
+  readonly rootEntriesByPath: ReadonlyMap<string, GitHubTreeItem>;
+  readonly discoveredSkillPaths: readonly string[];
+  readonly blobs: readonly IndexedTreeBlob[];
+  getBlobsForSkillPath(skillPath: string | null | undefined): readonly IndexedTreeBlob[];
+  findBlobByExactPath(exactPath: string): GitHubTreeItem | undefined;
+}
+
+function normalizeTreeItemPath(rawPath: string): string {
+  if (!rawPath) return '';
+  if (rawPath.charCodeAt(0) !== 47 /* '/' */ && !rawPath.includes('//')) {
+    return rawPath;
+  }
+  return rawPath.replace(/^\/+/, '').replace(/\/{2,}/g, '/');
+}
+
+function normalizeSkillScopePrefix(skillPath: string | null | undefined): string {
+  if (!skillPath) return '';
+  if (
+    skillPath.charCodeAt(0) !== 47 /* '/' */
+    && skillPath.charCodeAt(skillPath.length - 1) !== 47 /* '/' */
+    && !skillPath.includes('//')
+  ) {
+    return skillPath;
+  }
+  return skillPath.replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+}
+
+function countPathDepth(dir: string): number {
+  if (!dir) return 0;
+  let depth = 1;
+  for (let i = 0; i < dir.length; i++) {
+    if (dir.charCodeAt(i) === 47 /* '/' */) depth++;
+  }
+  return depth;
+}
+
+function lowerBoundByNormPath(arr: readonly IndexedTreeBlob[], target: string): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].normPath < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+export function buildRepositoryTreeIndex(
+  tree: GitHubTreeResponse,
+  maxDiscoveredSkills: number = DEFAULT_MAX_DISCOVERED_SKILLS_PER_REPO
+): RepositoryTreeIndex {
+  const skillMdByDir = new Map<string, GitHubTreeItem>();
+  const exactSkillMdByDir = new Map<string, GitHubTreeItem>();
+  const licenseBlobsByDir = new Map<string, GitHubTreeItem[]>();
+  const licenseBlobs: GitHubTreeItem[] = [];
+  const rootEntriesByPath = new Map<string, GitHubTreeItem>();
+  const discoveredSet = new Set<string>();
+  const blobs: IndexedTreeBlob[] = [];
+
+  const items = tree.tree;
+  let alreadySortedByNormPath = true;
+  let prevNormPath: string | null = null;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const rawPath = item.path;
+    const rawSlash = rawPath.lastIndexOf('/');
+
+    if (rawSlash === -1) {
+      const existingRoot = rootEntriesByPath.get(rawPath);
+      if (!existingRoot || !REGULAR_BLOB_MODE.test(existingRoot.mode)) {
+        rootEntriesByPath.set(rawPath, item);
+      }
+    }
+
+    if (item.type !== 'blob') continue;
+
+    const normPath = normalizeTreeItemPath(rawPath);
+    const normSlash = normPath === rawPath ? rawSlash : normPath.lastIndexOf('/');
+
+    if (prevNormPath !== null && normPath < prevNormPath) {
+      alreadySortedByNormPath = false;
+    }
+    prevNormPath = normPath;
+
+    blobs.push({
+      item,
+      normPath,
+      order: blobs.length,
+    });
+
+    const baseStart = normSlash + 1;
+    const baseLen = normPath.length - baseStart;
+
+    if (baseLen === 8) {
+      const c0 = normPath.charCodeAt(baseStart) | 32;
+      if (c0 === 115 /* 's' */ && normPath.slice(baseStart).toLowerCase() === 'skill.md') {
+        const normDir = normSlash === -1 ? '' : normPath.slice(0, normSlash);
+        if (!skillMdByDir.has(normDir)) {
+          skillMdByDir.set(normDir, item);
+        }
+        if (discoveredSet.size < maxDiscoveredSkills) {
+          discoveredSet.add(normDir);
+        }
+        if (rawPath.length - (rawSlash + 1) === 8) {
+          const rawDir = rawSlash === -1 ? '' : rawPath.slice(0, rawSlash);
+          if (!exactSkillMdByDir.has(rawDir)) {
+            exactSkillMdByDir.set(rawDir, item);
+          }
+        }
+      }
+    }
+
+    const rawBaseStart = rawSlash + 1;
+    const rawBaseLen = rawPath.length - rawBaseStart;
+    if (rawBaseLen >= 7) {
+      const firstLower = rawPath.charCodeAt(rawBaseStart) | 32;
+      if ((firstLower === 108 /* 'l' */ || firstLower === 99 /* 'c' */) && isLicenseFile(rawPath)) {
+        const rawDir = rawSlash === -1 ? '' : rawPath.slice(0, rawSlash);
+        licenseBlobs.push(item);
+        let dirList = licenseBlobsByDir.get(rawDir);
+        if (!dirList) {
+          dirList = [];
+          licenseBlobsByDir.set(rawDir, dirList);
+        }
+        dirList.push(item);
+      }
+    }
+  }
+
+  const discoveredSkillPaths = [...discoveredSet].sort((left, right) => {
+    const depthDiff = countPathDepth(left) - countPathDepth(right);
+    if (depthDiff !== 0) return depthDiff;
+    return left.localeCompare(right);
+  });
+
+  let sortedBlobs: readonly IndexedTreeBlob[] | null = alreadySortedByNormPath ? blobs : null;
+  const ensureSortedBlobs = (): readonly IndexedTreeBlob[] => {
+    if (!sortedBlobs) {
+      sortedBlobs = [...blobs].sort((a, b) => (
+        a.normPath < b.normPath ? -1 : a.normPath > b.normPath ? 1 : a.order - b.order
+      ));
+    }
+    return sortedBlobs;
+  };
+
+  return {
+    skillMdByDir,
+    exactSkillMdByDir,
+    licenseBlobsByDir,
+    licenseBlobs,
+    rootEntriesByPath,
+    discoveredSkillPaths,
+    blobs,
+    getBlobsForSkillPath(skillPath: string | null | undefined): readonly IndexedTreeBlob[] {
+      const normalizedScope = normalizeSkillScopePrefix(skillPath);
+      if (!normalizedScope) {
+        return blobs;
+      }
+      const ordered = ensureSortedBlobs();
+      // '/' is ASCII 47 and '0' is ASCII 48, so [scope + '/', scope + '0') matches
+      // every string starting with `${normalizedScope}/` in UTF-16 code-unit order.
+      const startKey = `${normalizedScope}/`;
+      const endKey = `${normalizedScope}0`;
+      const startIdx = lowerBoundByNormPath(ordered, startKey);
+      const endIdx = lowerBoundByNormPath(ordered, endKey);
+      if (startIdx >= endIdx) {
+        return EMPTY_INDEXED_BLOBS;
+      }
+      const matched = ordered.slice(startIdx, endIdx);
+      if (!alreadySortedByNormPath && matched.length > 1) {
+        matched.sort((a, b) => a.order - b.order);
+      }
+      return matched;
+    },
+    findBlobByExactPath(exactPath: string): GitHubTreeItem | undefined {
+      if (!exactPath.includes('/')) {
+        const rootEntry = rootEntriesByPath.get(exactPath);
+        return rootEntry?.type === 'blob' ? rootEntry : undefined;
+      }
+      const targetNorm = normalizeTreeItemPath(exactPath);
+      const ordered = ensureSortedBlobs();
+      let idx = lowerBoundByNormPath(ordered, targetNorm);
+      while (idx < ordered.length && ordered[idx].normPath === targetNorm) {
+        if (ordered[idx].item.path === exactPath) {
+          return ordered[idx].item;
+        }
+        idx++;
+      }
+      return undefined;
+    },
+  };
+}
+
+const repositoryTreeIndexCache = new WeakMap<GitHubTreeResponse, RepositoryTreeIndex>();
+
+export function getOrBuildRepositoryTreeIndex(tree: GitHubTreeResponse): RepositoryTreeIndex {
+  let cached = repositoryTreeIndexCache.get(tree);
+  if (!cached) {
+    cached = buildRepositoryTreeIndex(tree);
+    repositoryTreeIndexCache.set(tree, cached);
+  }
+  return cached;
+}
+
 interface LicenseFile {
   path: string;
   sha: string;
@@ -18,7 +241,8 @@ interface LicenseFile {
 }
 
 function inLicenseScope(path: string, skillPath: string): boolean {
-  const directory = path.slice(0, Math.max(0, path.lastIndexOf('/')));
+  const lastSlash = path.lastIndexOf('/');
+  const directory = lastSlash === -1 ? '' : path.slice(0, lastSlash);
   return !directory || !skillPath || directory === skillPath
     || skillPath.startsWith(directory + '/') || directory.startsWith(skillPath + '/');
 }
@@ -40,7 +264,7 @@ export class GithubLicenseReader {
   }
 
   private loadText(entry: GitHubTreeItem, maxSize: number, ref?: string): Promise<string | null> {
-    if (!entry.sha || !entry.size || entry.size > maxSize || !/^100(644|755)$/.test(entry.mode)) {
+    if (!entry.sha || !entry.size || entry.size > maxSize || !REGULAR_BLOB_MODE.test(entry.mode)) {
       return Promise.resolve(null);
     }
     let text = this.texts.get(entry.sha);
@@ -80,7 +304,8 @@ export class GithubLicenseReader {
   // historical commit that a skill happens to store.
   async observeCurrentRoot(
     db: D1Database, head: string, observedAt: number, previousSource?: string | null,
-    indexedTree?: GitHubTreeResponse | null
+    indexedTree?: GitHubTreeResponse | null,
+    indexedTreeIndex?: RepositoryTreeIndex | null
   ): Promise<{ withdrawn: number; coversPreviousGrant: boolean }> {
     const evidence = this.roots.get(head);
     if (!evidence) return { withdrawn: 0, coversPreviousGrant: false };
@@ -97,7 +322,11 @@ export class GithubLicenseReader {
     let removed: string | undefined;
     if (!notice && previousPath && !previousPath.includes('/') && isLicenseFile(previousPath)) {
       const tree = indexedTree ?? await this.trees.get(head);
-      if (tree && !tree.truncated && !tree.tree.some(entry => entry.path === previousPath)) removed = previousPath;
+      if (tree && !tree.truncated) {
+        const treeIndex = (indexedTree && tree === indexedTree ? indexedTreeIndex : null)
+          ?? getOrBuildRepositoryTreeIndex(tree);
+        if (!treeIndex.rootEntriesByPath.has(previousPath)) removed = previousPath;
+      }
     }
     const key = head + ':' + (notice?.status ?? 'absent') + ':' + (notice?.source ?? removed ?? '');
     const mayCoverPreviousGrant = Boolean(removed || (notice && notice.status !== 'redistributable'));
@@ -114,7 +343,12 @@ export class GithubLicenseReader {
 
   async review(
     ref: string, skillPath: string,
-    indexed?: { tree: GitHubTreeResponse | null; markdown: string; contents: ReadonlyMap<string, string> }
+    indexed?: {
+      tree: GitHubTreeResponse | null;
+      treeIndex?: RepositoryTreeIndex | null;
+      markdown: string;
+      contents: ReadonlyMap<string, string>;
+    }
   ): Promise<LicenseAssessment> {
     let rootPromise = this.roots.get(ref);
     if (!rootPromise) {
@@ -144,25 +378,36 @@ export class GithubLicenseReader {
       tree = await pending;
     }
     if (!tree || tree.truncated) return unknownLicense('incomplete_tree');
-    if (root && !tree.tree.some(entry => entry.path === root.path && entry.sha === root.sha && /^100(644|755)$/.test(entry.mode))) {
-      this.revisionMismatchedRefs.add(ref);
-      return unknownLicense('license_revision_mismatch');
+    const treeIndex = (indexed?.tree === tree ? indexed.treeIndex : null) ?? getOrBuildRepositoryTreeIndex(tree);
+    if (root) {
+      const rootEntry = !root.path.includes('/')
+        ? treeIndex.rootEntriesByPath.get(root.path)
+        : treeIndex.findBlobByExactPath(root.path);
+      if (!rootEntry || rootEntry.sha !== root.sha || !REGULAR_BLOB_MODE.test(rootEntry.mode)) {
+        this.revisionMismatchedRefs.add(ref);
+        return unknownLicense('license_revision_mismatch');
+      }
     }
     this.validatedTrees.add(ref);
-    const mdPath = skillPath ? skillPath + '/SKILL.md' : 'SKILL.md';
-    const md = tree.tree.find(entry => entry.type === 'blob' && entry.path.toLowerCase() === mdPath.toLowerCase()
-      && entry.path.slice(0, entry.path.lastIndexOf('/') + 1) === mdPath.slice(0, mdPath.lastIndexOf('/') + 1));
-    if (!md || !/^100(644|755)$/.test(md.mode)) return unknownLicense('missing_skill');
+    const md = treeIndex.exactSkillMdByDir.get(skillPath);
+    if (!md || !REGULAR_BLOB_MODE.test(md.mode)) return unknownLicense('missing_skill');
     const markdown = indexed?.markdown ?? await this.loadText(md, 512 * 1024, ref);
     if (!markdown) return unknownLicense(md.path);
 
     const notices: LicenseAssessment[] = [];
-    const scoped = tree.tree.filter(entry => entry.type === 'blob' && entry.path !== root?.path
-      && isLicenseFile(entry.path) && inLicenseScope(entry.path, skillPath));
-    // Additional distinct notices over budget require review. Never silently drop the tail.
-    if (scoped.length > 4) return unknownLicense('multiple_license_files');
+    const scoped: GitHubTreeItem[] = [];
+    for (let i = 0; i < treeIndex.licenseBlobs.length; i++) {
+      const entry = treeIndex.licenseBlobs[i];
+      if (entry.path !== root?.path && inLicenseScope(entry.path, skillPath)) {
+        scoped.push(entry);
+        if (scoped.length > 4) {
+          // Additional distinct notices over budget require review. Never silently drop the tail.
+          return unknownLicense('multiple_license_files');
+        }
+      }
+    }
     for (const entry of scoped) {
-      if (!/^100(644|755)$/.test(entry.mode) || (entry.size ?? Infinity) > LICENSE_TEXT_LIMIT) return unknownLicense(entry.path);
+      if (!REGULAR_BLOB_MODE.test(entry.mode) || (entry.size ?? Infinity) > LICENSE_TEXT_LIMIT) return unknownLicense(entry.path);
       if (rootDecision && entry.sha === root?.sha) {
         notices.push({ ...rootDecision, source: entry.path });
         continue;
@@ -178,7 +423,8 @@ export class GithubLicenseReader {
         && this.blockingRootNotices.get(ref)?.status !== 'restricted') this.blockingRootNotices.set(ref, notice);
     }
     const inherited = notices.find(notice => {
-      const directory = notice.source.split('/').slice(0, -1).join('/');
+      const slashIndex = notice.source.lastIndexOf('/');
+      const directory = slashIndex === -1 ? '' : notice.source.slice(0, slashIndex);
       return !directory || directory === skillPath || skillPath.startsWith(directory + '/');
     });
     return assessSkillLicense(markdown, notices, rootDecision ?? inherited, skillPath);

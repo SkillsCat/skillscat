@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import worker, { loadPendingSkills, parseRetryAfterMs, tryClaimVirusTotalWork, tryConsumeBudget } from '../workers/virustotal';
+import worker, {
+  loadPendingSkills,
+  parseRetryAfterMs,
+  toZipBlobPart,
+  tryClaimVirusTotalWork,
+  tryConsumeBudget,
+} from '../workers/virustotal';
+import { createMigratedDb } from './helpers/migrated-db';
 
 function createKv(initial: Record<string, string> = {}) {
   const store = new Map(Object.entries(initial));
@@ -149,5 +156,103 @@ describe('virustotal worker helpers', () => {
     })).toBe(false);
 
     expect(runs[0]).toEqual([6_000, 2_000, 'skill-1', 'pending_lookup', 2_000]);
+  });
+
+  it('avoids cloning full Uint8Array buffers in toZipBlobPart while slicing offset subviews', () => {
+    const fullBytes = new Uint8Array([1, 2, 3, 4]);
+    expect(toZipBlobPart(fullBytes)).toBe(fullBytes);
+
+    const subView = fullBytes.subarray(1, 3);
+    const sliced = toZipBlobPart(subView);
+    expect(sliced).toBeInstanceOf(ArrayBuffer);
+    expect(Array.from(new Uint8Array(sliced as ArrayBuffer))).toEqual([2, 3]);
+  });
+
+  it('forwards commit_sha to fetchRawGitHubBytes, caps hydration to remaining budget, and memoizes KV budget state per tick', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const kv = createKv();
+    const commitSha = 'e'.repeat(40);
+    const binaryPayload = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const header = new TextEncoder().encode(`blob ${binaryPayload.byteLength}\0`);
+    const gitBlob = new Uint8Array(header.byteLength + binaryPayload.byteLength);
+    gitBlob.set(header);
+    gitBlob.set(binaryPayload, header.byteLength);
+    const digest = await crypto.subtle.digest('SHA-1', gitBlob);
+    const blobSha = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+    const now = Date.now();
+    for (let i = 1; i <= 5; i++) {
+      const id = `skill-vt-${i}`;
+      sqlite.prepare(`
+        INSERT INTO skills (id, name, slug, visibility, source_type, repo_owner, repo_name, skill_path, commit_sha, file_structure, stars, updated_at)
+        VALUES (?, ?, ?, 'public', 'github', 'acme', 'tools', ?, ?, ?, 10, ?)
+      `).run(
+        id,
+        `VT ${i}`,
+        `acme/vt-${i}`,
+        `pkg-${i}`,
+        commitSha,
+        JSON.stringify({
+          files: [{ path: 'asset.bin', sha: blobSha, size: binaryPayload.byteLength, type: 'binary' }],
+        }),
+        now
+      );
+      sqlite.prepare(`
+        INSERT INTO skill_security_state (skill_id, vt_eligibility, vt_status, vt_priority, vt_next_attempt_at, updated_at)
+        VALUES (?, 'eligible', 'pending_lookup', 100, ?, ?)
+      `).run(id, now, now);
+    }
+
+    const requestedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+      requestedUrls.push(url);
+
+      if (url.startsWith(`https://raw.githubusercontent.com/acme/tools/${commitSha}/pkg-`) && url.endsWith('/asset.bin')) {
+        return new Response(binaryPayload, { status: 200 });
+      }
+      if (url.startsWith('https://www.virustotal.com/api/v3/files/')) {
+        return Response.json({
+          data: { attributes: { last_analysis_stats: { harmless: 60, malicious: 0 } } },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+
+    try {
+      await worker.scheduled({} as never, {
+        DB: db,
+        KV: kv as never,
+        R2: { get: vi.fn(async () => null) } as never,
+        VIRUSTOTAL_API_KEY: 'vt-test-key',
+        VT_DAILY_REQUEST_BUDGET: '300',
+        VT_MINUTE_REQUEST_BUDGET: '2',
+      } as never, {} as never);
+
+      // commit_sha was forwarded so raw.githubusercontent.com succeeded with 0 REST /git/blobs calls.
+      expect(requestedUrls.filter((url) => url.includes('raw.githubusercontent.com'))).toHaveLength(2);
+      expect(requestedUrls.some((url) => url.includes('api.github.com'))).toBe(false);
+
+      // Hydration query capped to remaining minute budget (2) instead of hydrating all 5 rows.
+      const hydrationQuery = queries.find(({ sql }) => sql.includes('s.commit_sha') && sql.includes('s.file_structure'));
+      expect(hydrationQuery).toBeDefined();
+      expect(JSON.parse(String(hydrationQuery?.params[0]))).toHaveLength(2);
+
+      // Budget KV read once at tick start (2 keys) and flushed once at tick end (2 keys).
+      expect(kv.get).toHaveBeenCalledTimes(2);
+      expect(kv.put).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(kv.store.get('vt:budget:minute') || '{}')).toEqual({
+        bucket: '2026-03-17T10:20',
+        count: 2,
+      });
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      sqlite.close();
+    }
   });
 });

@@ -8,6 +8,7 @@ import {
   computeIndexingRateLimitAdmission,
   determineSkillVersionRelationType,
   extractStoredFileShas,
+  findSkillMdFilePathFromTree,
   getExistingSkillSnapshot,
   getGitHubPathCommitCreatedAt,
   getLatestCommitSha,
@@ -18,9 +19,12 @@ import {
   mergeSkillPersistenceMetadata,
   queueDiscoveredSkillPaths,
   resolveVisibleSkillOriginMetadata,
+  scanRepositorySkillPathsFromTree,
 } from '../workers/indexing';
-import type { IndexingMessage } from '../workers/shared/types';
+import { buildRepositoryTreeIndex } from '../workers/shared/github-license';
+import type { GitHubTreeResponse, IndexingMessage } from '../workers/shared/types';
 import { PublicGitHubRepositoryReader } from '../src/lib/server/github-client/public-web';
+import { createMigratedDb } from './helpers/migrated-db';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -307,7 +311,7 @@ describe('indexing worker snapshot lookup', () => {
     const sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`
       CREATE TABLE skills (
-        license_status TEXT, license_source TEXT,
+        license_status TEXT, license_source TEXT, tier TEXT,
         id TEXT PRIMARY KEY NOT NULL,
         slug TEXT NOT NULL,
         source_type TEXT NOT NULL,
@@ -1194,5 +1198,469 @@ describe('indexing worker negative repository path', () => {
       'https://api.github.com/repos/noise/unrelated/commits/main',
       `https://api.github.com/repos/noise/unrelated/git/trees/${currentHead}?recursive=1`,
     ]);
+  });
+});
+
+async function computeGitBlobShaHex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+  const payload = new Uint8Array(header.byteLength + bytes.byteLength);
+  payload.set(header);
+  payload.set(bytes, header.byteLength);
+  const digest = await crypto.subtle.digest('SHA-1', payload);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+describe('single-pass RepositoryTreeIndex & inline deterministic classification', () => {
+  it('indexes SKILL.md paths, license files, and prefix-scoped directory blobs in one pass without prefix leakage', () => {
+    const tree: GitHubTreeResponse = {
+      sha: 'tree-sha',
+      truncated: false,
+      tree: [
+        { path: 'LICENSE', type: 'blob', sha: 'lic-root', mode: '100644', size: 20 },
+        { path: 'skills/alpha-extra/SKILL.md', type: 'blob', sha: 'md-extra', mode: '100644', size: 12 },
+        { path: 'skills/alpha/SKILL.md', type: 'blob', sha: 'md-alpha', mode: '100644', size: 10 },
+        { path: 'skills/alpha/COPYING', type: 'blob', sha: 'lic-alpha', mode: '100644', size: 15 },
+        { path: 'skills/alpha/scripts/run.sh', type: 'blob', sha: 'sh-alpha', mode: '100755', size: 30 },
+        { path: 'skills/alpha0/SKILL.md', type: 'blob', sha: 'md-alpha0', mode: '100644', size: 10 },
+        { path: 'SKILL.md', type: 'blob', sha: 'md-root', mode: '100644', size: 8 },
+      ],
+    };
+
+    const index = buildRepositoryTreeIndex(tree);
+    expect(findSkillMdFilePathFromTree(tree, null, index)).toBe('SKILL.md');
+    expect(findSkillMdFilePathFromTree(tree, 'skills/alpha', index)).toBe('skills/alpha/SKILL.md');
+    expect(findSkillMdFilePathFromTree(tree, 'skills/missing', index)).toBeUndefined();
+    expect(scanRepositorySkillPathsFromTree(tree, index)).toEqual([
+      '',
+      'skills/alpha',
+      'skills/alpha-extra',
+      'skills/alpha0',
+    ]);
+    expect(index.licenseBlobsByDir.get('')?.map((entry) => entry.path)).toEqual(['LICENSE']);
+    expect(index.licenseBlobsByDir.get('skills/alpha')?.map((entry) => entry.path)).toEqual(['skills/alpha/COPYING']);
+    expect(index.getBlobsForSkillPath('skills/alpha').map((entry) => entry.normPath)).toEqual([
+      'skills/alpha/SKILL.md',
+      'skills/alpha/COPYING',
+      'skills/alpha/scripts/run.sh',
+    ]);
+  });
+
+  it('fetches SKILL.md via raw.githubusercontent.com without /contents, shares one tree across sibling messages, and classifies deterministically inline', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const commitSha = 'c'.repeat(40);
+    const alphaMd = `---\nname: Alpha Git Skill\ndescription: Automates git commit and branch workflows\ntags: git, branch\n---\n# Alpha Git Skill\n\nDetailed instructions for git commit and branch automation.\n`;
+    const betaMd = `---\nname: Beta Direct Skill\ndescription: Reviews security posture\ncategories: [security]\n---\n# Beta Direct Skill\n\nDetailed instructions for security auditing.\n`;
+    const licenseText = 'SPDX-License-Identifier: MIT';
+
+    const alphaSha = await computeGitBlobShaHex(alphaMd);
+    const betaSha = await computeGitBlobShaHex(betaMd);
+    const licenseSha = await computeGitBlobShaHex(licenseText);
+
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+      requestedUrls.push(url);
+
+      if (url === 'https://api.github.com/repos/acme/monorepo') {
+        return Response.json({
+          id: 901,
+          name: 'monorepo',
+          full_name: 'acme/monorepo',
+          fork: false,
+          owner: { id: 77, login: 'acme', avatar_url: 'https://avatars.example/77', type: 'User' },
+          html_url: 'https://github.com/acme/monorepo',
+          description: 'Acme skills monorepo',
+          created_at: '2026-01-01T00:00:00Z',
+          stargazers_count: 25,
+          watchers_count: 25,
+          forks_count: 2,
+          default_branch: 'main',
+        });
+      }
+      if (url === 'https://api.github.com/repos/acme/monorepo/commits/main') {
+        return Response.json({ sha: commitSha });
+      }
+      if (url === `https://api.github.com/repos/acme/monorepo/git/trees/${commitSha}?recursive=1`) {
+        return Response.json({
+          sha: 'tree-sha',
+          truncated: false,
+          tree: [
+            { path: 'LICENSE', type: 'blob', sha: licenseSha, mode: '100644', size: licenseText.length },
+            { path: 'skills/alpha/SKILL.md', type: 'blob', sha: alphaSha, mode: '100644', size: alphaMd.length },
+            { path: 'skills/beta/SKILL.md', type: 'blob', sha: betaSha, mode: '100644', size: betaMd.length },
+          ],
+        });
+      }
+      if (url.startsWith(`https://api.github.com/repos/acme/monorepo/commits?sha=${commitSha}&per_page=1&path=`)) {
+        return Response.json([{
+          sha: commitSha,
+          commit: {
+            author: { date: '2026-01-05T00:00:00Z' },
+            committer: { date: '2026-01-06T00:00:00Z' },
+          },
+        }]);
+      }
+      if (url === `https://api.github.com/repos/acme/monorepo/license?ref=${commitSha}`) {
+        return Response.json({
+          path: 'LICENSE',
+          sha: licenseSha,
+          size: licenseText.length,
+          encoding: 'base64',
+          content: btoa(licenseText),
+          license: { spdx_id: 'MIT' },
+        });
+      }
+      if (url === `https://raw.githubusercontent.com/acme/monorepo/${commitSha}/skills/alpha/SKILL.md`) {
+        return new Response(alphaMd, { status: 200 });
+      }
+      if (url === `https://raw.githubusercontent.com/acme/monorepo/${commitSha}/skills/beta/SKILL.md`) {
+        return new Response(betaMd, { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const classificationSend = vi.fn(async () => undefined);
+    const securitySend = vi.fn(async () => undefined);
+    const r2Store = new Map<string, string>();
+    const { namespace } = createRateLimitReservationNamespace({
+      allowed: true,
+      status: 'allowed',
+      remaining: 4000,
+      required: 620,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600,
+      retryAtEpochSec: Math.floor(Date.now() / 1000) + 600,
+    });
+
+    try {
+      const ackAlpha = vi.fn();
+      const ackBeta = vi.fn();
+      await indexingWorker.queue({
+        queue: 'skillscat-indexing',
+        messages: [
+          {
+            id: 'msg-alpha',
+            timestamp: new Date(),
+            body: { type: 'check_skill', repoOwner: 'acme', repoName: 'monorepo', skillPath: 'skills/alpha' },
+            ack: ackAlpha,
+            retry: vi.fn(),
+          },
+          {
+            id: 'msg-beta',
+            timestamp: new Date(),
+            body: { type: 'check_skill', repoOwner: 'acme', repoName: 'monorepo', skillPath: 'skills/beta' },
+            ack: ackBeta,
+            retry: vi.fn(),
+          },
+        ],
+        ackAll: vi.fn(),
+        retryAll: vi.fn(),
+      } as never, {
+        DB: db,
+        KV: new MemoryKv(),
+        R2: {
+          get: vi.fn(async (key: string) => r2Store.has(key) ? { text: async () => r2Store.get(key)! } : null),
+          put: vi.fn(async (key: string, value: string) => { r2Store.set(key, value); }),
+          delete: vi.fn(async (key: string) => { r2Store.delete(key); }),
+        },
+        GITHUB_TOKEN: 'token-a',
+        STATE_DO: namespace,
+        INDEXING_QUEUE: { send: vi.fn(), sendBatch: vi.fn() },
+        CLASSIFICATION_QUEUE: { send: classificationSend },
+        SECURITY_ANALYSIS_QUEUE: { send: securitySend },
+      } as never, {
+        waitUntil: vi.fn(),
+        passThroughOnException: vi.fn(),
+      } as never);
+
+      expect(ackAlpha).toHaveBeenCalledOnce();
+      expect(ackBeta).toHaveBeenCalledOnce();
+      // Zero /contents Base64 REST calls and only one shared /git/trees call across both sibling skills.
+      expect(requestedUrls.some((url) => url.includes('/contents/'))).toBe(false);
+      expect(requestedUrls.filter((url) => url.includes('/git/trees/'))).toHaveLength(1);
+      // Both low-star skills are classified inline without enqueueing to CLASSIFICATION_QUEUE.
+      expect(classificationSend).not.toHaveBeenCalled();
+      // Redundant standalone updateSkillMetadata UPDATE is removed.
+      expect(queries.some(({ sql }) => sql.includes('UPDATE skills SET') && sql.includes('file_structure = ?') && !sql.includes('license_status'))).toBe(false);
+
+      const persistedSkills = sqlite.prepare(
+        'SELECT skill_path, classification_method FROM skills ORDER BY skill_path'
+      ).all() as Array<{ skill_path: string; classification_method: string }>;
+      expect(persistedSkills).toEqual([
+        { skill_path: 'skills/alpha', classification_method: 'keyword' },
+        { skill_path: 'skills/beta', classification_method: 'direct' },
+      ]);
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_categories').get()).toMatchObject({ n: 2 });
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_search_state WHERE dirty = 1').get()).toMatchObject({ n: 2 });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('still enqueues hot-worthy skills without direct frontmatter categories to CLASSIFICATION_QUEUE with stars', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const commitSha = 'd'.repeat(40);
+    const hotMd = `---\nname: Hot Skill\ndescription: Popular automation workflow\n---\n# Hot Skill\n\nDetailed instructions for running the workflow.\n`;
+    const licenseText = 'SPDX-License-Identifier: MIT';
+    const hotSha = await computeGitBlobShaHex(hotMd);
+    const licenseSha = await computeGitBlobShaHex(licenseText);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+      if (url === 'https://api.github.com/repos/acme/hot-skill') {
+        return Response.json({
+          id: 902,
+          name: 'hot-skill',
+          full_name: 'acme/hot-skill',
+          fork: false,
+          owner: { id: 77, login: 'acme', avatar_url: 'https://avatars.example/77', type: 'User' },
+          html_url: 'https://github.com/acme/hot-skill',
+          description: 'Hot repo',
+          created_at: '2026-01-01T00:00:00Z',
+          stargazers_count: 1500,
+          watchers_count: 1500,
+          forks_count: 50,
+          default_branch: 'main',
+        });
+      }
+      if (url === 'https://api.github.com/repos/acme/hot-skill/commits/main') {
+        return Response.json({ sha: commitSha });
+      }
+      if (url === `https://api.github.com/repos/acme/hot-skill/git/trees/${commitSha}?recursive=1`) {
+        return Response.json({
+          sha: 'tree-sha',
+          truncated: false,
+          tree: [
+            { path: 'LICENSE', type: 'blob', sha: licenseSha, mode: '100644', size: licenseText.length },
+            { path: 'SKILL.md', type: 'blob', sha: hotSha, mode: '100644', size: hotMd.length },
+          ],
+        });
+      }
+      if (url.startsWith(`https://api.github.com/repos/acme/hot-skill/commits?sha=${commitSha}`)) {
+        return Response.json([{
+          sha: commitSha,
+          commit: {
+            author: { date: '2026-01-05T00:00:00Z' },
+            committer: { date: '2026-01-06T00:00:00Z' },
+          },
+        }]);
+      }
+      if (url === `https://api.github.com/repos/acme/hot-skill/license?ref=${commitSha}`) {
+        return Response.json({
+          path: 'LICENSE',
+          sha: licenseSha,
+          size: licenseText.length,
+          encoding: 'base64',
+          content: btoa(licenseText),
+          license: { spdx_id: 'MIT' },
+        });
+      }
+      if (url === `https://raw.githubusercontent.com/acme/hot-skill/${commitSha}/LICENSE`) {
+        return new Response(licenseText, { status: 200 });
+      }
+      if (url === `https://raw.githubusercontent.com/acme/hot-skill/${commitSha}/SKILL.md`) {
+        return new Response(hotMd, { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const classificationSend = vi.fn(async () => undefined);
+    const { namespace } = createRateLimitReservationNamespace({
+      allowed: true,
+      status: 'allowed',
+      remaining: 4000,
+      required: 560,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600,
+      retryAtEpochSec: Math.floor(Date.now() / 1000) + 600,
+    });
+
+    try {
+      await indexingWorker.queue({
+        queue: 'skillscat-indexing',
+        messages: [{
+          id: 'msg-hot',
+          timestamp: new Date(),
+          body: { type: 'check_skill', repoOwner: 'acme', repoName: 'hot-skill' },
+          ack: vi.fn(),
+          retry: vi.fn(),
+        }],
+        ackAll: vi.fn(),
+        retryAll: vi.fn(),
+      } as never, {
+        DB: db,
+        KV: new MemoryKv(),
+        R2: {
+          get: vi.fn(async () => null),
+          put: vi.fn(async () => undefined),
+          delete: vi.fn(async () => undefined),
+        },
+        GITHUB_TOKEN: 'token-a',
+        STATE_DO: namespace,
+        INDEXING_QUEUE: { send: vi.fn(), sendBatch: vi.fn() },
+        CLASSIFICATION_QUEUE: { send: classificationSend },
+        SECURITY_ANALYSIS_QUEUE: { send: vi.fn(async () => undefined) },
+      } as never, {
+        waitUntil: vi.fn(),
+        passThroughOnException: vi.fn(),
+      } as never);
+
+      expect(classificationSend).toHaveBeenCalledOnce();
+      expect(classificationSend).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'classify',
+        repoOwner: 'acme',
+        repoName: 'hot-skill',
+        stars: 1500,
+      }));
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('shares a single public ZIP snapshot across multiple sibling skillPaths in one batch when REST is rate limited', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const commitSha = 'f'.repeat(40);
+    const alphaMd = `---\nname: Zip Alpha\ndescription: Git helper\n---\n# Zip Alpha\n\nInstructions for git workflow.\n`;
+    const betaMd = `---\nname: Zip Beta\ndescription: Testing helper\n---\n# Zip Beta\n\nInstructions for unit test suite.\n`;
+
+    const repositoryHtml = `<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify({
+      payload: {
+        codeViewRepoRoute: {
+          refInfo: { name: 'main', refType: 'branch', currentOid: commitSha },
+          tree: {
+            items: [{ path: 'skills', contentType: 'directory' }],
+            totalCount: 1,
+          },
+        },
+        codeViewLayoutRoute: {
+          repo: {
+            id: 950,
+            name: 'zip-monorepo',
+            ownerLogin: 'acme',
+            defaultBranch: 'main',
+            createdAt: '2026-01-02T03:04:05Z',
+            private: false,
+            public: true,
+            isOrgOwned: false,
+            isFork: false,
+          },
+        },
+        sidebarAbout: {
+          repoName: 'zip-monorepo',
+          ownerLogin: 'acme',
+          stargazerCount: 12,
+          forksCount: 1,
+          repo: {
+            ownerId: 456,
+            ownerAvatarUrl: 'https://avatars.githubusercontent.com/u/456?v=4',
+            isPrivate: false,
+            isFork: false,
+          },
+        },
+      },
+    })}</script>`;
+
+    const archive = zipSync({
+      [`zip-monorepo-${commitSha}/skills/alpha/SKILL.md`]: strToU8(alphaMd),
+      [`zip-monorepo-${commitSha}/skills/beta/SKILL.md`]: strToU8(betaMd),
+    });
+
+    const zipDownloadUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+      if (url === 'https://github.com/acme/zip-monorepo') {
+        return new Response(repositoryHtml, { status: 200 });
+      }
+      if (url === `https://codeload.github.com/acme/zip-monorepo/zip/${commitSha}`) {
+        zipDownloadUrls.push(url);
+        return new Response(Uint8Array.from(archive).buffer, { status: 200 });
+      }
+      if (url.startsWith(`https://github.com/acme/zip-monorepo/commits/${commitSha}/`) && url.endsWith('.atom')) {
+        return new Response('<feed><entry><updated>2026-01-05T00:00:00Z</updated></entry></feed>', {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml' },
+        });
+      }
+      return new Response(JSON.stringify({ message: 'rate limited' }), {
+        status: 429,
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '60',
+          'x-ratelimit-remaining': '0',
+        },
+      });
+    });
+
+    const { namespace } = createRateLimitReservationNamespace({
+      allowed: true,
+      status: 'allowed',
+      remaining: 4000,
+      required: 620,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600,
+      retryAtEpochSec: Math.floor(Date.now() / 1000) + 600,
+    });
+
+    try {
+      const ack1 = vi.fn();
+      const ack2 = vi.fn();
+      await indexingWorker.queue({
+        queue: 'skillscat-indexing',
+        messages: [
+          {
+            id: 'zip-1',
+            timestamp: new Date(),
+            body: { type: 'check_skill', repoOwner: 'acme', repoName: 'zip-monorepo', skillPath: 'skills/alpha' },
+            ack: ack1,
+            retry: vi.fn(),
+          },
+          {
+            id: 'zip-2',
+            timestamp: new Date(),
+            body: { type: 'check_skill', repoOwner: 'acme', repoName: 'zip-monorepo', skillPath: 'skills/beta' },
+            ack: ack2,
+            retry: vi.fn(),
+          },
+        ],
+        ackAll: vi.fn(),
+        retryAll: vi.fn(),
+      } as never, {
+        DB: db,
+        KV: new MemoryKv(),
+        R2: {
+          get: vi.fn(async () => null),
+          put: vi.fn(async () => undefined),
+          delete: vi.fn(async () => undefined),
+        },
+        GITHUB_TOKEN: 'token-a',
+        STATE_DO: namespace,
+        GITHUB_HTML_INDEXING_FALLBACK_ENABLED: '1',
+        INDEXING_QUEUE: { send: vi.fn(), sendBatch: vi.fn() },
+        CLASSIFICATION_QUEUE: { send: vi.fn(async () => undefined) },
+        SECURITY_ANALYSIS_QUEUE: { send: vi.fn(async () => undefined) },
+      } as never, {
+        waitUntil: vi.fn(),
+        passThroughOnException: vi.fn(),
+      } as never);
+
+      expect(ack1).toHaveBeenCalledOnce();
+      expect(ack2).toHaveBeenCalledOnce();
+      expect(zipDownloadUrls).toEqual([`https://codeload.github.com/acme/zip-monorepo/zip/${commitSha}`]);
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skills').get()).toMatchObject({ n: 2 });
+    } finally {
+      sqlite.close();
+    }
   });
 });
