@@ -29,9 +29,10 @@ interface AuditRow {
 }
 
 async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessment> {
+  let declaredFromReadme: LicenseAssessment | null = null;
   if (row.readme) {
-    const declared = assessSkillLicense(row.readme, []);
-    if (declared.status === 'restricted') return declared;
+    declaredFromReadme = assessSkillLicense(row.readme, []);
+    if (declaredFromReadme.status === 'restricted') return declaredFromReadme;
   }
   const prefix = buildUploadSkillR2Prefix(row.slug);
   if (!prefix) return unknownLicense('invalid_upload_path');
@@ -78,13 +79,29 @@ async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessme
   }
   if (!markdown) return unknownLicense('missing_skill');
 
-  const bundle = assessSkillLicense(markdown, notices, notices.find(file => !file.source.includes('/')));
+  const rootNotice = notices.find(file => !file.source.includes('/'));
+  let bundle: LicenseAssessment;
+  if (markdown === row.readme && declaredFromReadme) {
+    if (notices.length === 0) {
+      bundle = declaredFromReadme;
+    } else if (declaredFromReadme.status === 'redistributable') {
+      bundle = notices.find(item => item.status === 'restricted')
+        ?? notices.find(item => item.status !== 'redistributable')
+        ?? declaredFromReadme;
+    } else {
+      bundle = assessSkillLicense(markdown, notices, rootNotice);
+    }
+  } else {
+    bundle = assessSkillLicense(markdown, notices, rootNotice);
+  }
   if (bundle.status !== 'unknown' || bundle.source !== 'SKILL.md' || bundle.label) return bundle;
+
   const manifest = await readOpenClawManifest(r2, encodeClawHubCompatSlug(row.slug));
   const latest = getOpenClawManifestLatestVersion(manifest);
-  const grant = manifest?.nativeSlug === row.slug && !manifest.deleted && latest?.createdAt === row.last_commit_at && latest?.license
-    ? assessLicenseDeclaration(latest.license, 'OpenClaw publish') : notices.find(file => !file.source.includes('/'));
-  return assessSkillLicense(markdown, notices, grant);
+  if (manifest?.nativeSlug === row.slug && !manifest.deleted && latest?.createdAt === row.last_commit_at && latest?.license) {
+    return assessSkillLicense(markdown, notices, assessLicenseDeclaration(latest.license, 'OpenClaw publish'));
+  }
+  return bundle;
 }
 
 export async function auditSkillLicenses(

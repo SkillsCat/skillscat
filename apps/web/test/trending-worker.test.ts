@@ -10,6 +10,8 @@ vi.mock('../src/lib/server/db/business/stats', () => ({
 }));
 
 import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
+import { reconcileRepositoryVisibility } from '../workers/shared/trending/repo-visibility';
+import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import {
   detectReclassificationNeeded,
   loadRepoSiblingRefreshUpdates,
@@ -670,5 +672,48 @@ describe('shouldRegenerateTrendingListCaches', () => {
       coolUpdates: 0,
       downloadsFlushed: 3,
     })).toBe(true);
+  });
+});
+
+describe('reconcileRepositoryVisibility', () => {
+  it('sweeps 24 distinct repositories per run even when a single monorepo contains 30 skills', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv, values } = createMemoryKv();
+    const checkedUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      checkedUrls.push(String(input));
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    });
+
+    try {
+      const insert = sqlite.prepare(`
+        INSERT INTO skills (id, name, slug, source_type, repo_owner, repo_name, skill_path)
+        VALUES (?, 'Skill', ?, 'github', ?, ?, ?)
+      `);
+      for (let i = 0; i < 30; i += 1) {
+        insert.run(`mono-${i}`, `alice/monorepo/s${i}`, 'alice', 'monorepo', `skills/s${i}`);
+      }
+      for (let i = 1; i <= 25; i += 1) {
+        const repoName = `repo-${String(i).padStart(2, '0')}`;
+        insert.run(`other-${i}`, `bob/${repoName}`, 'bob', repoName, '');
+      }
+
+      const changed = await reconcileRepositoryVisibility({
+        DB: db,
+        KV: kv,
+        R2: {} as R2Bucket,
+      });
+
+      expect(changed).toBe(0);
+      expect(checkedUrls).toHaveLength(24);
+      expect(new Set(checkedUrls).size).toBe(24);
+      expect(values.get('github:visibility-sweep:v1')).toBe('bob/repo-23');
+    } finally {
+      fetchSpy.mockRestore();
+      sqlite.close();
+    }
   });
 });

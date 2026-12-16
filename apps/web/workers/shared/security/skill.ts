@@ -67,13 +67,8 @@ export interface LoadedSecuritySkillState {
 }
 
 function decodeBase64ToBytes(base64: string): Uint8Array {
-  const normalized = base64.replace(/\n/g, '');
-  const binary = atob(normalized);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
+  const clean = base64.replace(/\s+/g, '');
+  return Uint8Array.from(Buffer.from(clean, 'base64'));
 }
 
 export function parseDirectoryFiles(fileStructure: string | null): DirectoryFile[] {
@@ -274,20 +269,27 @@ export async function loadSkillTextFilesFromR2(
   const textFiles = directoryFiles.filter((file) => file.type === 'text');
   const loaded: SecurityFileRecord[] = [];
 
-  for (const file of textFiles) {
-    let object: R2ObjectBody | null = null;
-    for (const key of getSkillR2Keys(skill, file.path)) {
-      object = await env.R2.get(key);
-      if (object) break;
+  const R2_TEXT_READ_CONCURRENCY = 8;
+  for (let offset = 0; offset < textFiles.length; offset += R2_TEXT_READ_CONCURRENCY) {
+    const chunk = textFiles.slice(offset, offset + R2_TEXT_READ_CONCURRENCY);
+    const chunkLoaded = await Promise.all(chunk.map(async (file): Promise<SecurityFileRecord | null> => {
+      let object: R2ObjectBody | null = null;
+      for (const key of getSkillR2Keys(skill, file.path)) {
+        object = await env.R2.get(key);
+        if (object) break;
+      }
+      if (!object) return null;
+      return {
+        path: file.path,
+        size: file.size,
+        type: file.type,
+        sha: file.sha,
+        content: await object.text(),
+      };
+    }));
+    for (const record of chunkLoaded) {
+      if (record) loaded.push(record);
     }
-    if (!object) continue;
-    loaded.push({
-      path: file.path,
-      size: file.size,
-      type: file.type,
-      sha: file.sha,
-      content: await object.text(),
-    });
   }
 
   if (loaded.length === 0 && skill.source_type === 'upload') {

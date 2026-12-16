@@ -17,7 +17,11 @@ import securityAnalysisWorker, {
   loadDueSkillIds,
   parseAiAssessment,
   queueSecurityReindexBackfill,
+  SECURITY_MISSING_SEED_CURSOR_KEY,
 } from '../workers/security-analysis';
+import { sha256Hex } from '../workers/shared/security/bundle';
+import { fetchGitHubBlobBytes, loadSkillTextFilesFromR2 } from '../workers/shared/security/skill';
+import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 
 describe('security analysis worker helpers', () => {
   it('keeps premium model selection isolated from the free model pool', () => {
@@ -250,7 +254,7 @@ describe('security analysis worker helpers', () => {
     expect(runs[0]).toEqual(['skill-1', 'fp-1', 6_000, 1_000, 1_000, 1_000]);
   });
 
-  it('filters scheduled security candidates to skills with analyzable content', async () => {
+  it('filters scheduled security candidates to skills with analyzable content via bounded rowid cursor', async () => {
     const sqls: string[] = [];
     const db = {
       prepare: (sql: string) => {
@@ -266,11 +270,16 @@ describe('security analysis worker helpers', () => {
               };
             }
 
-            expect(sql).toContain('WHERE ss.skill_id IS NULL');
-            expect(args).toEqual([9]);
+            expect(sql).toContain('WHERE s.rowid > ?');
+            expect(sql).toContain('ORDER BY s.rowid ASC');
+            expect(args).toEqual([0, 500]);
             return {
               all: async () => ({
-                results: [{ id: 'skill-missing' }],
+                results: [
+                  { row_id: 1, id: 'skill-empty', has_source: 0, existing_skill_id: null },
+                  { row_id: 2, id: 'skill-seeded', has_source: 1, existing_skill_id: 'skill-seeded' },
+                  { row_id: 3, id: 'skill-missing', has_source: 1, existing_skill_id: null },
+                ],
               }),
             };
           },
@@ -283,9 +292,104 @@ describe('security analysis worker helpers', () => {
     expect(sqls[0]).toContain("ss.content_fingerprint IS NOT NULL");
     expect(sqls[0]).toContain("COALESCE(s.file_structure, '') != ''");
     expect(sqls[0]).toContain("COALESCE(s.readme, '') != ''");
-    expect(sqls[1]).toContain("WHERE ss.skill_id IS NULL");
+    expect(sqls[1]).toContain('WITH candidates AS MATERIALIZED');
+    expect(sqls[1]).toContain('LEFT JOIN skill_security_state ss ON ss.skill_id = c.id');
     expect(sqls[1]).toContain("COALESCE(s.file_structure, '') != ''");
     expect(sqls[1]).toContain("COALESCE(s.readme, '') != ''");
+  });
+
+  it('persists bounded missing-seed rowid cursor, honors 24h cooldown at table end, and uses primary B-tree', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const { kv, values } = createMemoryKv();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills (id, name, slug, readme, file_structure) VALUES
+          ('s1', 'One', 'acme/one', '# One', NULL),
+          ('s2', 'Two', 'acme/two', NULL, NULL),
+          ('s3', 'Three', 'acme/three', '# Three', NULL),
+          ('s4', 'Four', 'acme/four', '# Four', NULL);
+        INSERT INTO skill_security_state (skill_id, dirty, status) VALUES ('s1', 0, 'completed');
+      `);
+
+      // Limit 1 stops at s3 (rowid 3) without skipping s4 (rowid 4).
+      expect(await loadDueSkillIds(db, 10_000, 1, kv)).toEqual(['s3']);
+      expect(JSON.parse(values.get(SECURITY_MISSING_SEED_CURSOR_KEY)!)).toEqual({ lastRowId: 3 });
+
+      const missingQuery = queries.find((entry) => entry.sql.includes('WITH candidates AS MATERIALIZED'))!;
+      const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${missingQuery.sql}`).all(...missingQuery.params);
+      expect(JSON.stringify(plan)).toContain('SEARCH s USING INTEGER PRIMARY KEY (rowid>?)');
+
+      // Next tick resumes after rowid 3, finds s4, and hits end-of-table (< 500 rows), entering 24h cooldown.
+      expect(await loadDueSkillIds(db, 15_000, 5, kv)).toEqual(['s4']);
+      expect(JSON.parse(values.get(SECURITY_MISSING_SEED_CURSOR_KEY)!)).toEqual({
+        lastRowId: 0,
+        completedAt: 15_000,
+      });
+
+      // Within 24h cooldown, missing-seed scan is skipped completely.
+      const beforeCooldownQueries = queries.length;
+      expect(await loadDueSkillIds(db, 15_000 + 3_600_000, 5, kv)).toEqual([]);
+      expect(queries.length - beforeCooldownQueries).toBe(1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('loads text files from R2 in bounded parallel chunks and hashes full vs sliced buffers accurately', async () => {
+    let active = 0;
+    let peakConcurrency = 0;
+    const files = Array.from({ length: 20 }, (_, i) => ({
+      path: `src/file-${String(i).padStart(2, '0')}.ts`,
+      size: 16,
+      type: 'text' as const,
+      sha: `sha-${i}`,
+    }));
+    const r2 = {
+      get: vi.fn(async (key: string) => {
+        active += 1;
+        peakConcurrency = Math.max(peakConcurrency, active);
+        await Promise.resolve();
+        active -= 1;
+        return {
+          text: async () => `content:${key}`,
+        };
+      }),
+    };
+    const loaded = await loadSkillTextFilesFromR2({
+      id: 's1',
+      slug: 'acme/demo',
+      repo_owner: 'acme',
+      repo_name: 'demo',
+      skill_path: null,
+      readme: null,
+      visibility: 'public',
+      source_type: 'upload',
+      stars: 0,
+      trending_score: 0,
+      tier: 'cold',
+      file_structure: JSON.stringify({ files }),
+      updated_at: 1,
+    }, { R2: r2 as unknown as R2Bucket });
+
+    expect(loaded).toHaveLength(20);
+    expect(loaded.map((item) => item.path)).toEqual(files.map((item) => item.path));
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(8);
+
+    const backing = new TextEncoder().encode('xxhello-worldyy');
+    const subview = backing.subarray(2, 13);
+    const exact = new TextEncoder().encode('hello-world');
+    expect(await sha256Hex(exact)).toBe(await sha256Hex(subview));
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({ encoding: 'base64', content: 'aGVsbG8t\nd29ybGQ=\n' })
+    );
+    try {
+      const decoded = await fetchGitHubBlobBytes('acme', 'demo', 'sha', { KV: {} as never });
+      expect(new TextDecoder().decode(decoded!)).toBe('hello-world');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('acks queue messages when the skill content is not indexed yet', async () => {

@@ -1327,6 +1327,79 @@ describe('github-events awesome lists discovery', () => {
       }),
     ]);
   });
+
+  it('short-circuits awesome list parsing on 304 Not Modified via ETag and skips known repos at 00:xx UTC', async () => {
+    const kv = new MemoryKv();
+    seedDiscoveryRunLock(kv);
+    const getSpy = vi.spyOn(kv, 'get');
+    const sent: unknown[] = [];
+    const seenIfNoneMatch: Array<string | null> = [];
+    const markdown = [
+      '# Awesome',
+      '- [Known](https://github.com/Known/Repo)',
+      '- [Fresh](https://github.com/Fresh/Repo)',
+    ].join('\n');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const ifNoneMatch = headers.get('If-None-Match');
+      seenIfNoneMatch.push(ifNoneMatch);
+      if (ifNoneMatch === '"etag-v1"') {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(markdown, {
+        status: 200,
+        headers: { ETag: '"etag-v1"' },
+      });
+    });
+
+    const midnightUtcMs = Date.parse('2026-08-28T00:15:00Z');
+    const dbQuerySpy = vi.fn(async () => ({
+      results: [{ repoOwner: 'Known', repoName: 'Repo' }],
+    }));
+    const db = {
+      prepare: () => ({
+        bind: () => ({ all: dbQuerySpy }),
+      }),
+    } as unknown as D1Database;
+
+    const first = await processAwesomeListsDiscovery(
+      {
+        KV: kv as never,
+        DB: db,
+        INDEXING_QUEUE: { send: async (message: unknown) => sent.push(message) },
+        AWESOME_LIST_URLS: 'https://example.com/awesome.md',
+        AWESOME_LISTS_INTERVAL_SECONDS: '1',
+      } as never,
+      freshDedupeState(),
+      'test-lock',
+      midnightUtcMs
+    );
+
+    expect(first).toEqual({ scanned: 2, queued: 1, listsFetched: 1 });
+    expect(sent).toHaveLength(1);
+    expect(dbQuerySpy).toHaveBeenCalledTimes(1);
+
+    getSpy.mockClear();
+    const second = await processAwesomeListsDiscovery(
+      {
+        KV: kv as never,
+        DB: db,
+        INDEXING_QUEUE: { send: async (message: unknown) => sent.push(message) },
+        AWESOME_LIST_URLS: 'https://example.com/awesome.md',
+        AWESOME_LISTS_INTERVAL_SECONDS: '1',
+      } as never,
+      freshDedupeState(),
+      'test-lock',
+      midnightUtcMs + 5_000
+    );
+
+    expect(seenIfNoneMatch).toEqual([null, '"etag-v1"']);
+    expect(second).toEqual({ scanned: 0, queued: 0, listsFetched: 0 });
+    // Cached lock in memory avoids reading github-discovery:run-lock again, and 304 skips D1 lookup.
+    expect(getSpy.mock.calls.filter(([key]) => key === 'github-discovery:run-lock')).toHaveLength(0);
+    expect(dbQuerySpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('github-events bluesky search discovery', () => {

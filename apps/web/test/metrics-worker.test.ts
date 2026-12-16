@@ -158,4 +158,53 @@ describe('metrics worker aggregation', () => {
       expect.any(Error)
     );
   });
+
+  it('chunks 100 unique skill lookups below the D1 100-parameter limit', async () => {
+    const selectBindLengths: number[] = [];
+    const batch = vi.fn(async () => undefined);
+    const env = {
+      DB: {
+        prepare: (sql: string) => {
+          if (sql.includes('FROM skills')) {
+            return {
+              bind: (...ids: string[]) => {
+                selectBindLengths.push(ids.length);
+                return {
+                  all: async () => ({
+                    results: ids.map((id) => ({
+                      id,
+                      visibility: 'public',
+                      tier: 'hot',
+                      next_update_at: null,
+                      last_accessed_at: null,
+                    })),
+                  }),
+                };
+              },
+            };
+          }
+          return {
+            bind: (...args: unknown[]) => ({ sql, args }),
+          };
+        },
+        batch,
+      },
+      KV: {} as never,
+    } as never;
+
+    const occurredAt = Date.parse('2026-04-07T01:00:00.000Z');
+    await processQueuedSkillMetrics({
+      messages: Array.from({ length: 100 }, (_, i) => ({
+        body: {
+          type: 'skill_metric',
+          metric: 'download',
+          skillId: `skill-${i}`,
+          occurredAt,
+        },
+      })),
+    } as never, env);
+
+    expect(selectBindLengths).toEqual([90, 10]);
+    expect(batch).toHaveBeenCalledTimes(1);
+  });
 });

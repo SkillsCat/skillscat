@@ -109,16 +109,23 @@ export async function processQueuedSkillMetrics(
     return;
   }
 
-  const placeholders = skillIds.map(() => '?').join(',');
-  const skillRows = await env.DB.prepare(`
-    SELECT id, visibility, tier, next_update_at, last_accessed_at
-    FROM skills
-    WHERE id IN (${placeholders})
-  `)
-    .bind(...skillIds)
-    .all<MetricSkillRow>();
+  const D1_SAFE_IN_CLAUSE_BATCH_SIZE = 90;
+  const skillMap = new Map<string, MetricSkillRow>();
+  for (let offset = 0; offset < skillIds.length; offset += D1_SAFE_IN_CLAUSE_BATCH_SIZE) {
+    const chunk = skillIds.slice(offset, offset + D1_SAFE_IN_CLAUSE_BATCH_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const skillRows = await env.DB.prepare(`
+      SELECT id, visibility, tier, next_update_at, last_accessed_at
+      FROM skills
+      WHERE id IN (${placeholders})
+    `)
+      .bind(...chunk)
+      .all<MetricSkillRow>();
 
-  const skillMap = new Map((skillRows.results || []).map((row) => [row.id, row] as const));
+    for (const row of skillRows.results || []) {
+      skillMap.set(row.id, row);
+    }
+  }
   const statements: D1PreparedStatement[] = [];
   const sideEffects: Promise<unknown>[] = [];
 

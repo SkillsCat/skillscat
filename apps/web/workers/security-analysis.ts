@@ -50,6 +50,14 @@ import {
   refreshSkillSecurityReportSummary,
   tryClaimSkillSecurityAnalysis,
 } from '../src/lib/server/security/state';
+import {
+  getGitHubRateLimitKVFromEnv,
+  withGitHubRateLimitKVOverride,
+} from '../src/lib/server/github-client/env';
+import {
+  createMemoizedDurableObjectKvStore,
+  isDurableObjectKvStore,
+} from '../src/lib/server/state/client';
 
 const log = createLogger('SecurityAnalysis');
 
@@ -57,6 +65,16 @@ function getSecurityAnalysisStateStore(
   env: Pick<SecurityAnalysisEnv, 'KV'>
 ): KVNamespace {
   return env.KV;
+}
+
+function withMemoizedGitHubRateLimitEnv(env: SecurityAnalysisEnv): SecurityAnalysisEnv {
+  const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
+  return withGitHubRateLimitKVOverride(
+    env,
+    isDurableObjectKvStore(sharedRateLimitKV)
+      ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
+      : sharedRateLimitKV
+  );
 }
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const DEFAULT_MAX_AI_FILES = 8;
@@ -69,6 +87,12 @@ const DEFAULT_STABILITY_ROUNDS = 2;
 const VT_MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_REINDEX_BACKFILL_LIMIT = 25;
 const SECURITY_REINDEX_BACKFILL_TTL_SECONDS = 6 * 60 * 60;
+export const SECURITY_MISSING_SEED_CURSOR_KEY = 'security-analysis:missing-seed-cursor:v1';
+const SECURITY_MISSING_SEED_SCAN_LIMIT = 500;
+const SECURITY_MISSING_SEED_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const SECURITY_MISSING_SEED_CURSOR_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DIMENSION_INSERT_CHUNK_SIZE = 12;
+const FILE_SCORE_INSERT_CHUNK_SIZE = 10;
 const SKILL_HAS_SECURITY_SOURCE_SQL = `
   (
     COALESCE(s.file_structure, '') != ''
@@ -201,16 +225,29 @@ function buildFilesContext(files: SecurityFileInput[]): string {
   }).join('\n\n');
 }
 
+function buildHeuristicSummaryContext(
+  heuristic: ReturnType<typeof runSecurityHeuristics>
+): string {
+  return sortDimensionsBySeverity(heuristic.dimensions)
+    .map((dimension) => `${dimension.dimension}: ${dimension.score}/10 (${dimension.reason})`)
+    .join('\n');
+}
+
 export function buildAssessmentPrompt(
   stage: 'initial' | 'review' | 'confirm' | 'final',
   files: SecurityFileInput[],
   heuristic: ReturnType<typeof runSecurityHeuristics>,
   priorJson?: string,
   inventoryFiles: SecurityFileInput[] = files,
+  precomputedContext?: {
+    heuristicSummary?: string;
+    inventoryContext?: string;
+    filesContext?: string;
+  },
 ): string {
-  const heuristicSummary = sortDimensionsBySeverity(heuristic.dimensions)
-    .map((dimension) => `${dimension.dimension}: ${dimension.score}/10 (${dimension.reason})`)
-    .join('\n');
+  const heuristicSummary = precomputedContext?.heuristicSummary ?? buildHeuristicSummaryContext(heuristic);
+  const inventoryContext = precomputedContext?.inventoryContext ?? buildFileInventoryContext(inventoryFiles);
+  const filesContext = precomputedContext?.filesContext ?? buildFilesContext(files);
 
   const stageInstruction = stage === 'initial'
     ? 'Perform the first-pass security assessment.'
@@ -255,10 +292,10 @@ Heuristic baseline:
 ${heuristicSummary}
 ${previousSection}
 File inventory:
-${buildFileInventoryContext(inventoryFiles)}
+${inventoryContext}
 
 Readable file contents:
-${buildFilesContext(files)}
+${filesContext}
 
 Respond with:
 {
@@ -479,7 +516,7 @@ function extractOpenRouterTextContent(payload: OpenRouterResponse): string | nul
 
 function scoreFileImportance(
   file: SecurityFileInput,
-  heuristicFileScores: SecurityFileScore[]
+  maxHeuristicScoreByPath: ReadonlyMap<string, number>
 ): number {
   let score = 0;
   if (file.path === 'SKILL.md') score += 4;
@@ -487,10 +524,7 @@ function scoreFileImportance(
   if (kind === 'script') score += 3;
   if (kind === 'code') score += 2;
   if (kind === 'config') score += 1;
-  const heuristicMax = heuristicFileScores
-    .filter((entry) => entry.filePath === file.path)
-    .reduce((current, entry) => Math.max(current, entry.score), 0);
-  score += heuristicMax;
+  score += maxHeuristicScoreByPath.get(file.path) ?? 0;
   return score;
 }
 
@@ -502,18 +536,30 @@ function selectFilesForAi(
   const maxFiles = parsePositiveInt(env.SECURITY_MAX_AI_FILES, DEFAULT_MAX_AI_FILES, MAX_AI_FILES);
   const maxBytes = parsePositiveInt(env.SECURITY_MAX_AI_TEXT_BYTES, DEFAULT_MAX_AI_TEXT_BYTES, MAX_AI_TEXT_BYTES);
 
-  const candidates = [...files]
+  const maxHeuristicScoreByPath = new Map<string, number>();
+  for (const entry of heuristicFileScores) {
+    const current = maxHeuristicScoreByPath.get(entry.filePath);
+    if (current === undefined || entry.score > current) {
+      maxHeuristicScoreByPath.set(entry.filePath, entry.score);
+    }
+  }
+
+  const candidates = files
     .filter((file) => file.type === 'text' && file.content)
+    .map((file) => ({
+      file,
+      importance: scoreFileImportance(file, maxHeuristicScoreByPath),
+    }))
     .sort((left, right) => {
-      const importanceDiff = scoreFileImportance(right, heuristicFileScores) - scoreFileImportance(left, heuristicFileScores);
+      const importanceDiff = right.importance - left.importance;
       if (importanceDiff !== 0) return importanceDiff;
-      return left.path.localeCompare(right.path);
+      return left.file.path.localeCompare(right.file.path);
     });
 
   const selected: SecurityFileInput[] = [];
   let totalBytes = 0;
-  for (const candidate of candidates) {
-    const contentBytes = new TextEncoder().encode(candidate.content || '').byteLength;
+  for (const { file: candidate } of candidates) {
+    const contentBytes = Buffer.byteLength(candidate.content || '', 'utf8');
     if (selected.length >= maxFiles) break;
     if (totalBytes + contentBytes > maxBytes) continue;
     selected.push(candidate);
@@ -628,7 +674,13 @@ async function runOpenRouterPipeline(
   modelCandidates: string[]
 ): Promise<AiAssessmentResult | null> {
   if (!env.OPENROUTER_API_KEY) return null;
+  if (modelCandidates.length === 0) return null;
   const stabilityRounds = parsePositiveInt(env.SECURITY_STABILITY_ROUNDS, DEFAULT_STABILITY_ROUNDS, MAX_STABILITY_ROUNDS);
+  const precomputedContext = {
+    heuristicSummary: buildHeuristicSummaryContext(heuristic),
+    inventoryContext: buildFileInventoryContext(allFiles),
+    filesContext: buildFilesContext(files),
+  };
   let lastError: Error | null = null;
 
   for (const [modelIndex, model] of modelCandidates.entries()) {
@@ -642,10 +694,10 @@ async function runOpenRouterPipeline(
       let hasCostData = false;
 
       for (let round = 1; round <= stabilityRounds; round += 1) {
-        const initial = await callOpenRouter(model, buildAssessmentPrompt('initial', files, heuristic, previousJson, allFiles), env.OPENROUTER_API_KEY);
-        const reviewed = await callOpenRouter(model, buildAssessmentPrompt('review', files, heuristic, initial.content, allFiles), env.OPENROUTER_API_KEY);
-        const confirmed = await callOpenRouter(model, buildAssessmentPrompt('confirm', files, heuristic, reviewed.content, allFiles), env.OPENROUTER_API_KEY);
-        const finalized = await callOpenRouter(model, buildAssessmentPrompt('final', files, heuristic, confirmed.content, allFiles), env.OPENROUTER_API_KEY);
+        const initial = await callOpenRouter(model, buildAssessmentPrompt('initial', files, heuristic, previousJson, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
+        const reviewed = await callOpenRouter(model, buildAssessmentPrompt('review', files, heuristic, initial.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
+        const confirmed = await callOpenRouter(model, buildAssessmentPrompt('confirm', files, heuristic, reviewed.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
+        const finalized = await callOpenRouter(model, buildAssessmentPrompt('final', files, heuristic, confirmed.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
 
         totalPromptTokens += initial.promptTokens + reviewed.promptTokens + confirmed.promptTokens + finalized.promptTokens;
         totalCompletionTokens += initial.completionTokens + reviewed.completionTokens + confirmed.completionTokens + finalized.completionTokens;
@@ -805,6 +857,22 @@ async function getExistingCompletedScan(
     .first<ExistingScanRow>();
 }
 
+interface UpdateStateAfterSuccessParams {
+  skillId: string;
+  contentFingerprint: string;
+  tier: SecurityAnalysisTier;
+  scanId: string;
+  totalScore: number;
+  riskLevel: SecurityRiskLevel;
+  reportCount: number;
+  reportRiskLevel: string;
+  vtDecision: VirusTotalDecision;
+  premiumDueReason: string | null;
+  premiumRequestedFingerprint: string | null;
+  premiumLastAnalyzedFingerprint: string | null;
+  now: number;
+}
+
 async function saveScanResult(
   db: D1Database,
   params: {
@@ -826,9 +894,10 @@ async function saveScanResult(
     totalTokens: number;
     estimatedCostUsd: number | null;
     now: number;
+    stateUpdate?: Omit<UpdateStateAfterSuccessParams, 'scanId'>;
   }
-): Promise<void> {
-  await db.prepare(`
+): Promise<{ scanId: string }> {
+  const upsertScanStmt = db.prepare(`
     INSERT INTO skill_security_scans (
       id,
       skill_id,
@@ -866,6 +935,7 @@ async function saveScanResult(
       estimated_cost_usd = excluded.estimated_cost_usd,
       analyzed_at = excluded.analyzed_at,
       updated_at = excluded.updated_at
+    RETURNING id
   `)
     .bind(
       params.scanId,
@@ -886,77 +956,97 @@ async function saveScanResult(
       params.now,
       params.now,
       params.now,
-    )
-    .run();
+    );
 
-  const persisted = await db.prepare(`
-    SELECT id
-    FROM skill_security_scans
-    WHERE skill_id = ?
-      AND content_fingerprint = ?
-      AND analysis_tier = ?
-    LIMIT 1
-  `)
-    .bind(params.skillId, params.contentFingerprint, params.tier)
-    .first<{ id: string }>();
+  let persisted: { id: string } | null = null;
+  if (typeof upsertScanStmt.first === 'function') {
+    persisted = await upsertScanStmt.first<{ id: string }>();
+  } else {
+    await upsertScanStmt.run();
+  }
   const scanId = persisted?.id || params.scanId;
 
-  await db.prepare('DELETE FROM skill_security_scan_dimensions WHERE scan_id = ?').bind(scanId).run();
-  await db.prepare('DELETE FROM skill_security_file_scores WHERE scan_id = ?').bind(scanId).run();
+  const statements = [
+    db.prepare('DELETE FROM skill_security_scan_dimensions WHERE scan_id = ?').bind(scanId),
+    db.prepare('DELETE FROM skill_security_file_scores WHERE scan_id = ?').bind(scanId),
+  ];
 
-  for (const dimension of params.dimensions) {
-    await db.prepare(`
-      INSERT INTO skill_security_scan_dimensions (
-        id,
-        scan_id,
-        dimension,
-        score,
-        reason,
-        finding_count,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `)
-      .bind(
-        generateId(),
-        scanId,
-        dimension.dimension,
-        dimension.score,
-        dimension.reason,
-        dimension.findingCount,
-        params.now,
-      )
-      .run();
+  for (let offset = 0; offset < params.dimensions.length; offset += DIMENSION_INSERT_CHUNK_SIZE) {
+    const chunk = params.dimensions.slice(offset, offset + DIMENSION_INSERT_CHUNK_SIZE);
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const bindings = chunk.flatMap((dimension) => [
+      generateId(),
+      scanId,
+      dimension.dimension,
+      dimension.score,
+      dimension.reason,
+      dimension.findingCount,
+      params.now,
+    ]);
+    statements.push(
+      db.prepare(`
+        INSERT INTO skill_security_scan_dimensions (
+          id,
+          scan_id,
+          dimension,
+          score,
+          reason,
+          finding_count,
+          created_at
+        )
+        VALUES ${valuesSql}
+      `).bind(...bindings)
+    );
   }
 
-  for (const fileScore of params.fileScores) {
-    await db.prepare(`
-      INSERT INTO skill_security_file_scores (
-        id,
-        scan_id,
-        file_path,
-        file_kind,
-        source,
-        dimension,
-        score,
-        reason,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-      .bind(
-        generateId(),
-        scanId,
-        fileScore.filePath,
-        fileScore.fileKind,
-        fileScore.source,
-        fileScore.dimension,
-        fileScore.score,
-        fileScore.reason,
-        params.now,
-      )
-      .run();
+  for (let offset = 0; offset < params.fileScores.length; offset += FILE_SCORE_INSERT_CHUNK_SIZE) {
+    const chunk = params.fileScores.slice(offset, offset + FILE_SCORE_INSERT_CHUNK_SIZE);
+    const valuesSql = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const bindings = chunk.flatMap((fileScore) => [
+      generateId(),
+      scanId,
+      fileScore.filePath,
+      fileScore.fileKind,
+      fileScore.source,
+      fileScore.dimension,
+      fileScore.score,
+      fileScore.reason,
+      params.now,
+    ]);
+    statements.push(
+      db.prepare(`
+        INSERT INTO skill_security_file_scores (
+          id,
+          scan_id,
+          file_path,
+          file_kind,
+          source,
+          dimension,
+          score,
+          reason,
+          created_at
+        )
+        VALUES ${valuesSql}
+      `).bind(...bindings)
+    );
   }
+
+  if (params.stateUpdate) {
+    statements.push(buildUpdateStateAfterSuccessStatement(db, {
+      ...params.stateUpdate,
+      scanId,
+    }));
+  }
+
+  if (typeof db.batch === 'function') {
+    await db.batch(statements);
+  } else {
+    for (const statement of statements) {
+      await statement.run();
+    }
+  }
+
+  return { scanId };
 }
 
 function computeVirusTotalDecision(params: {
@@ -1115,25 +1205,11 @@ async function updateStateFromExistingScan(
     .run();
 }
 
-async function updateStateAfterSuccess(
+function buildUpdateStateAfterSuccessStatement(
   db: D1Database,
-  params: {
-    skillId: string;
-    contentFingerprint: string;
-    tier: SecurityAnalysisTier;
-    scanId: string;
-    totalScore: number;
-    riskLevel: SecurityRiskLevel;
-    reportCount: number;
-    reportRiskLevel: string;
-    vtDecision: VirusTotalDecision;
-    premiumDueReason: string | null;
-    premiumRequestedFingerprint: string | null;
-    premiumLastAnalyzedFingerprint: string | null;
-    now: number;
-  }
-): Promise<void> {
-  await db.prepare(`
+  params: UpdateStateAfterSuccessParams
+) {
+  return db.prepare(`
     INSERT INTO skill_security_state (
       skill_id,
       content_fingerprint,
@@ -1206,8 +1282,7 @@ async function updateStateAfterSuccess(
       params.vtDecision.nextAttemptAt,
       params.now,
       params.now,
-    )
-    .run();
+    );
 }
 
 async function updateStateAfterFailure(
@@ -1644,23 +1719,20 @@ async function processSecurityMessage(
     totalTokens: aiResult?.totalTokens || 0,
     estimatedCostUsd: aiResult?.estimatedCostUsd ?? null,
     now,
-  });
-
-  const persisted = await getExistingCompletedScan(env.DB, skill.id, contentFingerprint, executedTier);
-  await updateStateAfterSuccess(env.DB, {
-    skillId: skill.id,
-    contentFingerprint,
-    tier: executedTier,
-    scanId: persisted?.id || scanId,
-    totalScore,
-    riskLevel,
-    reportCount: reportSummary.openSecurityReportCount,
-    reportRiskLevel: reportSummary.reportRiskLevel,
-    vtDecision: resolvedVtDecision,
-    premiumDueReason,
-    premiumRequestedFingerprint,
-    premiumLastAnalyzedFingerprint,
-    now,
+    stateUpdate: {
+      skillId: skill.id,
+      contentFingerprint,
+      tier: executedTier,
+      totalScore,
+      riskLevel,
+      reportCount: reportSummary.openSecurityReportCount,
+      reportRiskLevel: reportSummary.reportRiskLevel,
+      vtDecision: resolvedVtDecision,
+      premiumDueReason,
+      premiumRequestedFingerprint,
+      premiumLastAnalyzedFingerprint,
+      now,
+    },
   });
 
   log.log(
@@ -1678,7 +1750,17 @@ async function processSecurityMessage(
   );
 }
 
-export async function loadDueSkillIds(db: D1Database, now: number, limit: number): Promise<string[]> {
+interface SecurityMissingSeedCursor {
+  lastRowId: number;
+  completedAt?: number;
+}
+
+export async function loadDueSkillIds(
+  db: D1Database,
+  now: number,
+  limit: number,
+  kv?: KVNamespace
+): Promise<string[]> {
   const existing = await db.prepare(`
     SELECT skill_id AS id
     FROM skill_security_state ss
@@ -1700,21 +1782,80 @@ export async function loadDueSkillIds(db: D1Database, now: number, limit: number
     return Array.from(ids);
   }
 
-  const remaining = limit - ids.size;
-  const missing = await db.prepare(`
-    SELECT s.id
-    FROM skills s INDEXED BY skills_security_source_updated_idx
-    LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
-    WHERE ss.skill_id IS NULL
-      AND ${SKILL_HAS_SECURITY_SOURCE_SQL}
-    ORDER BY s.updated_at DESC
-    LIMIT ?
-  `)
-    .bind(remaining)
-    .all<{ id: string }>();
+  let cursor: SecurityMissingSeedCursor = { lastRowId: 0 };
+  const canUseKv = Boolean(kv && typeof kv.get === 'function' && typeof kv.put === 'function');
+  if (canUseKv && kv) {
+    const rawCursor = await kv.get(SECURITY_MISSING_SEED_CURSOR_KEY);
+    if (rawCursor) {
+      try {
+        const parsed = JSON.parse(rawCursor) as Partial<SecurityMissingSeedCursor>;
+        const lastRowId = Number(parsed.lastRowId);
+        const completedAt = parsed.completedAt !== undefined ? Number(parsed.completedAt) : undefined;
+        if (Number.isSafeInteger(lastRowId) && lastRowId >= 0) {
+          cursor = {
+            lastRowId,
+            ...(completedAt !== undefined && Number.isFinite(completedAt) ? { completedAt } : {}),
+          };
+        }
+      } catch {
+        cursor = { lastRowId: 0 };
+      }
+    }
+  }
 
-  for (const row of missing.results || []) {
-    ids.add(row.id);
+  if (cursor.completedAt !== undefined && now - cursor.completedAt < SECURITY_MISSING_SEED_COOLDOWN_MS) {
+    return Array.from(ids);
+  }
+
+  const missingWindow = await db.prepare(`
+    WITH candidates AS MATERIALIZED (
+      SELECT
+        s.rowid AS row_id,
+        s.id,
+        CASE WHEN ${SKILL_HAS_SECURITY_SOURCE_SQL} THEN 1 ELSE 0 END AS has_source
+      FROM skills s
+      WHERE s.rowid > ?
+      ORDER BY s.rowid ASC
+      LIMIT ?
+    )
+    SELECT
+      c.row_id,
+      c.id,
+      c.has_source,
+      ss.skill_id AS existing_skill_id
+    FROM candidates c
+    LEFT JOIN skill_security_state ss ON ss.skill_id = c.id
+    ORDER BY c.row_id ASC
+  `)
+    .bind(cursor.lastRowId, SECURITY_MISSING_SEED_SCAN_LIMIT)
+    .all<{
+      row_id: number;
+      id: string;
+      has_source: number;
+      existing_skill_id: string | null;
+    }>();
+
+  const rows = missingWindow.results || [];
+  let lastScannedRowId = cursor.lastRowId;
+  let reachedCap = false;
+  for (const row of rows) {
+    lastScannedRowId = row.row_id;
+    if (row.has_source && !row.existing_skill_id) {
+      ids.add(row.id);
+      if (ids.size >= limit) {
+        reachedCap = true;
+        break;
+      }
+    }
+  }
+
+  if (canUseKv && kv) {
+    const nextCursor: SecurityMissingSeedCursor = !reachedCap && rows.length < SECURITY_MISSING_SEED_SCAN_LIMIT
+      ? { lastRowId: 0, completedAt: now }
+      : { lastRowId: lastScannedRowId };
+    await kv.put(SECURITY_MISSING_SEED_CURSOR_KEY, JSON.stringify(nextCursor), {
+      expirationTtl: SECURITY_MISSING_SEED_CURSOR_TTL_SECONDS,
+    });
   }
 
   return Array.from(ids);
@@ -1832,13 +1973,14 @@ export default {
     _ctx: ExecutionContext
   ): Promise<void> {
     log.log(`Processing security batch of ${batch.messages.length} messages`);
+    const runtimeEnv = withMemoizedGitHubRateLimitEnv(env);
     const skillIdCounts = new Map<string, number>();
     for (const message of batch.messages) {
       const skillId = message.body.skillId;
       skillIdCounts.set(skillId, (skillIdCounts.get(skillId) || 0) + 1);
     }
     const preloadedSkillStates = await preloadSecuritySkillStates(
-      env.DB,
+      runtimeEnv.DB,
       Array.from(skillIdCounts.entries())
         .filter(([, count]) => count === 1)
         .map(([skillId]) => skillId)
@@ -1853,12 +1995,12 @@ export default {
               : undefined
           )
           : undefined;
-        await processSecurityMessage(message.body, env, preloadedSkillState);
+        await processSecurityMessage(message.body, runtimeEnv, preloadedSkillState);
         message.ack();
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         log.error(`Security analysis failed for message ${message.id}:`, error);
-        await updateStateAfterFailure(env.DB, {
+        await updateStateAfterFailure(runtimeEnv.DB, {
           skillId: message.body.skillId,
           contentFingerprint: null,
           errorMessage,
@@ -1874,9 +2016,15 @@ export default {
     env: SecurityAnalysisEnv,
     _ctx: ExecutionContext
   ): Promise<void> {
+    const runtimeEnv = withMemoizedGitHubRateLimitEnv(env);
     const now = Date.now();
-    const dueSkillIds = await loadDueSkillIds(env.DB, now, 10);
-    const preloadedSkillStates = await preloadSecuritySkillStates(env.DB, dueSkillIds);
+    const dueSkillIds = await loadDueSkillIds(
+      runtimeEnv.DB,
+      now,
+      10,
+      getSecurityAnalysisStateStore(runtimeEnv)
+    );
+    const preloadedSkillStates = await preloadSecuritySkillStates(runtimeEnv.DB, dueSkillIds);
 
     for (const skillId of dueSkillIds) {
       try {
@@ -1885,13 +2033,13 @@ export default {
           skillId,
           trigger: 'manual',
           requestedTier: 'auto',
-        }, env, preloadedSkillStates.has(skillId)
+        }, runtimeEnv, preloadedSkillStates.has(skillId)
           ? (preloadedSkillStates.get(skillId) ?? { skill: null, state: null })
           : undefined);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         log.error(`Scheduled security analysis failed for ${skillId}:`, error);
-        await updateStateAfterFailure(env.DB, {
+        await updateStateAfterFailure(runtimeEnv.DB, {
           skillId,
           contentFingerprint: null,
           errorMessage,
@@ -1900,7 +2048,7 @@ export default {
       }
     }
 
-    const reindexQueued = await queueSecurityReindexBackfill(env);
+    const reindexQueued = await queueSecurityReindexBackfill(runtimeEnv);
     if (reindexQueued > 0) {
       log.log(`Queued ${reindexQueued} indexing backfill tasks for security recovery`);
     }

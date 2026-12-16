@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { findSkillArchiveObjectKey, isSkillArchiveObjectKey } from '../src/lib/server/skill/archive';
 import { restoreArchivedSkillFromR2 } from '../src/lib/server/skill/resurrection';
+import { archiveSkill, loadArchiveCategorySlugsBySkillId } from '../workers/archive';
 
 class SqliteD1Statement {
   private params: unknown[] = [];
@@ -244,5 +245,71 @@ describe('skill archive helpers', () => {
         skill_count: 1,
       },
     ]);
+  });
+
+  it('chunks archive category lookups below 100 bound params, writes compact JSON, and batches D1 archive writes', async () => {
+    const bindLengths: number[] = [];
+    const categoryMap = await loadArchiveCategorySlugsBySkillId({
+      DB: {
+        prepare: () => ({
+          bind: (...ids: string[]) => {
+            bindLengths.push(ids.length);
+            return {
+              all: async () => ({
+                results: ids.slice(0, 2).map((id) => ({ skill_id: id, category_slug: 'agents' })),
+              }),
+            };
+          },
+        }),
+      } as unknown as D1Database,
+    }, Array.from({ length: 205 }, (_, i) => `s-${i}`));
+
+    expect(bindLengths).toEqual([90, 90, 25]);
+    expect(categoryMap.get('s-0')).toEqual(['agents']);
+
+    const putPayloads: string[] = [];
+    const batchSpy = vi.fn(async () => []);
+    const result = await archiveSkill({
+      DB: {
+        prepare: (sql: string) => ({
+          bind: (...args: unknown[]) => ({ sql, args }),
+        }),
+        batch: batchSpy,
+      } as unknown as D1Database,
+      R2: {
+        get: vi.fn(async () => ({ text: async () => '# Skill' })),
+        put: vi.fn(async (_key: string, body: string) => { putPayloads.push(body); }),
+        delete: vi.fn(async () => {}),
+      } as unknown as R2Bucket,
+      KV: {} as KVNamespace,
+    }, {
+      id: 'skill-compact',
+      name: 'Compact',
+      slug: 'alice/compact',
+      description: 'desc',
+      source_type: 'github',
+      repo_owner: 'alice',
+      repo_name: 'compact',
+      skill_path: null,
+      stars: 0,
+      forks: 0,
+      star_snapshots: null,
+      trending_score: 0,
+      last_commit_at: null,
+      last_accessed_at: null,
+      created_at: 1,
+      indexed_at: 1,
+    }, ['agents']);
+
+    expect(result).toEqual({ archived: true, categorySlugs: ['agents'] });
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(batchSpy.mock.calls[0]?.[0]).toHaveLength(2);
+    expect(putPayloads).toHaveLength(1);
+    expect(putPayloads[0]).not.toContain('\n  ');
+    expect(JSON.parse(putPayloads[0]!)).toMatchObject({
+      id: 'skill-compact',
+      categories: ['agents'],
+      skillMdContent: '# Skill',
+    });
   });
 });

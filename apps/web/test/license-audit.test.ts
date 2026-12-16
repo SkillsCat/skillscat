@@ -1,3 +1,4 @@
+import * as yaml from 'yaml';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { auditSkillLicenses, LICENSE_AUDIT_BATCH } from '../workers/shared/license-audit';
 import { GithubLicenseReader } from '../workers/shared/github-license';
@@ -6,6 +7,7 @@ import { getLicenseDiscoveryRevision } from '../src/lib/server/cache/license-dis
 import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { createMigratedDb } from './helpers/migrated-db';
 
+vi.mock('yaml', { spy: true });
 vi.mock('../src/lib/server/github-client/queries', () => ({ graphqlBatchRepoMetadata: vi.fn() }));
 
 function bucket(files: Record<string, string> = {}): R2Bucket {
@@ -118,5 +120,21 @@ describe('bounded license review using the migrated catalog', () => {
       expect(sqlite.prepare("SELECT license_status, license_checked_head, license_next_check_at FROM skills WHERE id='keep'").get())
         .toEqual({ license_status: 'redistributable', license_checked_head: 'sha-1', license_next_check_at: 5_000 + 3_600_000 });
     } finally { sqlite.close(); }
+  });
+
+  it('parses upload SKILL.md YAML frontmatter at most once per audited upload skill', async () => {
+    const { sqlite, db } = createMigratedDb();
+    const parseSpy = vi.mocked(yaml.parseDocument);
+    parseSpy.mockClear();
+    try {
+      sqlite.prepare(`INSERT INTO skills(id,slug,name,source_type,readme)
+        VALUES ('u1','org/u1','U1','upload',?),('u2','org/u2','U2','upload',?)`)
+        .run('---\nname: u1\nlicense: MIT\n---\nBody', '---\nname: u2\n---\nNo license key');
+      const result = await auditSkillLicenses({ DB: db, R2: bucket() }, 1_000);
+      expect(result).toMatchObject({ reviewed: 2, redistributable: 1, unknown: 1 });
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      sqlite.close();
+    }
   });
 });

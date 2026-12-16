@@ -17,17 +17,17 @@ interface TierRecalcEnv extends BaseEnv {}
 
 const TIER_RECALC_BATCH_SIZE = 500;
 const TIER_RECALC_MAX_ROWS_PER_RUN = 10_000;
-const TIER_RECALC_CURSOR_KEY = 'tier-recalc:cursor';
+export const TIER_RECALC_CURSOR_KEY = 'tier-recalc:cursor';
 const TIER_RECALC_RESET_DATE_KEY = 'tier-recalc:last-reset-date';
 
 interface TierRecalcCursor {
-  createdAt: number;
+  v: 2;
   id: string;
 }
 
 interface SkillForTierCalc {
   id: string;
-  created_at: number;
+  created_at?: number;
   stars: number;
   tier: SkillTier;
   next_update_at: number | null;
@@ -167,21 +167,22 @@ async function resetAccessCountsIfDue(env: TierRecalcEnv): Promise<void> {
 /**
  * Recalculate a bounded slice of skills and persist the cursor for the next run.
  */
-async function recalculateTiers(env: TierRecalcEnv): Promise<{
+export async function recalculateTiers(env: TierRecalcEnv): Promise<{
   total: number;
   changed: number;
   byTier: Record<SkillTier, number>;
 }> {
   const rawCursor = await env.KV.get(TIER_RECALC_CURSOR_KEY);
+  const hadStoredCursor = rawCursor !== null;
   let cursor: TierRecalcCursor | null = null;
   if (rawCursor) {
     try {
-      const parsed = JSON.parse(rawCursor) as Partial<TierRecalcCursor>;
-      if (Number.isFinite(parsed.createdAt) && typeof parsed.id === 'string' && parsed.id) {
-        cursor = { createdAt: Number(parsed.createdAt), id: parsed.id };
+      const parsed = JSON.parse(rawCursor) as { v?: unknown; id?: unknown };
+      if (parsed.v === 2 && typeof parsed.id === 'string' && parsed.id.length > 0) {
+        cursor = { v: 2, id: parsed.id };
       }
     } catch {
-      // Discard legacy id-only cursors; restarting avoids skipping rows.
+      // Discard legacy or malformed cursors; restarting from id='' avoids skipping rows.
     }
   }
   let scanned = 0;
@@ -201,28 +202,28 @@ async function recalculateTiers(env: TierRecalcEnv): Promise<{
     let rows: SkillForTierCalc[] = [];
     if (cursor) {
       const result = await env.DB.prepare(`
-        SELECT id, created_at, stars, tier, next_update_at, last_accessed_at,
+        SELECT id, stars, tier, next_update_at, last_accessed_at,
                access_count_7d, access_count_30d,
                download_count_7d, download_count_30d, download_count_90d,
                last_commit_at
-        FROM skills
+        FROM skills INDEXED BY skills_visibility_id_idx
         WHERE visibility = 'public'
-          AND (created_at > ? OR (created_at = ? AND id > ?))
-        ORDER BY created_at, id
+          AND id > ?
+        ORDER BY id ASC
         LIMIT ?
       `)
-        .bind(cursor.createdAt, cursor.createdAt, cursor.id, batchSize)
+        .bind(cursor.id, batchSize)
         .all<SkillForTierCalc>();
       rows = result.results || [];
     } else {
       const result = await env.DB.prepare(`
-        SELECT id, created_at, stars, tier, next_update_at, last_accessed_at,
+        SELECT id, stars, tier, next_update_at, last_accessed_at,
                access_count_7d, access_count_30d,
                download_count_7d, download_count_30d, download_count_90d,
                last_commit_at
-        FROM skills
+        FROM skills INDEXED BY skills_visibility_id_idx
         WHERE visibility = 'public'
-        ORDER BY created_at, id
+        ORDER BY id ASC
         LIMIT ?
       `)
         .bind(batchSize)
@@ -231,7 +232,7 @@ async function recalculateTiers(env: TierRecalcEnv): Promise<{
     }
 
     if (rows.length === 0) {
-      await env.KV.delete(TIER_RECALC_CURSOR_KEY);
+      cursor = null;
       break;
     }
     scanned += rows.length;
@@ -285,17 +286,21 @@ async function recalculateTiers(env: TierRecalcEnv): Promise<{
       await env.DB.batch(recommendStateStatements);
     }
 
-    const lastRow = rows[rows.length - 1];
-    if (lastRow) {
-      cursor = { createdAt: lastRow.created_at, id: lastRow.id };
-      await env.KV.put(TIER_RECALC_CURSOR_KEY, JSON.stringify(cursor), { expirationTtl: 7 * 86400 });
-    }
-
     if (rows.length < batchSize) {
-      await env.KV.delete(TIER_RECALC_CURSOR_KEY);
       cursor = null;
       break;
     }
+
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) {
+      cursor = { v: 2, id: lastRow.id };
+    }
+  }
+
+  if (cursor) {
+    await env.KV.put(TIER_RECALC_CURSOR_KEY, JSON.stringify(cursor), { expirationTtl: 7 * 86400 });
+  } else if (hadStoredCursor) {
+    await env.KV.delete(TIER_RECALC_CURSOR_KEY);
   }
 
   console.log(`Tier recalculation slice scanned ${scanned} skills in ${Date.now() - startedAt}ms`);

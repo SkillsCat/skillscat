@@ -972,7 +972,7 @@ INDEXNOW_ENABLED = "1"
 name = "skillscat-security-analysis-production"
 
 [env.production.triggers]
-crons = ["*/15 * * * *"]
+crons = ["30 * * * *"]
 
 [[env.production.queues.consumers]]
 queue = "skillscat-security-analysis"
@@ -1021,7 +1021,7 @@ name = "skillscat-metrics-production"
 [[env.production.queues.consumers]]
 queue = "skillscat-metrics"
 max_batch_size = 100
-max_batch_timeout = 30
+max_batch_timeout = 60
 max_retries = 3
 dead_letter_queue = "skillscat-metrics-dlq"
 
@@ -1060,6 +1060,10 @@ class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state-production"
 
 [[env.production.queues.producers]]
+binding = "CLASSIFICATION_QUEUE"
+queue = "skillscat-classification"
+
+[[env.production.queues.producers]]
 binding = "SECURITY_ANALYSIS_QUEUE"
 queue = "skillscat-security-analysis"
 
@@ -1076,7 +1080,7 @@ SECURITY_PREMIUM_TOP_N = "50"
 name = "skillscat-virustotal-production"
 
 [env.production.triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [[env.production.d1_databases]]
 binding = "DB"
@@ -1299,8 +1303,18 @@ function ensureWorkerRuntimeSettings(configFile) {
   const originalContent = readFileSync(configPath, 'utf-8');
   let lines = originalContent.split('\n');
 
+  let activeSection = '';
   lines = lines.filter((line) => {
     const trimmed = line.trim();
+    if (trimmed.startsWith('[')) {
+      activeSection = trimmed;
+    }
+    if (
+      /^script_name\s*=\s*"skillscat-state(?:-production)?"$/.test(trimmed)
+      && !/durable_objects\.bindings\]\]$/.test(activeSection)
+    ) {
+      return false;
+    }
     return !/^workers_dev\s*=/.test(trimmed) && !/^preview_urls\s*=/.test(trimmed);
   });
 

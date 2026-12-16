@@ -15,10 +15,29 @@ import {
   estimateGraphqlBatchRepoMetadataCalls,
   graphqlBatchRepoMetadata,
 } from '../src/lib/server/github-client/queries';
-import { getGitHubRequestAuthFromEnv, hasGitHubAuthConfigured } from '../src/lib/server/github-client/env';
+import {
+  getGitHubRateLimitKVFromEnv,
+  getGitHubRequestAuthFromEnv,
+  hasGitHubAuthConfigured,
+  withGitHubRateLimitKVOverride,
+} from '../src/lib/server/github-client/env';
+import {
+  createMemoizedDurableObjectKvStore,
+  isDurableObjectKvStore,
+} from '../src/lib/server/state/client';
 import { restoreArchivedSkillFromR2 } from '../src/lib/server/skill/resurrection';
 
 interface ResurrectionEnv extends BaseEnv {}
+
+function withMemoizedGitHubRateLimitEnv(env: ResurrectionEnv): ResurrectionEnv {
+  const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
+  return withGitHubRateLimitKVOverride(
+    env,
+    isDurableObjectKvStore(sharedRateLimitKV)
+      ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
+      : sharedRateLimitKV
+  );
+}
 
 interface ArchivedSkill {
   id: string;
@@ -189,7 +208,8 @@ function recordMetrics(
 }
 
 export default {
-  async fetch(request: Request, env: ResurrectionEnv): Promise<Response> {
+  async fetch(request: Request, rawEnv: ResurrectionEnv): Promise<Response> {
+    const env = withMemoizedGitHubRateLimitEnv(rawEnv);
     const url = new URL(request.url);
 
     if (request.method === 'POST' && url.pathname === '/check') {
@@ -221,9 +241,10 @@ export default {
    */
   async scheduled(
     _controller: ScheduledController,
-    env: ResurrectionEnv,
+    rawEnv: ResurrectionEnv,
     _ctx: ExecutionContext
   ): Promise<void> {
+    const env = withMemoizedGitHubRateLimitEnv(rawEnv);
     const startedAt = Date.now();
     console.log('Resurrection Worker triggered at:', new Date().toISOString());
 

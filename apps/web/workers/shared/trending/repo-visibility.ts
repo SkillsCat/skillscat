@@ -15,10 +15,12 @@ export async function reconcileRepositoryVisibility(env: TrendingEnv): Promise<n
   const rows = await env.DB.prepare(`
     SELECT repo_owner COLLATE NOCASE AS owner, repo_name COLLATE NOCASE AS repo FROM skills
     WHERE source_type = 'github' AND github_hidden_visibility IS NULL AND repo_owner = ? COLLATE NOCASE AND repo_name > ? COLLATE NOCASE
+    GROUP BY repo_owner COLLATE NOCASE, repo_name COLLATE NOCASE
     UNION ALL
     SELECT repo_owner COLLATE NOCASE AS owner, repo_name COLLATE NOCASE AS repo FROM skills
     WHERE source_type = 'github' AND github_hidden_visibility IS NULL AND repo_owner > ? COLLATE NOCASE AND repo_name > '' COLLATE NOCASE
-    ORDER BY owner, repo LIMIT ?
+    GROUP BY repo_owner COLLATE NOCASE, repo_name COLLATE NOCASE
+    ORDER BY owner COLLATE NOCASE, repo COLLATE NOCASE LIMIT ?
   `).bind(owner, repo, owner, PAGE_SIZE).all<{ owner: string; repo: string }>();
   const repos = new Map(rows.results.map(row => [`${row.owner}/${row.repo}`.toLowerCase(), row]));
   let changed = 0;

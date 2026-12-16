@@ -145,14 +145,44 @@ export async function evaluateDecisionQuestions<Q extends Record<string, Questio
     && (question.criteria.length < 2 || question.criteria.length > 10))) {
     throw new Error('Invalid decision questions');
   }
-  const body = JSON.stringify({ model, state, questions });
-  const encoder = new TextEncoder();
-  const stateBytes = encoder.encode(JSON.stringify(state)).byteLength;
-  const longestQuestionBytes = Math.max(...entries.map(([, question]) => encoder.encode(JSON.stringify(question)).byteLength));
-  // UTF-8 bytes are a conservative token upper bound. Leave room for protocol
-  // overhead under Jev's 32k per-question / 64k total context limits. Never
-  // silently truncate evidence: larger inputs use the existing fallback.
-  if (stateBytes + longestQuestionBytes > 30_000 || encoder.encode(body).byteLength > 60_000) return null;
+  const stateJson = JSON.stringify(state);
+  if (stateJson.length > 30_000) return null;
+
+  const questionJsons: string[] = new Array(entries.length);
+  const questionPairs: string[] = new Array(entries.length);
+  let longestQuestionChars = 0;
+  for (let index = 0; index < entries.length; index += 1) {
+    const [id, question] = entries[index];
+    const qJson = JSON.stringify(question);
+    questionJsons[index] = qJson;
+    questionPairs[index] = `${JSON.stringify(id)}:${qJson}`;
+    if (qJson.length > longestQuestionChars) {
+      longestQuestionChars = qJson.length;
+    }
+  }
+
+  const body = `{"model":${JSON.stringify(model)},"state":${stateJson},"questions":{${questionPairs.join(',')}}}`;
+  if (body.length > 60_000) return null;
+
+  // UTF-8 bytes are a conservative token upper bound (at most 3 UTF-8 bytes per
+  // UTF-16 code unit). Leave room for protocol overhead under Jev's 32k
+  // per-question / 64k total context limits. Never silently truncate evidence:
+  // larger inputs use the existing fallback.
+  if ((stateJson.length + longestQuestionChars) * 3 > 30_000 || body.length * 3 > 60_000) {
+    const stateBytes = Buffer.byteLength(stateJson, 'utf8');
+    if (stateBytes > 30_000) return null;
+    let longestQuestionBytes = 0;
+    for (const qJson of questionJsons) {
+      if (qJson.length * 3 <= longestQuestionBytes) continue;
+      const qBytes = Buffer.byteLength(qJson, 'utf8');
+      if (qBytes > longestQuestionBytes) {
+        longestQuestionBytes = qBytes;
+      }
+    }
+    if (stateBytes + longestQuestionBytes > 30_000 || Buffer.byteLength(body, 'utf8') > 60_000) {
+      return null;
+    }
+  }
 
   const response = await fetch(DECISION_URLS[provider], {
     method: 'POST',

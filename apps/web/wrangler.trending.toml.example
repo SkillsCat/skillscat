@@ -46,6 +46,10 @@ binding = "WORKER_ANALYTICS"
 dataset = "skillscat_trending_runs"
 
 [[queues.producers]]
+binding = "CLASSIFICATION_QUEUE"
+queue = "skillscat-classification"
+
+[[queues.producers]]
 binding = "SECURITY_ANALYSIS_QUEUE"
 queue = "skillscat-security-analysis"
 
@@ -84,6 +88,10 @@ script_name = "skillscat-state-production"
 [[env.production.analytics_engine_datasets]]
 binding = "WORKER_ANALYTICS"
 dataset = "skillscat_trending_runs"
+
+[[env.production.queues.producers]]
+binding = "CLASSIFICATION_QUEUE"
+queue = "skillscat-classification"
 
 [[env.production.queues.producers]]
 binding = "SECURITY_ANALYSIS_QUEUE"

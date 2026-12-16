@@ -16,7 +16,7 @@ enabled = true
 head_sampling_rate = 1
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -46,7 +46,7 @@ VT_UPLOAD_MAX_BYTES = "33554432"
 name = "skillscat-virustotal-production"
 
 [env.production.triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [[env.production.d1_databases]]
 binding = "DB"

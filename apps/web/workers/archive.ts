@@ -35,7 +35,9 @@ interface SkillToArchive {
   indexed_at: number;
 }
 
-async function loadArchiveCategorySlugsBySkillId(
+const D1_SAFE_IN_CLAUSE_BATCH_SIZE = 90;
+
+export async function loadArchiveCategorySlugsBySkillId(
   env: Pick<ArchiveEnv, 'DB'>,
   skillIds: string[]
 ): Promise<Map<string, string[]>> {
@@ -43,22 +45,25 @@ async function loadArchiveCategorySlugsBySkillId(
     return new Map();
   }
 
-  const placeholders = skillIds.map(() => '?').join(',');
-  const result = await env.DB.prepare(`
-    SELECT skill_id, category_slug
-    FROM skill_categories
-    WHERE skill_id IN (${placeholders})
-  `)
-    .bind(...skillIds)
-    .all<{ skill_id: string; category_slug: string }>();
-
   const categorySlugsBySkillId = new Map<string, string[]>();
-  for (const row of result.results || []) {
-    const existing = categorySlugsBySkillId.get(row.skill_id);
-    if (existing) {
-      existing.push(row.category_slug);
-    } else {
-      categorySlugsBySkillId.set(row.skill_id, [row.category_slug]);
+  for (let offset = 0; offset < skillIds.length; offset += D1_SAFE_IN_CLAUSE_BATCH_SIZE) {
+    const chunk = skillIds.slice(offset, offset + D1_SAFE_IN_CLAUSE_BATCH_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const result = await env.DB.prepare(`
+      SELECT skill_id, category_slug
+      FROM skill_categories
+      WHERE skill_id IN (${placeholders})
+    `)
+      .bind(...chunk)
+      .all<{ skill_id: string; category_slug: string }>();
+
+    for (const row of result.results || []) {
+      const existing = categorySlugsBySkillId.get(row.skill_id);
+      if (existing) {
+        existing.push(row.category_slug);
+      } else {
+        categorySlugsBySkillId.set(row.skill_id, [row.category_slug]);
+      }
     }
   }
 
@@ -166,7 +171,7 @@ async function findArchiveCandidates(env: ArchiveEnv): Promise<SkillToArchive[]>
 /**
  * Archive a single skill to R2
  */
-async function archiveSkill(
+export async function archiveSkill(
   env: ArchiveEnv,
   skill: SkillToArchive,
   preloadedCategorySlugs: string[] | undefined = undefined
@@ -201,9 +206,9 @@ async function archiveSkill(
       archivedAt: now.toISOString(),
     };
 
-    // Save to archive location in R2
+    // Save to archive location in R2 using compact JSON to minimize R2 storage & serialization size
     const archivePath = `archive/${year}/${month}/${skill.id}.json`;
-    await env.R2.put(archivePath, JSON.stringify(archiveData, null, 2), {
+    await env.R2.put(archivePath, JSON.stringify(archiveData), {
       httpMetadata: { contentType: 'application/json' },
     });
 
@@ -212,19 +217,20 @@ async function archiveSkill(
       await env.R2.delete(cachedSkillMdKey);
     }
 
-    // Update skill tier to archived
-    await env.DB.prepare(`
+    // Batch update skill tier to archived and delete skill_categories entries (save D1 RTT & storage)
+    const updateSkillStmt = env.DB.prepare(`
       UPDATE skills SET tier = 'archived', updated_at = ? WHERE id = ?
-    `)
-      .bind(Date.now(), skill.id)
-      .run();
-
-    // Delete skill_categories entries (save D1 storage)
-    await env.DB.prepare(`
+    `).bind(Date.now(), skill.id);
+    const deleteCategoriesStmt = env.DB.prepare(`
       DELETE FROM skill_categories WHERE skill_id = ?
-    `)
-      .bind(skill.id)
-      .run();
+    `).bind(skill.id);
+
+    if (typeof env.DB.batch === 'function') {
+      await env.DB.batch([updateSkillStmt, deleteCategoriesStmt]);
+    } else {
+      await updateSkillStmt.run();
+      await deleteCategoriesStmt.run();
+    }
 
     return {
       archived: true,

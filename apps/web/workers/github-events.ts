@@ -114,6 +114,8 @@ const REPO_QUEUE_DEDUP_WINDOW_KEY = 'github-events:repo-queued-window';
 const X_SEARCH_SINCE_ID_KEY = 'github-events:x-search:since-id';
 const X_SEARCH_BUDGET_KEY_PREFIX = 'github-events:x-search:budget:';
 const BSKY_SEARCH_SINCE_KEY = 'github-events:bsky-search:since';
+const AWESOME_LIST_ETAG_KEY_PREFIX = 'github-events:awesome-list:etag:';
+const AWESOME_LIST_ETAG_TTL_SECONDS = 30 * 86400;
 
 interface SearchDiscoveryResult {
   scanned: number;
@@ -236,6 +238,11 @@ function parseRepoFullName(fullName: string | undefined): RepoIdentity | null {
   return { owner, name };
 }
 
+const GITHUB_REPO_URL_INVALID_SEGMENTS = new Set([
+  'issues', 'pull', 'pulls', 'releases', 'actions', 'wiki',
+  'commit', 'commits', 'discussions', 'security', 'settings',
+]);
+
 /** Extract a canonical github.com owner/repo from a tweet URL. */
 export function parseGitHubRepoUrl(raw: string | undefined): RepoIdentity | null {
   if (!raw) return null;
@@ -245,9 +252,8 @@ export function parseGitHubRepoUrl(raw: string | undefined): RepoIdentity | null
     if (url.hostname.toLowerCase() !== 'github.com') return null;
     const parts = url.pathname.split('/').filter(Boolean);
     if (parts.length < 2) return null;
-    const invalid = new Set(['issues', 'pull', 'pulls', 'releases', 'actions', 'wiki', 'commit', 'commits', 'discussions', 'security', 'settings']);
-    if (invalid.has(parts[0].toLowerCase()) || invalid.has(parts[1].toLowerCase())) return null;
-    if (parts[2] && invalid.has(parts[2].toLowerCase())) return null;
+    if (GITHUB_REPO_URL_INVALID_SEGMENTS.has(parts[0].toLowerCase()) || GITHUB_REPO_URL_INVALID_SEGMENTS.has(parts[1].toLowerCase())) return null;
+    if (parts[2] && GITHUB_REPO_URL_INVALID_SEGMENTS.has(parts[2].toLowerCase())) return null;
     if (!/^[A-Za-z0-9_.-]+$/.test(parts[0]) || !/^[A-Za-z0-9_.-]+(?:\.git)?$/.test(parts[1])) return null;
     return { owner: parts[0], name: parts[1].replace(/\.git$/, '') };
   } catch { return null; }
@@ -278,20 +284,27 @@ const GITHUB_TOPICS_PAGE_RESERVED_SEGMENTS = new Set([
 
 /**
  * 从 github.com/topics/<topic> 页面 HTML 提取仓库链接 href="/owner/repo"
- * (恰好两段路径,排除保留段),复用 parseGitHubRepoUrl 做字符与 .git 校验。
+ * (恰好两段路径,排除保留段),直接校验捕获段避免为每个链接分配 URL 对象。
  */
 export function extractReposFromGitHubTopicsHtml(html: string): RepoIdentity[] {
   const seen = new Set<string>();
   const repos: RepoIdentity[] = [];
   for (const match of html.matchAll(/href="\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)"/g)) {
-    const [, owner, name] = match;
-    if (GITHUB_TOPICS_PAGE_RESERVED_SEGMENTS.has(owner.toLowerCase())) continue;
-    const repo = parseGitHubRepoUrl(`https://github.com/${owner}/${name}`);
-    if (!repo) continue;
-    const identity = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`;
+    const [, owner, rawName] = match;
+    if (owner === '.' || owner === '..' || rawName === '.' || rawName === '..') continue;
+    const ownerLower = owner.toLowerCase();
+    if (GITHUB_TOPICS_PAGE_RESERVED_SEGMENTS.has(ownerLower)) continue;
+    if (GITHUB_REPO_URL_INVALID_SEGMENTS.has(ownerLower)) continue;
+    const rawNameLower = rawName.toLowerCase();
+    if (GITHUB_REPO_URL_INVALID_SEGMENTS.has(rawNameLower)) continue;
+    const name = rawName.endsWith('.git') ? rawName.slice(0, -4) : rawName;
+    if (!name || name === '.' || name === '..') continue;
+    const nameLower = name.toLowerCase();
+    if (GITHUB_REPO_URL_INVALID_SEGMENTS.has(nameLower)) continue;
+    const identity = `${ownerLower}/${nameLower}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
-    repos.push(repo);
+    repos.push({ owner, name });
   }
   return repos;
 }
@@ -1573,7 +1586,6 @@ export async function processCodeSearchBackfill(
       : new Set<string>();
     for (const repo of pageCandidates) {
       if (known.has(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`)) {
-        markRepoQueued(repoDedupeState, repo.owner, repo.name, undefined, nowMs, getRepoQueueDedupTtlSeconds(env));
         continue;
       }
       // A send failure leaves this page pending; the persisted cross-source
@@ -1677,7 +1689,6 @@ async function processHtmlRepoSearchDiscovery(
 
       for (const repo of pageCandidates) {
         if (known.has(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`)) {
-          markRepoQueued(repoDedupeState, repo.owner, repo.name, undefined, nowMs, dedupTtlSeconds);
           continue;
         }
 
@@ -1822,12 +1833,16 @@ export async function processXSearchDiscovery(
 }
 
 /** 零配额发现渠道的匿名文本抓取约定:UA、超时、无凭据,任何失败由调用方降级处理。 */
-async function fetchDiscoveryTextPage(url: string, accept: string): Promise<Response> {
+async function fetchDiscoveryTextPage(
+  url: string,
+  accept: string,
+  extraHeaders?: Record<string, string>
+): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), DISCOVERY_FETCH_TIMEOUT_MS);
   try {
     return await fetch(url, {
-      headers: { Accept: accept, 'User-Agent': 'SkillsCat/1.0' },
+      headers: { Accept: accept, 'User-Agent': 'SkillsCat/1.0', ...extraHeaders },
       credentials: 'omit',
       redirect: 'follow',
       signal: controller.signal,
@@ -1911,7 +1926,7 @@ export async function processGithubTopicsDiscovery(
   for (const repo of candidates.values()) {
     if (queued >= config.maxQueuedRepos) break;
     const identity = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`;
-    if (known.has(identity) && new Date(nowMs).getUTCHours() !== 0) continue;
+    if (known.has(identity)) continue;
     if (wasRepoQueuedRecently(repoDedupeState, repo.owner, repo.name, undefined, nowMs)) continue;
     const message: IndexingMessage = {
       type: 'check_skill',
@@ -1947,19 +1962,33 @@ export async function processAwesomeListsDiscovery(
     return { ...base, skippedReason: 'interval_throttled' };
   }
 
+  const store = getGithubEventsStateStore(env);
   const candidates = new Map<string, RepoIdentity>();
+  const pendingEtags = new Map<string, string>();
   let scanned = 0;
   let listsFetched = 0;
+  let notModifiedCount = 0;
 
   for (const listUrl of config.urls) {
     if (!await renewDiscoveryRunLock(env, lockToken)) {
       return { scanned, queued: 0, listsFetched, skippedReason: 'lock_lost' };
     }
+    const etagKey = `${AWESOME_LIST_ETAG_KEY_PREFIX}${listUrl}`;
+    const cachedEtag = await store.get(etagKey);
     let response: Response;
     try {
-      response = await fetchDiscoveryTextPage(listUrl, 'text/plain');
+      response = await fetchDiscoveryTextPage(
+        listUrl,
+        'text/plain',
+        cachedEtag ? { 'If-None-Match': cachedEtag } : undefined
+      );
     } catch (error) {
       console.warn(`Awesome list discovery request failed for ${listUrl}:`, error);
+      continue;
+    }
+    if (response.status === 304) {
+      await response.body?.cancel();
+      notModifiedCount++;
       continue;
     }
     if (!response.ok) {
@@ -1978,13 +2007,17 @@ export async function processAwesomeListsDiscovery(
       console.warn(`Awesome list skipped for exceeding ${AWESOME_LIST_MAX_BYTES} bytes: ${listUrl}`);
       continue;
     }
+    const responseEtag = response.headers.get('etag')?.trim();
+    if (responseEtag && responseEtag !== cachedEtag) {
+      pendingEtags.set(etagKey, responseEtag);
+    }
     for (const repo of extractGitHubReposFromText(text)) {
       scanned++;
       candidates.set(`${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`, repo);
     }
   }
 
-  if (listsFetched === 0) {
+  if (listsFetched === 0 && notModifiedCount === 0) {
     return { scanned, queued: 0, listsFetched, skippedReason: 'request_failed' };
   }
 
@@ -2000,11 +2033,15 @@ export async function processAwesomeListsDiscovery(
 
   const dedupTtlSeconds = getRepoQueueDedupTtlSeconds(env);
   let queued = 0;
+  let hitQueueCap = false;
   for (const repo of candidates.values()) {
-    if (queued >= config.maxQueuedRepos) break;
     const identity = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}`;
-    if (known.has(identity) && new Date(nowMs).getUTCHours() !== 0) continue;
+    if (known.has(identity)) continue;
     if (wasRepoQueuedRecently(repoDedupeState, repo.owner, repo.name, undefined, nowMs)) continue;
+    if (queued >= config.maxQueuedRepos) {
+      hitQueueCap = true;
+      break;
+    }
     const message: IndexingMessage = {
       type: 'check_skill',
       repoOwner: repo.owner,
@@ -2015,6 +2052,14 @@ export async function processAwesomeListsDiscovery(
     markRepoQueued(repoDedupeState, repo.owner, repo.name, undefined, nowMs, dedupTtlSeconds);
     queued++;
     console.log(`Queued awesome-list-discovered repo for indexing: ${repo.owner}/${repo.name}`);
+  }
+
+  if (!hitQueueCap && pendingEtags.size > 0) {
+    await Promise.all(
+      [...pendingEtags.entries()].map(([key, etag]) =>
+        store.put(key, etag, { expirationTtl: AWESOME_LIST_ETAG_TTL_SECONDS })
+      )
+    );
   }
 
   return { scanned, queued, listsFetched };
@@ -2150,6 +2195,8 @@ function parseDiscoveryRunLockPayload(
   return null;
 }
 
+const activeRunLockByStore = new WeakMap<object, DiscoveryRunLockPayload>();
+
 async function readDiscoveryRunLock(env: GithubEventsEnv): Promise<DiscoveryRunLockPayload | null> {
   const ttlSeconds = getDiscoveryLockTtlSeconds(env);
   const raw = await getGithubEventsStateStore(env).get(RUN_LOCK_KEY);
@@ -2157,6 +2204,7 @@ async function readDiscoveryRunLock(env: GithubEventsEnv): Promise<DiscoveryRunL
 }
 
 async function acquireDiscoveryRunLock(env: GithubEventsEnv): Promise<string | null> {
+  const store = getGithubEventsStateStore(env);
   const existing = await readDiscoveryRunLock(env);
   if (existing && existing.expiresAtEpochMs > Date.now()) {
     return null;
@@ -2171,15 +2219,17 @@ async function acquireDiscoveryRunLock(env: GithubEventsEnv): Promise<string | n
     expiresAtEpochMs: acquiredAtEpochMs + ttlSeconds * 1000,
   };
 
-  await getGithubEventsStateStore(env).put(RUN_LOCK_KEY, JSON.stringify(payload), {
+  await store.put(RUN_LOCK_KEY, JSON.stringify(payload), {
     expirationTtl: ttlSeconds,
   });
 
   const confirmed = await readDiscoveryRunLock(env);
   if (!confirmed || confirmed.token !== token) {
+    activeRunLockByStore.delete(store);
     return null;
   }
 
+  activeRunLockByStore.set(store, confirmed);
   return token;
 }
 
@@ -2191,35 +2241,90 @@ async function hasDiscoveryRunLockOwnership(env: GithubEventsEnv, token: string)
 }
 
 async function renewDiscoveryRunLock(env: GithubEventsEnv, token: string): Promise<boolean> {
+  const store = getGithubEventsStateStore(env);
+  const ttlSeconds = getDiscoveryLockTtlSeconds(env);
+  const ttlMs = ttlSeconds * 1000;
+  const now = Date.now();
+
+  const cached = activeRunLockByStore.get(store);
+  if (cached && cached.token === token) {
+    if (cached.expiresAtEpochMs <= now) {
+      activeRunLockByStore.delete(store);
+      return false;
+    }
+    if (cached.expiresAtEpochMs - now > ttlMs / 2) {
+      return true;
+    }
+  }
+
   const current = await readDiscoveryRunLock(env);
-  if (!current || current.token !== token || current.expiresAtEpochMs <= Date.now()) {
+  if (!current || current.token !== token || current.expiresAtEpochMs <= now) {
+    activeRunLockByStore.delete(store);
     return false;
   }
 
-  const ttlSeconds = getDiscoveryLockTtlSeconds(env);
-  const now = Date.now();
-  if (current.expiresAtEpochMs - now > (ttlSeconds * 1000) / 2) {
+  if (current.expiresAtEpochMs - now > ttlMs / 2) {
+    activeRunLockByStore.set(store, current);
     return true;
   }
 
   const payload: DiscoveryRunLockPayload = {
     token,
     acquiredAtEpochMs: current.acquiredAtEpochMs,
-    expiresAtEpochMs: now + ttlSeconds * 1000,
+    expiresAtEpochMs: now + ttlMs,
   };
-  await getGithubEventsStateStore(env).put(RUN_LOCK_KEY, JSON.stringify(payload), {
+  await store.put(RUN_LOCK_KEY, JSON.stringify(payload), {
     expirationTtl: ttlSeconds,
   });
   const confirmed = await readDiscoveryRunLock(env);
-  return Boolean(confirmed && confirmed.token === token && confirmed.expiresAtEpochMs > Date.now());
+  if (confirmed && confirmed.token === token && confirmed.expiresAtEpochMs > Date.now()) {
+    activeRunLockByStore.set(store, confirmed);
+    return true;
+  }
+  activeRunLockByStore.delete(store);
+  return false;
 }
 
 async function releaseDiscoveryRunLock(env: GithubEventsEnv, token: string): Promise<void> {
+  const store = getGithubEventsStateStore(env);
+  activeRunLockByStore.delete(store);
   const current = await readDiscoveryRunLock(env);
   if (!current || current.token !== token) {
     return;
   }
-  await getGithubEventsStateStore(env).delete(RUN_LOCK_KEY);
+  await store.delete(RUN_LOCK_KEY);
+}
+
+async function recordDiscoveryStatsBatch(
+  db: D1Database,
+  counts: ReadonlyMap<string, number>,
+  now = Date.now()
+): Promise<void> {
+  const entries = [...counts.entries()].filter(([, queued]) => queued > 0);
+  if (entries.length === 0) {
+    return;
+  }
+
+  if (typeof db.batch === 'function') {
+    const day = new Date(now).toISOString().slice(0, 10);
+    const statements = entries.map(([source, queued]) =>
+      db.prepare(`
+        INSERT INTO discovery_daily_stats (day, source, queued, completed, indexed, failed)
+        VALUES (?, ?, ?, 0, 0, 0)
+        ON CONFLICT(day, source) DO UPDATE SET
+          queued = queued + excluded.queued,
+          completed = completed + excluded.completed,
+          indexed = indexed + excluded.indexed,
+          failed = failed + excluded.failed
+      `).bind(day, source, queued)
+    );
+    await db.batch(statements);
+    return;
+  }
+
+  for (const [source, queued] of entries) {
+    await recordDiscoveryStats(db, source, { queued }, now);
+  }
 }
 
 export default {
@@ -2320,7 +2425,7 @@ export default {
       try {
         await releaseDiscoveryAllowance(env.DB, reserved - [...counts.values()].reduce((sum, count) => sum + count, 0), startedAt);
         if (dedupe) await persistRepoQueueDedupeState(baseEnv, dedupe, Date.now());
-        for (const [source, queued] of counts) await recordDiscoveryStats(env.DB, source, { queued });
+        await recordDiscoveryStatsBatch(env.DB, counts);
         if (statesChanged) await env.KV.put('discovery:channels:v2', JSON.stringify(channelStates));
       } finally {
         await releaseDiscoveryRunLock(baseEnv, lockToken);

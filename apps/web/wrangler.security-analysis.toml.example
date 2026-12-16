@@ -19,7 +19,7 @@ enabled = true
 head_sampling_rate = 1
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["30 * * * *"]
 
 [[queues.consumers]]
 queue = "skillscat-security-analysis"
@@ -65,7 +65,7 @@ SECURITY_HEURISTIC_THRESHOLD = "4.5"
 name = "skillscat-security-analysis-production"
 
 [env.production.triggers]
-crons = ["*/15 * * * *"]
+crons = ["30 * * * *"]
 
 [[env.production.queues.consumers]]
 queue = "skillscat-security-analysis"

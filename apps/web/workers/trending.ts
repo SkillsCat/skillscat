@@ -55,7 +55,16 @@ import {
 import {
   buildSkillMetricDate,
 } from '../src/lib/server/skill/metrics';
-import { getGitHubRequestAuthFromEnv, hasGitHubAuthConfigured } from '../src/lib/server/github-client/env';
+import {
+  getGitHubRateLimitKVFromEnv,
+  getGitHubRequestAuthFromEnv,
+  hasGitHubAuthConfigured,
+  withGitHubRateLimitKVOverride,
+} from '../src/lib/server/github-client/env';
+import {
+  createMemoizedDurableObjectKvStore,
+  isDurableObjectKvStore,
+} from '../src/lib/server/state/client';
 
 const MAX_SKILLS_PER_RUN = 500; // Limit per cron run to control costs
 const SKILL_REFRESH_SELECT_COLUMNS = getSkillRefreshSelectColumns();
@@ -75,6 +84,16 @@ const MAX_SECURITY_PREMIUM_TOP_N = 100;
 
 function getTrendingStateStore(env: TrendingEnv): KVNamespace {
   return env.KV;
+}
+
+function withMemoizedGitHubRateLimitEnv(env: TrendingEnv): TrendingEnv {
+  const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
+  return withGitHubRateLimitKVOverride(
+    env,
+    isDurableObjectKvStore(sharedRateLimitKV)
+      ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
+      : sharedRateLimitKV
+  );
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -1065,8 +1084,13 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
   const snapshot = await buildTrendingSnapshot(env.DB, now, licenseRevision);
   const previous = await env.R2.get(TRENDING_SNAPSHOT_KEY);
   const old = previous ? await previous.json<{ data: unknown; licenseRevision?: number }>() : null;
-  if (old?.licenseRevision !== licenseRevision || JSON.stringify(old.data) !== JSON.stringify(snapshot.data)) {
-    await env.R2.put(TRENDING_SNAPSHOT_KEY, JSON.stringify(snapshot), { httpMetadata: { contentType: 'application/json' } });
+  const snapshotDataJson = JSON.stringify(snapshot.data);
+  if (old?.licenseRevision !== licenseRevision || JSON.stringify(old.data) !== snapshotDataJson) {
+    const licenseRevisionField = snapshot.licenseRevision !== undefined
+      ? `,"licenseRevision":${JSON.stringify(snapshot.licenseRevision)}`
+      : '';
+    const snapshotJson = `{"version":${JSON.stringify(snapshot.version)}${licenseRevisionField},"generatedAt":${snapshot.generatedAt},"data":${snapshotDataJson}}`;
+    await env.R2.put(TRENDING_SNAPSHOT_KEY, snapshotJson, { httpMetadata: { contentType: 'application/json' } });
     await invalidateCache('lists:trending:snapshot:v4');
   }
 
@@ -1245,9 +1269,10 @@ function recordMetrics(
 export default {
   async scheduled(
     _controller: ScheduledController,
-    env: TrendingEnv,
+    rawEnv: TrendingEnv,
     _ctx: ExecutionContext
   ): Promise<void> {
+    const env = withMemoizedGitHubRateLimitEnv(rawEnv);
     const startedAt = Date.now();
     console.log('Trending Worker triggered at:', new Date().toISOString());
 
