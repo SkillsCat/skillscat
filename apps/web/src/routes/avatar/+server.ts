@@ -49,6 +49,7 @@ export const GET: RequestHandler = async ({ url, platform }) => {
 
     const headers = new Headers();
     headers.set('Cache-Control', AVATAR_CACHE_CONTROL);
+    headers.set('Cloudflare-CDN-Cache-Control', AVATAR_CACHE_CONTROL);
     headers.set('Content-Type', response.headers.get('Content-Type') || 'image/png');
     headers.set('X-Cache', hit ? 'HIT' : 'MISS');
     headers.set('X-Content-Type-Options', 'nosniff');

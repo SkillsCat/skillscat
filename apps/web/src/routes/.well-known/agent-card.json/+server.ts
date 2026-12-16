@@ -1,4 +1,3 @@
-import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from '$lib/seo/constants';
 
@@ -6,6 +5,7 @@ const AGENT_VERSION = '0.8.1';
 const A2A_PROTOCOL_VERSION = '1.0';
 const A2A_SERVICE_URL = `${SITE_URL}/a2a`;
 const CACHE_CONTROL = 'public, max-age=3600, stale-while-revalidate=86400';
+const CDN_CACHE_CONTROL = 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400';
 
 const AGENT_CARD = {
   name: SITE_NAME,
@@ -62,22 +62,23 @@ const AGENT_CARD = {
   ],
 } as const;
 
+const SERIALIZED_AGENT_CARD = JSON.stringify(AGENT_CARD);
+
 const RESPONSE_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Cache-Control': CACHE_CONTROL,
+  'Cloudflare-CDN-Cache-Control': CDN_CACHE_CONTROL,
+  'Content-Type': 'application/json',
   'X-Cache': 'STATIC',
   'X-Robots-Tag': 'noindex, follow, noarchive',
 };
 
-export const GET: RequestHandler = async () => json(AGENT_CARD, {
+export const GET: RequestHandler = async () => new Response(SERIALIZED_AGENT_CARD, {
   status: 200,
   headers: RESPONSE_HEADERS,
 });
 
 export const HEAD: RequestHandler = async () => new Response(null, {
   status: 200,
-  headers: {
-    ...RESPONSE_HEADERS,
-    'Content-Type': 'application/json',
-  },
+  headers: RESPONSE_HEADERS,
 });

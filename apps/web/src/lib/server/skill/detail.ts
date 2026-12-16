@@ -454,7 +454,9 @@ export async function resolveSkillDetail(
   }
 
   return {
-    data: includeRecommendSkills ? { ...data, recommendSkills: await filterQualityEligibleSkills(db, data.recommendSkills, waitUntil) } : data,
+    data: includeRecommendSkills && cacheStatus !== 'HIT'
+      ? { ...data, recommendSkills: await filterQualityEligibleSkills(db, data.recommendSkills, waitUntil) }
+      : data,
     cacheControl: `public, max-age=${PUBLIC_CACHE_TTL_SECONDS}, stale-while-revalidate=600`,
     cacheStatus,
     status: 200,

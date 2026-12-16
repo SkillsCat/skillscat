@@ -23,6 +23,10 @@ const CODE_BLOCK_PATTERN = /<pre><code class="language-([^"]*)"[^>]*>([\s\S]*?)<
 
 const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark' } as const;
 
+export const MAX_HIGHLIGHT_BLOCK_CHARS = 16_384;
+export const MAX_HIGHLIGHT_TOTAL_CHARS = 48_000;
+export const MAX_HIGHLIGHT_BLOCKS = 25;
+
 let highlighterPromise: Promise<HighlighterCore> | null = null;
 const loadedLanguages = new Set<string>();
 const pendingLanguageLoads = new Map<string, Promise<void>>();
@@ -107,15 +111,33 @@ export async function highlightReadmeHtml(html: string): Promise<string> {
   }
 
   const blocks: CodeBlockMatch[] = [];
+  let totalHighlightedChars = 0;
   CODE_BLOCK_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = CODE_BLOCK_PATTERN.exec(html)) !== null) {
+    if (blocks.length >= MAX_HIGHLIGHT_BLOCKS) {
+      break;
+    }
+    const rawEscaped = match[2];
+    // Even if every character were escaped as `&quot;` (6 chars), anything
+    // beyond 6x MAX_HIGHLIGHT_BLOCK_CHARS cannot unescape within the block cap.
+    if (rawEscaped.length > MAX_HIGHLIGHT_BLOCK_CHARS * 6) {
+      continue;
+    }
+    const code = unescapeCodeContent(rawEscaped);
+    if (code.length > MAX_HIGHLIGHT_BLOCK_CHARS) {
+      continue;
+    }
+    if (totalHighlightedChars + code.length > MAX_HIGHLIGHT_TOTAL_CHARS) {
+      continue;
+    }
+    totalHighlightedChars += code.length;
     blocks.push({
       start: match.index,
       end: match.index + match[0].length,
       original: match[0],
       language: normalizeShikiLanguage(match[1]),
-      code: unescapeCodeContent(match[2]),
+      code,
     });
   }
 

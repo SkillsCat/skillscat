@@ -157,14 +157,17 @@ function createSafeMarkdownRenderer() {
   return renderer;
 }
 
+const SAFE_MARKDOWN_RENDERER = createSafeMarkdownRenderer();
+const SAFE_MARKED_OPTIONS = {
+  renderer: SAFE_MARKDOWN_RENDERER,
+  gfm: true,
+  breaks: true,
+  async: false,
+} as const;
+
 export function renderReadmeMarkdown(markdown: string | null | undefined): string {
   if (!markdown) return '';
   const stripped = stripFrontmatter(markdown);
-  const rendered = marked.parse(stripped, {
-    renderer: createSafeMarkdownRenderer(),
-    gfm: true,
-    breaks: true,
-    async: false,
-  }) as string;
+  const rendered = marked.parse(stripped, SAFE_MARKED_OPTIONS) as string;
   return sanitizeRenderedHtml(rendered);
 }

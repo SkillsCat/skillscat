@@ -1,7 +1,6 @@
 import { discoveryCdnCacheControl, getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { stripSeoLocale, isLocalizedPublicPath, isCatalanEditorialPath, getPathLocale, localizeHref } from '$lib/seo/locale-path';
-import { createAuth, linkAuthorToUser, type AuthEnv } from '$lib/server/auth';
-import { svelteKitHandler } from 'better-auth/svelte-kit';
+import type { AuthEnv } from '$lib/server/auth';
 import { building, version } from '$app/environment';
 import type { Handle, ResolveOptions } from '@sveltejs/kit';
 import { getXRobotsTagForPath, runRequestSecurity } from '$lib/server/security/request';
@@ -54,8 +53,82 @@ const PUBLIC_HTML_VARY = 'Cookie, Host, Accept';
 const OPENCLAW_HOME_CACHE_KEY = 'ua:openclaw:home:v1';
 const OPENCLAW_HOME_CACHE_TTL_SECONDS = 3600;
 const OPENCLAW_SKILL_CACHE_TTL_SECONDS = 300;
+const NEGOTIATED_MARKDOWN_CACHE_TTL_SECONDS = 60;
 const LEGACY_OPENCLAW_API_PREFIX = '/api/v1';
 const OPENCLAW_API_PREFIX = '/openclaw/api/v1';
+const BENIGN_MARKETING_QUERY_PARAMS = new Set(['ref', 'fbclid', 'gclid']);
+const DISCOVERY_ROUTE_IDS = new Set([
+  '/',
+  '/trending',
+  '/recent',
+  '/top',
+  '/categories',
+  '/category/[slug]',
+  '/search',
+  '/skills/[owner]/[...name]',
+]);
+
+type AuthModule = typeof import('$lib/server/auth');
+type BetterAuthSvelteKitModule = typeof import('better-auth/svelte-kit');
+
+let authModulesPromise: Promise<[AuthModule, BetterAuthSvelteKitModule]> | null = null;
+
+function loadAuthModules(): Promise<[AuthModule, BetterAuthSvelteKitModule]> {
+  if (!authModulesPromise) {
+    authModulesPromise = Promise.all([
+      import('$lib/server/auth'),
+      import('better-auth/svelte-kit'),
+    ]).catch((error: unknown) => {
+      authModulesPromise = null;
+      throw error;
+    });
+  }
+  return authModulesPromise;
+}
+
+export function isStatelessPublicAssetOrDocEndpoint(
+  pathname: string,
+  routeId?: string | null
+): boolean {
+  return (
+    pathname === '/avatar'
+    || pathname === '/og'
+    || pathname === '/llm.txt'
+    || pathname === '/llms.txt'
+    || pathname === '/openapi.json'
+    || pathname === '/.well-known/agent-card.json'
+    || pathname === '/.well-known/api-catalog'
+    || pathname === '/.well-known/clawhub.json'
+    || pathname === '/.well-known/clawdhub.json'
+    || pathname === '/sitemap.xml'
+    || pathname.startsWith('/sitemaps/')
+    || routeId === '/[key].txt'
+  );
+}
+
+function isLocaleAgnosticMachineOrAssetPath(
+  pathname: string,
+  routeId?: string | null
+): boolean {
+  return (
+    isStatelessPublicAssetOrDocEndpoint(pathname, routeId)
+    || pathname.startsWith('/api/')
+    || pathname.startsWith('/registry/')
+    || pathname === '/mcp'
+    || pathname === '/a2a'
+  );
+}
+
+function hasFunctionalQueryParams(url: URL): boolean {
+  if (!url.search || url.search === '?') return false;
+  for (const key of url.searchParams.keys()) {
+    const lower = key.toLowerCase();
+    if (!lower.startsWith('utm_') && !BENIGN_MARKETING_QUERY_PARAMS.has(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
 type RuntimeEnv = AuthEnv & {
   R2?: R2Bucket;
   CACHE_VERSION?: string;
@@ -93,10 +166,46 @@ function cloneResponseWithoutHeader(response: Response, key: string): Response {
   });
 }
 
-function cloneResponseWithStatus(response: Response, status: number): Response {
+function applyResponseSecurityHeaders(pathname: string, response: Response): Response {
+  const statusOverride = response.headers.get(STATUS_OVERRIDE_HEADER);
+  const needsApiCacheControl = pathname.startsWith('/api/') && !response.headers.has('Cache-Control');
+  const robotsTag = getXRobotsTagForPath(pathname);
+  const needsRobotsTag = Boolean(robotsTag && response.headers.get('X-Robots-Tag') !== robotsTag);
+
+  if (!statusOverride && !needsApiCacheControl && !needsRobotsTag) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  let nextStatus = response.status;
+  let nextStatusText = response.statusText;
+
+  if (statusOverride) {
+    headers.delete(STATUS_OVERRIDE_HEADER);
+    const parsedStatus = Number.parseInt(statusOverride, 10);
+    if (
+      Number.isInteger(parsedStatus) &&
+      parsedStatus >= 400 &&
+      parsedStatus <= 599 &&
+      parsedStatus !== response.status
+    ) {
+      nextStatus = parsedStatus;
+      nextStatusText = '';
+    }
+  }
+
+  if (needsApiCacheControl) {
+    headers.set('Cache-Control', 'no-store');
+  }
+
+  if (robotsTag) {
+    headers.set('X-Robots-Tag', robotsTag);
+  }
+
   return new Response(response.body, {
-    status,
-    headers: new Headers(response.headers),
+    status: nextStatus,
+    statusText: nextStatusText,
+    headers,
   });
 }
 
@@ -105,14 +214,25 @@ function cloneResponseWithHeaders(
   updates: Record<string, string | null>
 ): Response {
   const headers = new Headers(response.headers);
+  let mutated = false;
 
   for (const [key, value] of Object.entries(updates)) {
     if (value === null) {
-      headers.delete(key);
+      if (headers.has(key)) {
+        headers.delete(key);
+        mutated = true;
+      }
       continue;
     }
 
-    headers.set(key, value);
+    if (headers.get(key) !== value) {
+      headers.set(key, value);
+      mutated = true;
+    }
+  }
+
+  if (!mutated) {
+    return response;
   }
 
   return new Response(response.body, {
@@ -120,35 +240,6 @@ function cloneResponseWithHeaders(
     statusText: response.statusText,
     headers,
   });
-}
-
-function applyResponseSecurityHeaders(pathname: string, response: Response): Response {
-  let secured = response;
-
-  const statusOverride = secured.headers.get(STATUS_OVERRIDE_HEADER);
-  if (statusOverride) {
-    secured = cloneResponseWithoutHeader(secured, STATUS_OVERRIDE_HEADER);
-    const parsedStatus = Number.parseInt(statusOverride, 10);
-    if (
-      Number.isInteger(parsedStatus) &&
-      parsedStatus >= 400 &&
-      parsedStatus <= 599 &&
-      parsedStatus !== secured.status
-    ) {
-      secured = cloneResponseWithStatus(secured, parsedStatus);
-    }
-  }
-
-  if (pathname.startsWith('/api/') && !secured.headers.has('Cache-Control')) {
-    secured = cloneResponseWithHeader(secured, 'Cache-Control', 'no-store');
-  }
-
-  const robotsTag = getXRobotsTagForPath(pathname);
-  if (robotsTag) {
-    secured = cloneResponseWithHeader(secured, 'X-Robots-Tag', robotsTag);
-  }
-
-  return secured;
 }
 
 function isHomeRouteRequest(event: Parameters<Handle>[0]['event']): boolean {
@@ -315,6 +406,17 @@ function estimateMarkdownTokens(markdown: string): number {
   return Math.ceil(markdown.trim().length / 4);
 }
 
+function hasVaryValue(varyHeader: string | null, value: string): boolean {
+  if (!varyHeader) return false;
+  const target = value.toLowerCase();
+  return varyHeader
+    .split(',')
+    .some((part) => {
+      const trimmed = part.trim().toLowerCase();
+      return trimmed === '*' || trimmed === target;
+    });
+}
+
 function appendVary(headers: Headers, value: string): void {
   const values = (headers.get('Vary') || '').split(',').map((item) => item.trim()).filter(Boolean);
   if (values.includes('*')) {
@@ -328,14 +430,15 @@ function appendVary(headers: Headers, value: string): void {
 
 export async function withMarkdownNegotiation(
   request: Request,
-  response: Response
+  response: Response,
+  options?: { waitUntil?: (promise: Promise<unknown>) => void }
 ): Promise<Response> {
   if (!isHtmlResponse(response) || (request.method !== 'GET' && request.method !== 'HEAD')) {
     return response;
   }
 
   const markdownRequested = acceptsMarkdown(request);
-  if (!markdownRequested && response.headers.get('Vary') === PUBLIC_HTML_VARY) return response;
+  if (!markdownRequested && hasVaryValue(response.headers.get('Vary'), 'Accept')) return response;
   const headers = new Headers(response.headers);
   appendVary(headers, 'Accept');
 
@@ -347,7 +450,33 @@ export async function withMarkdownNegotiation(
     });
   }
 
-  const markdown = htmlToMarkdown(await response.text());
+  const canCacheNegotiatedMarkdown = request.method === 'GET'
+    && response.body !== null
+    && !request.headers.has('cookie')
+    && !request.headers.has('authorization')
+    && response.ok
+    && !response.headers.has('set-cookie')
+    && isPublicHtmlCdnCacheable(response);
+
+  let markdown: string;
+  if (canCacheNegotiatedMarkdown) {
+    const url = new URL(request.url);
+    const mdCacheKey = `md:negotiated:v1:${url.pathname}:${url.search}`;
+    const cachedMarkdown = await peekCachedText(mdCacheKey, { allowLegacyFallback: false });
+    if (cachedMarkdown !== null) {
+      void response.body?.cancel().catch(() => undefined);
+      markdown = cachedMarkdown;
+    } else {
+      markdown = htmlToMarkdown(await response.text());
+      void putCachedText(mdCacheKey, markdown, NEGOTIATED_MARKDOWN_CACHE_TTL_SECONDS, {
+        waitUntil: options?.waitUntil,
+        contentType: 'text/markdown; charset=utf-8',
+      });
+    }
+  } else {
+    markdown = htmlToMarkdown(await response.text());
+  }
+
   headers.set('Content-Type', 'text/markdown; charset=utf-8');
   // The CDN policy applies to the HTML representation only. Markdown is an
   // explicit content-negotiated response and must execute this negotiation
@@ -426,7 +555,16 @@ function publicHtmlCacheHitHeaders(cached: Response, startedAt: number, status: 
   return headers;
 }
 
-const STATIC_PUBLIC_PAGES = new Set(['/docs', '/docs/cli', '/docs/openclaw', '/privacy', '/terms', '/ca/catala', '/ca/blog']);
+const STATIC_PUBLIC_PAGES = new Set([
+  '/docs',
+  '/docs/cli',
+  '/docs/openclaw',
+  '/privacy',
+  '/terms',
+  '/ca/catala',
+  '/ca/blog',
+  '/ca/blog/[slug]',
+]);
 
 // Called inside Better Auth's resolve callback, after session resolution.
 // Only store the anonymous document; per-request auth headers are applied outside.
@@ -445,7 +583,7 @@ async function resolveStaticPublicHtml(
       [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store',
     });
   }
-  if (event.request.method !== 'GET' || event.isDataRequest || event.url.search) return render();
+  if (event.request.method !== 'GET' || event.isDataRequest || hasFunctionalQueryParams(event.url)) return render();
 
   const key = `page:static:html:v1:${event.url.pathname}:${event.locals.locale}:${event.locals.localeSource}`;
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
@@ -874,6 +1012,8 @@ async function maybeRespondWithOpenClawSkillMarkdown(
 
 const baseHandle: Handle = async ({ event, resolve }) => {
   const pathname = event.url.pathname;
+  const routeId = event.route?.id ?? null;
+  const statelessPublicEndpoint = isStatelessPublicAssetOrDocEndpoint(pathname, routeId);
   const shouldForceDefaultLocale = shouldForceDefaultLocaleForPublicPage(
     pathname,
     event.request.method
@@ -885,6 +1025,17 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     // routes; explicit SEO prefixes always take precedence over preferences.
     event.locals.locale = cookieLocale === 'ja' || cookieLocale === 'ko' ? cookieLocale : pathLocale;
     event.locals.localeSource = 'path';
+  } else if (statelessPublicEndpoint) {
+    event.locals.locale = 'en';
+    event.locals.localeSource = 'default';
+  } else if (isLocaleAgnosticMachineOrAssetPath(pathname, routeId)) {
+    const resolved = resolveRequestLocale({
+      cookieLocale: shouldForceDefaultLocale ? null : event.cookies.get(LOCALE_COOKIE_NAME),
+      acceptLanguage: null,
+      preferDefaultLocale: true,
+    });
+    event.locals.locale = resolved.locale;
+    event.locals.localeSource = resolved.source;
   } else {
     const resolved = resolveRequestLocale({
       cookieLocale: shouldForceDefaultLocale ? null : event.cookies.get(LOCALE_COOKIE_NAME),
@@ -978,6 +1129,7 @@ const baseHandle: Handle = async ({ event, resolve }) => {
   if (
     building
     || !env?.DB
+    || statelessPublicEndpoint
     || shouldSkipAuthForHome
     || shouldSkipAuthForSharedSkill
     || shouldSkipAuthForPublicDiscovery
@@ -1002,6 +1154,8 @@ const baseHandle: Handle = async ({ event, resolve }) => {
 
     return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse);
   }
+
+  const [{ createAuth, linkAuthorToUser }, { svelteKitHandler }] = await loadAuthModules();
 
   // Prefer the configured app URL (e.g. a dev proxy domain) over the request
   // origin so OAuth redirects never point at localhost.
@@ -1168,7 +1322,8 @@ function getSessionCookieMutation(response: Response): 'set' | 'delete' | null {
 }
 
 export function withAuthHintCookie(request: Request, pathname: string, response: Response): Response {
-  const hasSessionCookie = SESSION_REQUEST_COOKIE_PATTERN.test(request.headers.get('cookie') ?? '');
+  const rawCookie = request.headers.get('cookie') ?? '';
+  const hasSessionCookie = SESSION_REQUEST_COOKIE_PATTERN.test(rawCookie);
   const sessionCookieMutation = getSessionCookieMutation(response);
   const isAuthRoute = pathname.startsWith('/api/auth');
 
@@ -1196,8 +1351,11 @@ export function withAuthHintCookie(request: Request, pathname: string, response:
     return response;
   }
 
+  const hasOnlyLocaleCookieWithoutAuthHint = Boolean(rawCookie)
+    && !rawCookie.includes(`${AUTH_HINT_COOKIE_NAME}=`)
+    && /^sc_locale=(?:en|ca|zh-CN|ja|ko)$/.test(rawCookie.trim());
   if (!sessionCookieMutation && !hasSessionCookie && (isPublicHtmlCdnCacheable(response)
-    || (!request.headers.has('cookie') && response.headers.has('X-Cache')))) {
+    || (response.headers.has('X-Cache') && (!rawCookie || hasOnlyLocaleCookieWithoutAuthHint)))) {
     // An anonymous cached page has no auth hint to update.
     return response;
   }
@@ -1229,6 +1387,7 @@ export function withWorkersCacheSafety(response: Response): Response {
 }
 
 export const handle: Handle = async (input) => {
+  const waitUntil = input.event.platform?.context?.waitUntil?.bind(input.event.platform.context);
   const response = withWorkersCacheSafety(
     withHomeAgentDiscoveryLinks(
       input.event.request,
@@ -1239,15 +1398,26 @@ export const handle: Handle = async (input) => {
           input.event.request,
           input.event.url.pathname,
           await baseHandle(input)
-        )
+        ),
+        { waitUntil }
       )
     )
   );
-  const discoveryRoutes = ['/', '/trending', '/recent', '/top', '/categories', '/category/[slug]', '/search', '/skills/[owner]/[...name]'];
-  const result = discoveryRoutes.includes(input.event.route?.id ?? '') && !response.headers.get('Cache-Control')?.includes('no-store')
-    ? cloneResponseWithHeaders(response, { 'Cache-Control': 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' })
-    : response;
-  return isHtmlResponse(result)
-    ? cloneResponseWithHeader(result, 'Content-Language', input.event.locals.htmlLang)
-    : result;
+  const needsDiscoveryNoStore = DISCOVERY_ROUTE_IDS.has(input.event.route?.id ?? '')
+    && !response.headers.get('Cache-Control')?.includes('no-store');
+  const needsContentLanguage = isHtmlResponse(response)
+    && response.headers.get('Content-Language') !== input.event.locals.htmlLang;
+
+  if (!needsDiscoveryNoStore && !needsContentLanguage) {
+    return response;
+  }
+
+  return cloneResponseWithHeaders(response, {
+    ...(needsDiscoveryNoStore
+      ? { 'Cache-Control': 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' }
+      : {}),
+    ...(needsContentLanguage
+      ? { 'Content-Language': input.event.locals.htmlLang }
+      : {}),
+  });
 };

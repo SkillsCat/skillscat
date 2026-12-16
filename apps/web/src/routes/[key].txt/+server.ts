@@ -8,23 +8,25 @@ function getIndexNowKey(platformKey: string | undefined): string {
   return (env.INDEXNOW_KEY || platformKey || '').trim();
 }
 
-export const GET: RequestHandler = async ({ params, platform }) => {
+export const GET: RequestHandler = async ({ params, platform, request }) => {
   const configuredKey = getIndexNowKey(platform?.env?.INDEXNOW_KEY);
   const requestedKey = String(params.key || '').trim();
 
   if (!configuredKey || !requestedKey || requestedKey !== configuredKey) {
-    return new Response('Not Found', {
+    return new Response(request?.method === 'HEAD' ? null : 'Not Found', {
       status: 404,
       headers: {
         'Cache-Control': 'no-store',
+        'Cloudflare-CDN-Cache-Control': 'no-store',
         'X-Robots-Tag': INDEXNOW_ROBOTS,
       },
     });
   }
 
-  return new Response(configuredKey, {
+  return new Response(request?.method === 'HEAD' ? null : configuredKey, {
     headers: {
       'Cache-Control': INDEXNOW_CACHE_CONTROL,
+      'Cloudflare-CDN-Cache-Control': INDEXNOW_CACHE_CONTROL,
       'Content-Type': 'text/plain; charset=utf-8',
       'X-Robots-Tag': INDEXNOW_ROBOTS,
     },

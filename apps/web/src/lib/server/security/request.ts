@@ -8,7 +8,7 @@ import {
   type AdaptiveRateLimitOptions,
   type RateLimitConfig,
 } from '$lib/server/security/ratelimit';
-import { validateApiToken } from '$lib/server/auth/api';
+import { clearRequestApiTokenHandoff, validateApiToken } from '$lib/server/auth/api';
 
 const PRIVATE_READ_LIMIT: RateLimitConfig = {
   limit: 300,
@@ -289,7 +289,7 @@ async function resolveRateLimitClientKey(
     return `ip:${getRateLimitKey(request)}`;
   }
 
-  const tokenInfo = await validateApiToken(token, db, { updateLastUsedAt: false });
+  const tokenInfo = await validateApiToken(token, db, { updateLastUsedAt: false, request });
   if (!tokenInfo) {
     return `ip:${getRateLimitKey(request)}`;
   }
@@ -425,6 +425,7 @@ export async function runRequestSecurity(event: RequestEvent): Promise<Response 
     : await checkRateLimit(kv!, key, config, adaptiveOptions);
 
   if (!result.allowed) {
+    clearRequestApiTokenHandoff(platform?.env?.DB, getBearerToken(request));
     return securityJsonResponse(
       429,
       { error: 'Rate limit exceeded. Please try again later.' },

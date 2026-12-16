@@ -102,7 +102,7 @@ export async function getPublicReadmeHtml(options: {
     source = options.loadMarkdown();
     markdown = await source.catch(() => null);
   }
-  const readableHtml = markdown && (options.onReadable || markdown.length <= 16_384)
+  const readableHtml = markdown && markdown.length <= 32_768 && (options.onReadable || markdown.length <= 16_384)
     ? renderReadmeMarkdown(markdown)
     : undefined;
   if (readableHtml !== undefined) {
@@ -116,6 +116,9 @@ export async function getPublicReadmeHtml(options: {
     } catch { /* Fall back to the source, never to an empty document. */ }
   }
   const plain = readableHtml ?? renderReadmeMarkdown(await (source ?? options.loadMarkdown()));
+  if (readableHtml === undefined && plain) {
+    options.onReadable?.(plain);
+  }
   if (!plain || !plain.includes('<pre><code')) return { html: plain, highlighted: true };
 
   const render = async () => {

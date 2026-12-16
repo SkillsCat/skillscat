@@ -3,6 +3,7 @@ import type { SkillFile } from '$lib/server/skill/files';
 import { buildSkillSlug, normalizeSkillSlug, parseSkillSlug } from '$lib/skill-path';
 
 const CLAWHUB_SLUG_SEPARATOR = '~';
+const TEXT_ENCODER = new TextEncoder();
 
 function safeDecodeURIComponent(value: string): string {
   try {
@@ -67,7 +68,7 @@ export async function buildClawHubCompatFingerprint(files: SkillFile[]): Promise
   const hashed = await Promise.all(
     files.map(async (file) => ({
       path: file.path,
-      sha256: await sha256Hex(new TextEncoder().encode(file.content)),
+      sha256: await sha256Hex(TEXT_ENCODER.encode(file.content)),
     }))
   );
 
@@ -77,7 +78,7 @@ export async function buildClawHubCompatFingerprint(files: SkillFile[]): Promise
     .map((file) => `${file.path}:${file.sha256}`)
     .join('\n');
 
-  return sha256Hex(new TextEncoder().encode(payload));
+  return sha256Hex(TEXT_ENCODER.encode(payload));
 }
 
 function getZipTimestamp(modifiedAt: Date | number | undefined): Date {
@@ -103,7 +104,7 @@ export function createStoredZip(
   const normalizedEntries = files
     .map((file) => ({
       path: file.path.replace(/^\/+/, ''),
-      content: new TextEncoder().encode(file.content),
+      content: TEXT_ENCODER.encode(file.content),
     }))
     .filter((file) => Boolean(file.path) && !file.path.includes('..') && !file.path.includes('\\'));
 
@@ -124,7 +125,7 @@ export function createStoredZip(
   let offset = 0;
 
   for (const entry of normalizedEntries) {
-    const fileNameBytes = new TextEncoder().encode(entry.path);
+    const fileNameBytes = TEXT_ENCODER.encode(entry.path);
     const crc = crc32(entry.content);
 
     const localHeader = new Uint8Array(30 + fileNameBytes.length);

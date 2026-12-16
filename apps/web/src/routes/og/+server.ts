@@ -19,6 +19,9 @@ const DEFAULT_SUBTITLE = SITE_OG_DEFAULT_SUBTITLE;
 const DEFAULT_TAG = 'skills.cat';
 const VERSIONED_CACHE_CONTROL = 'public, max-age=31536000, s-maxage=31536000, immutable';
 const DEFAULT_CACHE_CONTROL = 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800';
+const SKILL_OG_CDN_CACHE_CONTROL = 'public, s-maxage=60, stale-while-revalidate=300';
+const VALID_OG_TYPES = new Set(['skill', 'user', 'org', 'category', 'page']);
+const VALID_OG_VERSION_PATTERN = /^[a-zA-Z0-9._:-]{1,64}$/;
 const VERSIONED_CACHE_TTL_SECONDS = 31536000;
 const DEFAULT_CACHE_TTL_SECONDS = 86400;
 const PUBLIC_FONT_ASSET_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -244,6 +247,7 @@ function buildOgCacheKey(type: string, slug: string, version: string): string {
 
 // --- Resource caching ---
 let fontBuffers: Uint8Array[] | null = null;
+let fontLoadPromise: Promise<Uint8Array[]> | null = null;
 let logoDataUri: string | null = null;
 const LOGO_CANDIDATE_PATHS = ['/favicon-128x128.png', '/favicon-256x256.png'] as const;
 
@@ -256,31 +260,37 @@ const FONT_CSS_SOURCES = [
 
 async function loadFonts(waitUntil?: WaitUntilFn): Promise<Uint8Array[]> {
   if (fontBuffers) return fontBuffers;
-  const buffers: Uint8Array[] = [];
-  for (const cssUrl of FONT_CSS_SOURCES) {
-    const { data: css } = await fetchPublicTextAsset({
-      url: cssUrl,
-      cacheKeyPrefix: `asset:og:font-css:${fnv1aHex(cssUrl)}`,
-      ttlSeconds: PUBLIC_FONT_ASSET_TTL_SECONDS,
-      waitUntil,
-      headers: {
-        'User-Agent': GOOGLE_TTF_USER_AGENT,
-      },
-    });
-    const fontUrls = Array.from(css.matchAll(/url\(([^)]+)\)/g), (match) => match[1]);
-    if (fontUrls.length === 0) throw new Error('Failed to extract font URL');
-    for (const fontUrl of fontUrls) {
-      const { data } = await fetchPublicBinaryAsset({
-        url: fontUrl,
-        cacheKeyPrefix: 'asset:og:font-file',
+  if (fontLoadPromise) return fontLoadPromise;
+  fontLoadPromise = (async () => {
+    const buffers: Uint8Array[] = [];
+    for (const cssUrl of FONT_CSS_SOURCES) {
+      const { data: css } = await fetchPublicTextAsset({
+        url: cssUrl,
+        cacheKeyPrefix: `asset:og:font-css:${fnv1aHex(cssUrl)}`,
         ttlSeconds: PUBLIC_FONT_ASSET_TTL_SECONDS,
         waitUntil,
+        headers: {
+          'User-Agent': GOOGLE_TTF_USER_AGENT,
+        },
       });
-      buffers.push(data);
+      const fontUrls = Array.from(css.matchAll(/url\(([^)]+)\)/g), (match) => match[1]);
+      if (fontUrls.length === 0) throw new Error('Failed to extract font URL');
+      for (const fontUrl of fontUrls) {
+        const { data } = await fetchPublicBinaryAsset({
+          url: fontUrl,
+          cacheKeyPrefix: 'asset:og:font-file',
+          ttlSeconds: PUBLIC_FONT_ASSET_TTL_SECONDS,
+          waitUntil,
+        });
+        buffers.push(data);
+      }
     }
-  }
-  fontBuffers = buffers;
-  return fontBuffers;
+    fontBuffers = buffers;
+    return buffers;
+  })().finally(() => {
+    fontLoadPromise = null;
+  });
+  return fontLoadPromise;
 }
 
 async function fetchImageDataUri(url: string, waitUntil?: WaitUntilFn): Promise<string | null> {
@@ -319,28 +329,59 @@ async function getLogoDataUri(origin: string, waitUntil?: WaitUntilFn): Promise<
 }
 
 export const GET: RequestHandler = async ({ url, platform, request }) => {
-  const requestedType = url.searchParams.get('type') || '';
-  const requestedSlug = url.searchParams.get('slug') || '';
-  const requestedVersion = url.searchParams.get('v')?.trim() || '';
-  let currentVisibility: string | null = null;
-  let visibilityCheckFailed = false;
-  if (requestedType === 'skill' && requestedSlug && platform?.env?.DB) {
-    try {
-      currentVisibility = await getCurrentSkillVisibility(platform.env.DB, requestedSlug);
-    } catch {
-      // Never fail a social preview because D1 is temporarily unavailable.
-      // A generic image is safer than accidentally exposing a private skill.
-      visibilityCheckFailed = true;
+  const requestedType = url.searchParams.get('type')?.trim() || '';
+  const requestedSlug = url.searchParams.get('slug')?.trim() || '';
+  const rawVersion = url.searchParams.get('v')?.trim() || '';
+  const requestedVersion = VALID_OG_VERSION_PATTERN.test(rawVersion) ? rawVersion : '';
+
+  let type = requestedType;
+  let slug = requestedSlug;
+  let version = requestedVersion;
+
+  if (!VALID_OG_TYPES.has(requestedType)) {
+    type = 'page';
+    slug = 'home';
+    version = OG_IMAGE_VERSION;
+  } else if (requestedType === 'page') {
+    if (requestedSlug !== 'default' && !Object.prototype.hasOwnProperty.call(STATIC_PAGES, requestedSlug)) {
+      slug = '404';
+      version = OG_IMAGE_VERSION;
     }
+  } else if (requestedType === 'category') {
+    if (!requestedSlug || !getCategoryBySlug(requestedSlug)) {
+      type = 'page';
+      slug = '404';
+      version = OG_IMAGE_VERSION;
+    }
+  } else if (requestedType === 'skill') {
+    let currentVisibility: string | null = null;
+    let visibilityCheckFailed = false;
+    if (requestedSlug && platform?.env?.DB) {
+      try {
+        currentVisibility = await getCurrentSkillVisibility(platform.env.DB, requestedSlug);
+      } catch {
+        // Never fail a social preview because D1 is temporarily unavailable.
+        // A generic image is safer than accidentally exposing a private skill.
+        visibilityCheckFailed = true;
+      }
+    }
+    const useGenericSkillImage = !requestedSlug
+      || visibilityCheckFailed
+      || (currentVisibility !== 'public' && currentVisibility !== 'unlisted');
+    if (useGenericSkillImage) {
+      type = 'page';
+      slug = '404';
+      version = OG_IMAGE_VERSION;
+    }
+  } else if (!requestedSlug) {
+    type = 'page';
+    slug = '404';
+    version = OG_IMAGE_VERSION;
   }
-  const useGenericSkillImage = requestedType === 'skill'
-    && (visibilityCheckFailed
-      || (currentVisibility !== 'public' && currentVisibility !== 'unlisted'));
-  const type = useGenericSkillImage ? 'page' : requestedType;
-  const slug = useGenericSkillImage ? '404' : requestedSlug;
-  const version = useGenericSkillImage ? OG_IMAGE_VERSION : requestedVersion;
+
   const hasVersion = version.length > 0;
   const cacheControl = hasVersion ? VERSIONED_CACHE_CONTROL : DEFAULT_CACHE_CONTROL;
+  const cdnCacheControl = requestedType === 'skill' ? SKILL_OG_CDN_CACHE_CONTROL : cacheControl;
   const cacheTtl = hasVersion ? VERSIONED_CACHE_TTL_SECONDS : DEFAULT_CACHE_TTL_SECONDS;
   const etag = buildOgEtag(type, slug, version);
   const cacheKey = buildOgCacheKey(type, slug, version);
@@ -363,6 +404,7 @@ export const GET: RequestHandler = async ({ url, platform, request }) => {
         'Access-Control-Allow-Origin': '*',
         ETag: etag,
         'Cache-Control': cacheControl,
+        'Cloudflare-CDN-Cache-Control': cdnCacheControl,
         'X-Cache': 'REVALIDATED',
         'X-Content-Type-Options': 'nosniff',
       },
@@ -419,19 +461,18 @@ export const GET: RequestHandler = async ({ url, platform, request }) => {
     }
   );
 
-  const responseBody = Uint8Array.from(pngData);
-
   return new Response(
-    new Blob([responseBody], { type: 'image/png' }),
+    pngData as unknown as BodyInit,
     {
       headers: {
         'Content-Type': 'image/png',
-        'Content-Length': String(responseBody.byteLength),
+        'Content-Length': String(pngData.byteLength),
         'Content-Disposition': 'inline; filename="skills-cat-og.png"',
         'Access-Control-Allow-Origin': '*',
         'Accept-Ranges': 'bytes',
         ETag: etag,
         'Cache-Control': cacheControl,
+        'Cloudflare-CDN-Cache-Control': cdnCacheControl,
         'X-Cache': hit ? 'HIT' : 'MISS',
         'X-Content-Type-Options': 'nosniff',
       },

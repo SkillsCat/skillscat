@@ -53,6 +53,26 @@ export async function getCurrentPublicSkillSlugs(
 
 type WaitUntilFn = (promise: Promise<unknown>) => void;
 
+const VISIBILITY_RECHECK_COOLDOWN_MS = 5_000;
+const MAX_VISIBILITY_COOLDOWN_ENTRIES = 500;
+const visibilityRecheckCooldownByDb = new WeakMap<D1Database, Map<string, number>>();
+
+function pruneCooldownMap(cooldowns: Map<string, number>, now: number): void {
+  if (cooldowns.size <= MAX_VISIBILITY_COOLDOWN_ENTRIES) {
+    return;
+  }
+  for (const [key, expiresAt] of cooldowns) {
+    if (now >= expiresAt) {
+      cooldowns.delete(key);
+    }
+  }
+  while (cooldowns.size > MAX_VISIBILITY_COOLDOWN_ENTRIES) {
+    const oldestKey = cooldowns.keys().next().value;
+    if (oldestKey === undefined) break;
+    cooldowns.delete(oldestKey);
+  }
+}
+
 /**
  * Schedule a best-effort async visibility recheck for cached public skill
  * lists. Cached data is served immediately; this runs off the critical path
@@ -64,29 +84,75 @@ type WaitUntilFn = (promise: Promise<unknown>) => void;
 export function schedulePublicSkillVisibilityRecheck(input: {
   db: D1Database;
   requireQuality?: boolean;
-  entries: Array<{
+  cacheKeys?: string[];
+  skills?: Array<{ id: string }>;
+  entries?: Array<{
     ids: string[];
     invalidate: () => Promise<unknown>;
   }>;
   waitUntil?: WaitUntilFn;
 }): void {
-  const entries = input.entries.filter((entry) => entry.ids.length > 0);
-  if (entries.length === 0) {
+  const resolvedEntries: Array<{
+    ids: string[];
+    invalidate: () => Promise<unknown>;
+  }> = input.entries
+    ? input.entries.filter((entry) => entry.ids.length > 0)
+    : input.skills?.length && input.cacheKeys?.length
+      ? [{
+          ids: input.skills.map((skill) => skill.id).filter(Boolean),
+          invalidate: async () => {
+            const { invalidateCache } = await import('$lib/server/cache');
+            await Promise.all((input.cacheKeys ?? []).map((key) => invalidateCache(key)));
+          },
+        }].filter((entry) => entry.ids.length > 0)
+      : [];
+
+  if (resolvedEntries.length === 0) {
     return;
   }
 
-  const allIds = Array.from(new Set(entries.flatMap((entry) => entry.ids)));
+  const allIds = Array.from(new Set(resolvedEntries.flatMap((entry) => entry.ids)));
+  if (allIds.length === 0) {
+    return;
+  }
+
+  const cooldownBaseKey = input.cacheKeys?.length
+    ? input.cacheKeys.join('|')
+    : resolvedEntries.map((entry) => entry.ids.join(',')).join('|');
+  const cooldownKey = `${Boolean(input.requireQuality)}:${cooldownBaseKey}`;
+  const now = Date.now();
+
+  let cooldowns = visibilityRecheckCooldownByDb.get(input.db);
+  if (!cooldowns) {
+    cooldowns = new Map();
+    visibilityRecheckCooldownByDb.set(input.db, cooldowns);
+  }
+
+  const nextAllowedAt = cooldowns.get(cooldownKey);
+  if (nextAllowedAt !== undefined && now < nextAllowedAt) {
+    return;
+  }
+
+  cooldowns.set(cooldownKey, now + VISIBILITY_RECHECK_COOLDOWN_MS);
+  pruneCooldownMap(cooldowns, now);
+
   const task = (async () => {
     try {
       const currentPublicIds = await getCurrentPublicSkillIds(input.db, allIds, input.requireQuality);
+      let invalidatedAny = false;
       await Promise.all(
-        entries.map(async (entry) => {
+        resolvedEntries.map(async (entry) => {
           if (entry.ids.some((id) => !currentPublicIds.has(id))) {
+            invalidatedAny = true;
             await entry.invalidate();
           }
         })
       );
+      if (invalidatedAny) {
+        cooldowns.delete(cooldownKey);
+      }
     } catch (error) {
+      cooldowns.delete(cooldownKey);
       console.warn('Async public skill visibility recheck failed:', error);
     }
   })();

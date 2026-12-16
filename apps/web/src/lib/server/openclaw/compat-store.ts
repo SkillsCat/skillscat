@@ -1,5 +1,6 @@
 import type { FileNode } from '$lib/types';
 import type { SkillFile } from '$lib/server/skill/files';
+import { getCached, invalidateCache } from '$lib/server/cache';
 import { buildUploadSkillR2Key, buildUploadSkillR2Prefix } from '$lib/skill-path';
 
 export interface OpenClawCompatVersionEntry {
@@ -28,6 +29,7 @@ const OPENCLAW_MANIFEST_PREFIX = 'openclaw/manifests/';
 const OPENCLAW_VERSION_PREFIX = 'openclaw/versions/';
 const OPENCLAW_PUBLISH_LOCK_PREFIX = 'openclaw/publish-locks/';
 const OPENCLAW_PUBLISH_LOCK_TTL_MS = 2 * 60 * 1000;
+const OPENCLAW_MANIFEST_CACHE_TTL_SECONDS = 300;
 
 export interface OpenClawPublishLock {
   key: string;
@@ -41,6 +43,10 @@ function encodeKeySegment(value: string): string {
 
 export function buildOpenClawManifestKey(compatSlug: string): string {
   return `${OPENCLAW_MANIFEST_PREFIX}${encodeKeySegment(compatSlug)}.json`;
+}
+
+export function buildOpenClawManifestCacheKey(compatSlug: string): string {
+  return `openclaw:manifest:v1:${encodeURIComponent(compatSlug)}`;
 }
 
 export function buildOpenClawVersionPrefix(compatSlug: string, version: string): string {
@@ -117,10 +123,19 @@ export async function deleteOpenClawPrefix(r2: R2Bucket, prefix: string): Promis
   if (failed?.status === 'rejected') {
     throw failed.reason;
   }
+  await Promise.all(
+    objects
+      .filter((object) => object.key.startsWith(OPENCLAW_MANIFEST_PREFIX) && object.key.endsWith('.json'))
+      .map((object) => {
+        const rawSlug = object.key.slice(OPENCLAW_MANIFEST_PREFIX.length, -'.json'.length);
+        return invalidateCache(buildOpenClawManifestCacheKey(decodeURIComponent(rawSlug)));
+      })
+  );
 }
 
 export async function deleteOpenClawManifest(r2: R2Bucket, compatSlug: string): Promise<void> {
   await r2.delete(buildOpenClawManifestKey(compatSlug));
+  await invalidateCache(buildOpenClawManifestCacheKey(compatSlug));
 }
 
 export async function deleteOpenClawVersionFiles(
@@ -156,12 +171,10 @@ async function listTextFilesFromPrefix(r2: R2Bucket, prefix: string): Promise<Sk
   return files.filter((file): file is SkillFile => Boolean(file)).sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export async function readOpenClawManifest(
-  r2: R2Bucket | undefined,
+async function loadOpenClawManifestFromR2(
+  r2: R2Bucket,
   compatSlug: string
 ): Promise<OpenClawCompatManifest | null> {
-  if (!r2) return null;
-
   const object = await r2.get(buildOpenClawManifestKey(compatSlug));
   if (!object) return null;
 
@@ -200,6 +213,23 @@ export async function readOpenClawManifest(
   }
 }
 
+export async function readOpenClawManifest(
+  r2: R2Bucket | undefined,
+  compatSlug: string,
+  options?: { waitUntil?: (promise: Promise<unknown>) => void }
+): Promise<OpenClawCompatManifest | null> {
+  if (!r2) return null;
+
+  const { data } = await getCached(
+    buildOpenClawManifestCacheKey(compatSlug),
+    () => loadOpenClawManifestFromR2(r2, compatSlug),
+    OPENCLAW_MANIFEST_CACHE_TTL_SECONDS,
+    { waitUntil: options?.waitUntil, allowLegacyFallback: false }
+  );
+
+  return data;
+}
+
 export async function writeOpenClawManifest(
   r2: R2Bucket,
   manifest: OpenClawCompatManifest
@@ -216,6 +246,7 @@ export async function writeOpenClawManifest(
       contentType: 'application/json; charset=utf-8',
     },
   });
+  await invalidateCache(buildOpenClawManifestCacheKey(manifest.compatSlug));
 }
 
 export function getOpenClawManifestLatestVersion(

@@ -15,6 +15,7 @@ import {
 } from '$lib/skill-path';
 
 const PUBLIC_DOWNLOAD_CACHE_TTL_SECONDS = 3600;
+const TEXT_ENCODER = new TextEncoder();
 
 /**
  * Build possible R2 paths for a skill's SKILL.md file.
@@ -55,7 +56,7 @@ async function buildDownloadArchive(skill: SkillSourceInfo, r2: R2Bucket): Promi
     throw error(404, 'Skill content not available');
   }
 
-  return createZip('SKILL.md', new TextEncoder().encode(skillContent));
+  return createZip('SKILL.md', TEXT_ENCODER.encode(skillContent));
 }
 
 async function recordDownloadFallback(
@@ -151,6 +152,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
   return new Response(zipBuffer as unknown as BodyInit, {
     headers: {
       'Content-Type': 'application/zip',
+      'Content-Length': String(zipBuffer.byteLength),
       'Content-Disposition': `attachment; filename="${downloadName}.zip"`,
       'Cache-Control': skill.visibility === 'public'
         ? 'private, no-cache'
@@ -166,7 +168,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
  * Create a minimal ZIP file containing a single file
  */
 function createZip(fileName: string, content: Uint8Array): Uint8Array {
-  const fileNameBytes = new TextEncoder().encode(fileName);
+  const fileNameBytes = TEXT_ENCODER.encode(fileName);
   const crc = crc32(content);
   const now = new Date();
   const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xffff;

@@ -12,10 +12,16 @@ const getRecommendedSkills = vi.fn();
 const getLightweightRecommendedSkills = vi.fn();
 const loadSkillReadmeFromR2 = vi.fn();
 const getCached = vi.fn();
+const peekCachedText = vi.fn();
+const putCachedText = vi.fn();
+const invalidateCache = vi.fn();
 const renderReadmeMarkdown = vi.fn((value: string) => value);
 const readCachedRecommendSkills = vi.fn();
 const readRecommendRefreshState = vi.fn();
 const shouldRefreshPrecomputedRecommend = vi.fn();
+const writeRecommendPrecomputedPayload = vi.fn();
+const upsertRecommendStateSuccess = vi.fn();
+const upsertRecommendStateFailure = vi.fn();
 
 vi.mock('$lib/server/cache/page', () => ({
   setPublicPageCache,
@@ -40,13 +46,24 @@ vi.mock('$lib/server/db/business/readme', () => ({
 
 vi.mock('$lib/server/cache', () => ({
   getCached,
+  peekCachedText,
+  putCachedText,
+  invalidateCache,
 }));
 
 vi.mock('$lib/server/ranking/recommend-cache', () => ({
+  buildRecommendPrecomputedCacheKey: (skillId: string, algoVersion: string) => `recommend:precomputed:${skillId}:${algoVersion}`,
   readCachedRecommendSkills,
   readRecommendRefreshState,
   shouldRefreshPrecomputedRecommend,
   RECOMMEND_ONLINE_CACHE_TTL_SECONDS: 6 * 60 * 60,
+}));
+
+vi.mock('$lib/server/ranking/recommend-precompute', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/lib/server/ranking/recommend-precompute')>(),
+  writeRecommendPrecomputedPayload,
+  upsertRecommendStateSuccess,
+  upsertRecommendStateFailure,
 }));
 
 vi.mock('$lib/server/text/markdown', () => ({
@@ -87,6 +104,12 @@ beforeEach(() => {
     data: await fetcher(),
     hit: false,
   }));
+  peekCachedText.mockResolvedValue(null);
+  putCachedText.mockResolvedValue(undefined);
+  invalidateCache.mockResolvedValue(undefined);
+  writeRecommendPrecomputedPayload.mockResolvedValue(undefined);
+  upsertRecommendStateSuccess.mockResolvedValue(undefined);
+  upsertRecommendStateFailure.mockResolvedValue(undefined);
   readCachedRecommendSkills.mockResolvedValue({
     recommendSkills: null,
     hit: false,
@@ -127,10 +150,8 @@ describe('lazy skill README loading', () => {
       visibility: 'public', categories: [], readme: null, indexedAt: 123, updatedAt: 123,
       stars: 1, forks: 0, contentHash: 'content-version',
     });
-    getCached.mockImplementation(async (key: string, fetcher: () => Promise<unknown>) =>
-      key.startsWith('readme:html:display:v2:')
-        ? { data: { html: '<h1>Cached README</h1>', highlighted: true }, hit: true }
-        : { data: await fetcher(), hit: false });
+    peekCachedText.mockImplementation(async (key: string) =>
+      key.startsWith('readme:html:display:v3:') ? '<h1>Cached README</h1>' : null);
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
     const { setHeaders } = createHeadersRecorder();
     const result = await load({
@@ -181,10 +202,8 @@ describe('lazy skill README loading', () => {
       stars: 1, forks: 0, contentHash: 'content-version',
     });
     loadSkillReadmeFromR2.mockResolvedValue('# Instructions');
-    getCached.mockImplementation(async (key: string, fetcher: () => Promise<unknown>) =>
-      key.startsWith('readme:html:display:v2:')
-        ? { data: { html: '<h1>Instructions</h1>', highlighted: true }, hit: true }
-        : { data: await fetcher(), hit: false });
+    peekCachedText.mockImplementation(async (key: string) =>
+      key.startsWith('readme:html:display:v3:') ? '<h1>Instructions</h1>' : null);
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
     const { setHeaders } = createHeadersRecorder();
     const result = await load({
@@ -573,14 +592,16 @@ describe('public detail status overrides', () => {
     shouldRefreshPrecomputedRecommend.mockReturnValue(true);
 
     const { setHeaders } = createHeadersRecorder();
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
-      success: true,
-      data: { recommendSkills: [] },
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    }));
-    const platform = createPlatform();
+    const fetch = vi.fn();
+    const tasks: Promise<unknown>[] = [];
+    const platform = {
+      ...createPlatform(),
+      context: {
+        waitUntil: vi.fn((promise: Promise<unknown>) => {
+          tasks.push(promise);
+        }),
+      },
+    };
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
 
     const result = await load({
@@ -593,11 +614,14 @@ describe('public detail status overrides', () => {
       isDataRequest: false,
     } as never);
 
+    await Promise.all(tasks);
     expect(result.recommendSkills).toHaveLength(1);
     expect(platform.context.waitUntil).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith('/api/skills/acme/demo-skill/recommend', {
-      headers: { accept: 'application/json' },
-    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(getRecommendedSkills).toHaveBeenCalledTimes(1);
+    expect(writeRecommendPrecomputedPayload).toHaveBeenCalledTimes(1);
+    expect(upsertRecommendStateSuccess).toHaveBeenCalledTimes(1);
+    expect(invalidateCache).toHaveBeenCalledWith('recommend:precomputed:skill_1:v2');
   });
 
   it('computes related skills inline when the precomputed cache misses', async () => {
@@ -787,14 +811,16 @@ describe('public detail status overrides', () => {
     }]);
 
     const { setHeaders } = createHeadersRecorder();
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
-      success: true,
-      data: { recommendSkills: [] },
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    }));
-    const platform = createPlatform();
+    const fetch = vi.fn();
+    const tasks: Promise<unknown>[] = [];
+    const platform = {
+      ...createPlatform(),
+      context: {
+        waitUntil: vi.fn((promise: Promise<unknown>) => {
+          tasks.push(promise);
+        }),
+      },
+    };
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
 
     const result = await load({
@@ -807,12 +833,13 @@ describe('public detail status overrides', () => {
       isDataRequest: false,
     } as never);
 
+    await Promise.all(tasks);
     expect(result.recommendSkills).toHaveLength(1);
     expect(result.recommendSkills[0]?.slug).toBe('acme/related-skill');
     expect(getLightweightRecommendedSkills).toHaveBeenCalledTimes(1);
     expect(platform.context.waitUntil).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith('/api/skills/acme/demo-skill/recommend', {
-      headers: { accept: 'application/json' },
-    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(getRecommendedSkills).not.toHaveBeenCalled();
+    expect(writeRecommendPrecomputedPayload).not.toHaveBeenCalled();
   });
 });

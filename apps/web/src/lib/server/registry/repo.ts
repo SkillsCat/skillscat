@@ -9,6 +9,27 @@ const MAX_OWNER_LENGTH = 100;
 const MAX_REPO_LENGTH = 100;
 const REPO_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
 const PUBLIC_CACHE_TTL_SECONDS = 60;
+const REPO_RECHECK_COOLDOWN_MS = 5_000;
+const MAX_REPO_COOLDOWN_ENTRIES = 500;
+const repoRecheckCooldownByDb = new WeakMap<D1Database, Map<string, number>>();
+
+async function hasCurrentPublicRepoSkillSet(
+  db: D1Database,
+  owner: string,
+  repo: string,
+  cachedSkills: RegistryRepoSkillItem[]
+): Promise<boolean> {
+  const current = await db.prepare(`
+    SELECT slug, license_status as licenseStatus
+    FROM skills
+    WHERE repo_owner = ? AND repo_name = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
+  `)
+    .bind(owner, repo)
+    .all<{ slug: string; licenseStatus: SkillLicenseStatus | null }>();
+  const currentMap = new Map((current.results || []).map((row) => [row.slug, row.licenseStatus ?? null]));
+  return currentMap.size === cachedSkills.length
+    && cachedSkills.every((skill) => currentMap.has(skill.slug) && currentMap.get(skill.slug) === (skill.licenseStatus ?? null));
+}
 
 export interface RegistryRepoSkillItem {
   slug: string;
@@ -146,24 +167,61 @@ export async function resolveRegistryRepo(
     let data = cached.data;
     let cacheStatus: ResolvedRegistryRepo['cacheStatus'] = cached.hit ? 'HIT' : 'MISS';
     if (cached.hit) {
-      const current = await db.prepare(`
-        SELECT slug, license_status as licenseStatus
-        FROM skills
-        WHERE repo_owner = ? AND repo_name = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
-      `)
-        .bind(input.owner, input.repo)
-        .all<{ slug: string; licenseStatus: SkillLicenseStatus | null }>();
-      const currentMap = new Map((current.results || []).map((row) => [row.slug, row.licenseStatus ?? null]));
-      const samePublicSet = currentMap.size === cached.data.skills.length
-        && cached.data.skills.every((skill) => currentMap.has(skill.slug) && currentMap.get(skill.slug) === (skill.licenseStatus ?? null));
-
-      if (!samePublicSet) {
-        data = await fetchRepoSkills(db, {
-          ...input,
-          access: { userId: null, orgId: null, now: Date.now() },
-        });
-        await invalidateCache(cacheKey);
-        cacheStatus = 'MISS';
+      if (waitUntil) {
+        let cooldowns = repoRecheckCooldownByDb.get(db);
+        if (!cooldowns) {
+          cooldowns = new Map();
+          repoRecheckCooldownByDb.set(db, cooldowns);
+        }
+        const now = Date.now();
+        const nextAllowedAt = cooldowns.get(cacheKey);
+        if (nextAllowedAt === undefined || now >= nextAllowedAt) {
+          cooldowns.set(cacheKey, now + REPO_RECHECK_COOLDOWN_MS);
+          if (cooldowns.size > MAX_REPO_COOLDOWN_ENTRIES) {
+            for (const [key, exp] of cooldowns) {
+              if (now >= exp) cooldowns.delete(key);
+            }
+            while (cooldowns.size > MAX_REPO_COOLDOWN_ENTRIES) {
+              const oldestKey = cooldowns.keys().next().value;
+              if (oldestKey === undefined) break;
+              cooldowns.delete(oldestKey);
+            }
+          }
+          waitUntil(
+            (async () => {
+              try {
+                const samePublicSet = await hasCurrentPublicRepoSkillSet(
+                  db,
+                  input.owner,
+                  input.repo,
+                  cached.data.skills
+                );
+                if (!samePublicSet) {
+                  cooldowns.delete(cacheKey);
+                  await invalidateCache(cacheKey);
+                }
+              } catch (error) {
+                cooldowns.delete(cacheKey);
+                console.warn('Async registry repo visibility recheck failed:', error);
+              }
+            })()
+          );
+        }
+      } else {
+        const samePublicSet = await hasCurrentPublicRepoSkillSet(
+          db,
+          input.owner,
+          input.repo,
+          cached.data.skills
+        );
+        if (!samePublicSet) {
+          data = await fetchRepoSkills(db, {
+            ...input,
+            access: { userId: null, orgId: null, now: Date.now() },
+          });
+          await invalidateCache(cacheKey);
+          cacheStatus = 'MISS';
+        }
       }
     }
 

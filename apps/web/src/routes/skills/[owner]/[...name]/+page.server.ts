@@ -9,13 +9,19 @@ import { redirect, isRedirect } from '@sveltejs/kit';
 import { getSkillBySlug } from '$lib/server/db/business/detail';
 import { getLightweightRecommendedSkills, getRecommendedSkills } from '$lib/server/db/business/recommend';
 import { loadSkillReadmeFromR2 } from '$lib/server/db/business/readme';
-import { getCached } from '$lib/server/cache';
+import { getCached, invalidateCache, peekCachedText, putCachedText } from '$lib/server/cache';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
-import { getPublicReadmeHtml } from '$lib/server/skill/highlighted-readme';
+import { getOrRenderHighlightedReadme, getPublicReadmeHtml } from '$lib/server/skill/highlighted-readme';
 import { setPublicPageCache } from '$lib/server/cache/page';
 import { buildSkillSeoPayload } from '$lib/seo/skill-seo';
-import { normalizeRecommendAlgoVersion } from '$lib/server/ranking/recommend-precompute';
 import {
+  normalizeRecommendAlgoVersion,
+  upsertRecommendStateFailure,
+  upsertRecommendStateSuccess,
+  writeRecommendPrecomputedPayload,
+} from '$lib/server/ranking/recommend-precompute';
+import {
+  buildRecommendPrecomputedCacheKey,
   readCachedRecommendSkills,
   RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
   readRecommendRefreshState,
@@ -26,14 +32,48 @@ import {
   getRealtimeRecommendMode,
   shouldLoadRecommendSignals,
 } from '$lib/server/ranking/recommend-runtime';
-import { buildSkillPathFromOwnerAndName, buildSkillSlug, encodeSkillSlugForPath, normalizeSkillName, normalizeSkillOwner } from '$lib/skill-path';
+import { buildSkillPathFromOwnerAndName, buildSkillSlug, normalizeSkillName, normalizeSkillOwner } from '$lib/skill-path';
 import type { SkillCardData, SkillDetail } from '$lib/types';
 import { buildSkillInstallData } from '$lib/skill-install';
 import { isSeoIndexableSkill } from '$lib/seo/indexability';
+import { isCrawlerLikeRequest } from '$lib/server/request-client';
 
 const PUBLIC_SKILL_HTML_CACHE_HEADER = 'X-Skillscat-Public-Skill-Cache';
 // Keyed by skill ID + readme version, so entries are immutable after a skill update.
 const README_HTML_CACHE_TTL = 60 * 60 * 24 * 30;
+const RECOMMEND_REFRESH_CHECK_COOLDOWN_MS = 60_000;
+const MAX_RECOMMEND_COOLDOWN_ENTRIES = 500;
+
+const pendingReadmeHtmlLoads = new Map<string, Promise<{ html: string; highlighted: boolean }>>();
+const recommendRefreshCheckCooldownByDb = new WeakMap<D1Database, Map<string, number>>();
+
+function tryAcquireRecommendRefreshCooldown(
+  db: D1Database | undefined,
+  skillId: string,
+  now = Date.now()
+): boolean {
+  if (!db) return true;
+  let cooldowns = recommendRefreshCheckCooldownByDb.get(db);
+  if (!cooldowns) {
+    cooldowns = new Map();
+    recommendRefreshCheckCooldownByDb.set(db, cooldowns);
+  }
+  const expiresAt = cooldowns.get(skillId);
+  if (expiresAt !== undefined && now < expiresAt) {
+    return false;
+  }
+  if (cooldowns.size >= MAX_RECOMMEND_COOLDOWN_ENTRIES) {
+    for (const [key, exp] of cooldowns) {
+      if (now >= exp) cooldowns.delete(key);
+    }
+    if (cooldowns.size >= MAX_RECOMMEND_COOLDOWN_ENTRIES) {
+      const oldestKey = cooldowns.keys().next().value;
+      if (oldestKey !== undefined) cooldowns.delete(oldestKey);
+    }
+  }
+  cooldowns.set(skillId, now + RECOMMEND_REFRESH_CHECK_COOLDOWN_MS);
+  return true;
+}
 
 type SkillPageErrorKind = 'not_found' | 'temporary_failure';
 
@@ -50,7 +90,7 @@ function hasNonEmptyRecommendSkills(recommendSkills: SkillCardData[] | null | un
  *
  * with unified slug format: owner/name...
  */
-export const load: PageServerLoad = async ({ params, platform, locals, request, fetch, setHeaders, isDataRequest }) => {
+export const load: PageServerLoad = async ({ params, platform, locals, request, setHeaders, isDataRequest }) => {
   const perfStart = performance.now();
   const serverTimings: Array<{ name: string; dur: number; desc?: string }> = [];
   let serverTimingFlushed = false;
@@ -209,21 +249,44 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
           return skill.readme;
         };
 
-        if (skill.visibility !== 'public') {
-          // Private skills never touch shared caches; highlight per request.
+        const readmeVersion = skill.contentHash ?? skill.currentVersionId ?? skill.updatedAt ?? skill.indexedAt ?? 0;
+
+        if (skill.visibility === 'private') {
+          // Private skills never touch shared caches or R2 derived objects; highlight per request.
           const rawReadme = await loadRawReadme();
           if (!rawReadme) return '';
           const { renderHighlightedReadmeMarkdown } = await import('$lib/server/text/highlight');
           return renderHighlightedReadmeMarkdown(rawReadme);
         }
 
-        // Version-keyed (updatedAt/indexedAt) so entries are immutable after a
-        // skill update: colo-local Cache API in front of the R2 derived object.
-        const readmeVersion = skill.contentHash ?? skill.currentVersionId ?? skill.updatedAt ?? skill.indexedAt ?? 0;
-        const readable = isDataRequest && waitUntil ? Promise.withResolvers<string>() : null;
-        const highlighted = getCached(
-          `readme:html:display:v2:${skill.id}:${readmeVersion}`,
-          () => getPublicReadmeHtml({
+        if (skill.visibility === 'unlisted') {
+          // Unlisted skills use immutable versioned R2 derived HTML without shared Cache API entries.
+          return getOrRenderHighlightedReadme({
+            r2: env.R2,
+            skillId: skill.id,
+            readmeVersion,
+            waitUntil,
+            render: async () => {
+              const rawReadme = await loadRawReadme();
+              if (!rawReadme) return '';
+              const { renderHighlightedReadmeMarkdown } = await import('$lib/server/text/highlight');
+              return renderHighlightedReadmeMarkdown(rawReadme);
+            },
+          });
+        }
+
+        // Version-keyed (contentHash/updatedAt/indexedAt) so entries are immutable
+        // after a skill update: raw-text colo Cache API in front of the R2 derived object.
+        const displayCacheKey = `readme:html:display:v3:${skill.id}:${readmeVersion}`;
+        const cachedDisplayHtml = await peekCachedText(displayCacheKey, { allowLegacyFallback: false });
+        if (cachedDisplayHtml !== null) {
+          return cachedDisplayHtml;
+        }
+
+        let inFlight = pendingReadmeHtmlLoads.get(displayCacheKey);
+        const readable = !inFlight && isDataRequest && waitUntil ? Promise.withResolvers<string>() : null;
+        if (!inFlight) {
+          const loadPromise = getPublicReadmeHtml({
             r2: env.R2,
             skillId: skill.id,
             readmeVersion,
@@ -231,10 +294,23 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
             loadMarkdown: loadRawReadme,
             inlineMarkdown: skill.readme,
             onReadable: readable?.resolve,
-          }),
-          README_HTML_CACHE_TTL,
-          { waitUntil, allowLegacyFallback: false, shouldCache: (result) => result.highlighted && Boolean(result.html) }
-        ).then(({ data }) => data.html);
+          }).then((result) => {
+            if (result.highlighted && Boolean(result.html)) {
+              void putCachedText(displayCacheKey, result.html, README_HTML_CACHE_TTL, {
+                waitUntil,
+                contentType: 'text/html; charset=utf-8',
+              });
+            }
+            return result;
+          }).finally(() => {
+            if (pendingReadmeHtmlLoads.get(displayCacheKey) === loadPromise) {
+              pendingReadmeHtmlLoads.delete(displayCacheKey);
+            }
+          });
+          inFlight = loadPromise;
+          pendingReadmeHtmlLoads.set(displayCacheKey, loadPromise);
+        }
+        const highlighted = inFlight.then((result) => result.html);
         if (readable && waitUntil) {
           // On an edge miss the plain article can win. Finish the same lookup so
           // later visitors can reuse the highlighted result without another render.
@@ -303,26 +379,74 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
       const usableCachedRecommendSkills = hasNonEmptyRecommendSkills(cachedRecommendSkills)
         ? cachedRecommendSkills
         : null;
-      const encodedSlug = skill.visibility === 'public'
-        ? encodeSkillSlugForPath(skill.slug)
-        : null;
+      const suppressCrawlerColdRefresh = isCrawlerLikeRequest(request)
+        && skill.tier !== 'hot'
+        && skill.tier !== 'warm';
 
-      if (skill.visibility === 'public' && cachedRecommendSkills !== null && waitUntil && encodedSlug) {
+      if (
+        skill.visibility === 'public'
+        && cachedRecommendSkills !== null
+        && waitUntil
+        && !suppressCrawlerColdRefresh
+        && tryAcquireRecommendRefreshCooldown(env.DB, skill.id)
+      ) {
         serverTimings.push({ name: 'recommend_state', dur: 0, desc: 'deferred' });
         waitUntil(
           (async () => {
             const recommendRefreshState = await readRecommendRefreshState(env.DB, skill.id);
-
-            if (
-              hasNonEmptyRecommendSkills(cachedRecommendSkills)
-              && !shouldRefreshPrecomputedRecommend(recommendRefreshState, recommendAlgoVersion)
-            ) {
+            if (!shouldRefreshPrecomputedRecommend(recommendRefreshState, recommendAlgoVersion)) {
               return;
             }
 
-            await fetch(`/api/skills/${encodedSlug}/recommend`, {
-              headers: { accept: 'application/json' },
+            const licenseRevision = await getLicenseDiscoveryRevision(env.DB, request);
+            const refreshed = await getRecommendedSkills(
+              { DB: env.DB, licenseRevision },
+              skill.id,
+              skill.categories || [],
+              skill.repoOwner || '',
+              10,
+              undefined,
+              false,
+              null,
+              { waitUntil, revision: licenseRevision }
+            );
+            const computedAt = Date.now();
+            try {
+              await writeRecommendPrecomputedPayload(env.R2, {
+                version: 'v1',
+                algoVersion: recommendAlgoVersion,
+                skillId: skill.id,
+                computedAt,
+                recommendSkills: refreshed.slice(0, 10).map((item) => ({
+                  id: item.id,
+                  name: item.name,
+                  slug: item.slug,
+                  description: item.description,
+                  repoOwner: item.repoOwner,
+                  repoName: item.repoName,
+                  stars: item.stars,
+                  forks: item.forks,
+                  trendingScore: item.trendingScore,
+                  updatedAt: item.updatedAt,
+                  authorAvatar: item.authorAvatar ?? null,
+                  categories: item.categories ?? [],
+                })),
+              });
+            } catch (persistError) {
+              await upsertRecommendStateFailure(env.DB, {
+                skillId: skill.id,
+                now: computedAt,
+              }).catch(() => undefined);
+              throw persistError;
+            }
+
+            await upsertRecommendStateSuccess(env.DB, {
+              skillId: skill.id,
+              tier: skill.tier,
+              algoVersion: recommendAlgoVersion,
+              now: computedAt,
             });
+            await invalidateCache(buildRecommendPrecomputedCacheKey(skill.id, recommendAlgoVersion));
           })()
             .catch((recommendRefreshError) => {
               console.warn('Failed background refresh trigger for recommend skills:', recommendRefreshError);

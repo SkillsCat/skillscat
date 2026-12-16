@@ -20,25 +20,38 @@ function normalizeHeadersForKey(headers: Headers): string {
     .join('\n');
 }
 
-async function sha256Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('');
-}
+const FNV64_OFFSET_A = 0xcbf29ce484222325n;
+const FNV64_PRIME_A = 0x100000001b3n;
+const FNV64_OFFSET_B = 0x84222325cbf29ce4n;
+const FNV64_PRIME_B = 0x100000001b5n;
+const FNV64_MASK = 0xffffffffffffffffn;
+const BASE64_CHUNK_SIZE = 8192;
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+function fnv1a128Hex(input: string): string {
+  let hashA = FNV64_OFFSET_A;
+  let hashB = FNV64_OFFSET_B;
+  for (let i = 0; i < input.length; i++) {
+    const code = BigInt(input.charCodeAt(i));
+    hashA = ((hashA ^ code) * FNV64_PRIME_A) & FNV64_MASK;
+    hashB = ((hashB ^ (code + BigInt(i & 0xff))) * FNV64_PRIME_B) & FNV64_MASK;
   }
-  return btoa(binary);
+  const lenHex = input.length.toString(16).padStart(8, '0');
+  return `${hashA.toString(16).padStart(16, '0')}${hashB.toString(16).padStart(16, '0')}${lenHex}`;
 }
 
-async function buildPublicAssetCacheKey(url: string, headers: Headers, cacheKeyPrefix: string): Promise<string> {
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.length === 0) return '';
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(offset, offset + BASE64_CHUNK_SIZE);
+    chunks.push(String.fromCharCode(...slice));
+  }
+  return btoa(chunks.join(''));
+}
+
+export function buildPublicAssetCacheKey(url: string, headers: Headers, cacheKeyPrefix: string): string {
   const canonical = `${url}\n${normalizeHeadersForKey(headers)}`;
-  const digest = await sha256Hex(canonical);
+  const digest = fnv1a128Hex(canonical);
   return `${cacheKeyPrefix}:${digest}`;
 }
 
@@ -50,7 +63,7 @@ export async function fetchPublicAssetResponse({
   waitUntil,
 }: PublicAssetOptions): Promise<{ response: Response; hit: boolean }> {
   const requestHeaders = new Headers(headers ?? {});
-  const cacheKey = await buildPublicAssetCacheKey(url, requestHeaders, cacheKeyPrefix);
+  const cacheKey = buildPublicAssetCacheKey(url, requestHeaders, cacheKeyPrefix);
 
   return getCachedResponse(
     cacheKey,

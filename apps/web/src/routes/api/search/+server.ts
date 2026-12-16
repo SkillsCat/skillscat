@@ -10,6 +10,8 @@ import {
 } from '$lib/server/ranking/search-precompute';
 import { buildPrefixRange, type PrefixRange } from '$lib/server/text/prefix-range';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
+import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
+import { schedulePublicSkillVisibilityRecheck } from '$lib/server/skill/visibility';
 
 const MIN_QUERY_LENGTH = 2;
 const MAX_QUERY_LENGTH = 120;
@@ -1169,7 +1171,7 @@ async function fetchSuggestions(
   };
 }
 
-export const GET: RequestHandler = async ({ url, platform }) => {
+export const GET: RequestHandler = async ({ url, platform, request }) => {
   try {
     const query = normalizeText((url.searchParams.get('q') || '').slice(0, MAX_QUERY_LENGTH));
     const category = normalizeCategory(url.searchParams.get('category'));
@@ -1189,6 +1191,14 @@ export const GET: RequestHandler = async ({ url, platform }) => {
     }
 
     const db = platform?.env?.DB;
+    let licenseRevision: number | undefined;
+    if (db) {
+      try {
+        licenseRevision = await getLicenseDiscoveryRevision(db, request);
+      } catch {
+        licenseRevision = undefined;
+      }
+    }
     const revision = await getRegistrySearchCacheRevision(waitUntil);
     const cacheKey = `api:search:${SEARCH_CACHE_KEY_VERSION}:${revision}:${query}:${category || '_'}:${cacheLimit}`;
     const cached = await getCached(
@@ -1205,27 +1215,36 @@ export const GET: RequestHandler = async ({ url, platform }) => {
         }
       },
       SEARCH_CACHE_TTL_SECONDS,
-      { waitUntil }
+      { waitUntil, revision: licenseRevision }
     );
     let data = cached.data;
     let cacheStatus: 'HIT' | 'MISS' = cached.hit ? 'HIT' : 'MISS';
-    if (cached.hit && cached.data.skills.length > 0) {
-      const ids = cached.data.skills.map((skill) => skill.id);
-      const placeholders = ids.map(() => '?').join(',');
-      const current = db
-        ? await db.prepare(`
+    if (cached.hit && cached.data.skills.length > 0 && db) {
+      if (waitUntil) {
+        schedulePublicSkillVisibilityRecheck({
+          db,
+          skills: cached.data.skills,
+          cacheKeys: [cacheKey],
+          entries: [{
+            ids: cached.data.skills.map((skill) => skill.id),
+            invalidate: () => invalidateCache(cacheKey),
+          }],
+          waitUntil,
+        });
+      } else {
+        const ids = cached.data.skills.map((skill) => skill.id);
+        const placeholders = ids.map(() => '?').join(',');
+        const current = await db.prepare(`
             SELECT id
             FROM skills INDEXED BY skills_visibility_id_idx
             WHERE id IN (${placeholders}) AND visibility = 'public' AND license_status = 'redistributable'
-          `).bind(...ids).all<{ id: string }>()
-        : { results: [] };
-      const currentIds = new Set((current.results || []).map((row) => row.id));
-      if (currentIds.size !== ids.length) {
-        data = db
-          ? await fetchSuggestions(db, query, cacheLimit, category)
-          : { skills: [], categories: [], total: 0 } satisfies SearchSuggestionsResult;
-        await invalidateCache(cacheKey);
-        cacheStatus = 'MISS';
+          `).bind(...ids).all<{ id: string }>();
+        const currentIds = new Set((current.results || []).map((row) => row.id));
+        if (currentIds.size !== ids.length) {
+          data = await fetchSuggestions(db, query, cacheLimit, category);
+          await invalidateCache(cacheKey);
+          cacheStatus = 'MISS';
+        }
       }
     }
     const skills = data.skills.slice(0, limit);
