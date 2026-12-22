@@ -181,10 +181,10 @@ describe('CLI license risk interception', () => {
   });
 
   it.each([
-    ['unknown', null, 'No recognized license'],
-    ['pending', null, 'Pending verification'],
+    ['restricted', 'Proprietary', 'Restricted / Proprietary'],
+    ['unavailable', null, 'Upstream unavailable'],
   ])('prompts interactively for %s registry skill and cancels on default/no, installs on yes', async (status, label, statusText) => {
-    const skill = mockRegistrySkill({ license: label, licenseStatus: status, licenseSource: 'missing_license_file' });
+    const skill = mockRegistrySkill({ license: label, licenseStatus: status, licenseSource: 'LICENSE' });
 
     const promptSpy = vi.spyOn(ui, 'prompt').mockResolvedValueOnce('');
     const declined = await runCommand(() => add(skill.slug, { agent: ['agents'] }));
@@ -199,6 +199,19 @@ describe('CLI license risk interception', () => {
 
     expect(confirmed.exitCode).toBeNull();
     expect(confirmed.stderr).toContain('Continuing at your own risk');
+    expect(existsSync(join(process.cwd(), '.agents', skill.name, 'SKILL.md'))).toBe(true);
+  });
+
+  it.each([
+    ['unknown', null],
+    ['pending', null],
+  ])('prints a non-blocking license notice for %s registry skills without blocking installation', async (status, label) => {
+    const skill = mockRegistrySkill({ license: label, licenseStatus: status, licenseSource: 'SKILL.md' });
+    const result = await runCommand(() => add(skill.slug, { yes: true, agent: ['agents'] }));
+
+    expect(result.exitCode).toBeNull();
+    expect(result.stderr).toContain('License notice:');
+    expect(result.stderr).not.toContain('Installation blocked due to license risk');
     expect(existsSync(join(process.cwd(), '.agents', skill.name, 'SKILL.md'))).toBe(true);
   });
 
@@ -322,7 +335,7 @@ describe('CLI license risk interception', () => {
     expect(blocked.stderr).toContain('License risk detected');
   });
 
-  it('fails closed when a public registry skill omits licenseStatus and has no SKILL.md license declaration', async () => {
+  it('warns without blocking when a public registry skill omits licenseStatus and has no SKILL.md license declaration', async () => {
     const skill = mockRegistrySkill({
       slug: 'acme/unverified-public',
       visibility: 'public',
@@ -331,9 +344,9 @@ describe('CLI license risk interception', () => {
       content: SKILL_NO_LICENSE,
     });
 
-    const blocked = await runCommand(() => add(skill.slug, { yes: true, agent: ['agents'] }));
-    expect(blocked.exitCode).toBe(1);
-    expect(blocked.stderr).toContain('License risk detected');
-    expect(blocked.stdout).toContain('npx skillscat add acme/unverified-public');
+    const result = await runCommand(() => add(skill.slug, { yes: true, agent: ['agents'] }));
+    expect(result.exitCode).toBeNull();
+    expect(result.stderr).toContain('License notice:');
+    expect(existsSync(join(process.cwd(), '.agents', skill.name, 'SKILL.md'))).toBe(true);
   });
 });

@@ -15,6 +15,7 @@ import { whoami } from './commands/whoami';
 import { publish } from './commands/publish';
 import { submit } from './commands/submit';
 import { report } from './commands/report';
+import { audit } from './commands/audit';
 import { unpublishSkill } from './commands/unpublish';
 import { view } from './commands/view';
 import { configSet, configGet, configList, configDelete } from './commands/config';
@@ -53,9 +54,10 @@ program
   .option('-r, --repo', 'Treat <source> as a repository instead of an exact published skill slug')
   .option('-s, --skill <skills...>', 'Install specific skills by name or relative path')
   .option('-l, --list', 'List available skills without installing')
-  .option('-y, --yes', 'Skip standard prompts (still blocks skills with license risk unless --accept-license-risk is set)')
+  .option('-y, --yes', 'Skip standard prompts (still blocks skills with license or security risk unless override flags are set)')
   .option('-f, --force', 'Overwrite existing skills')
   .option('--accept-license-risk', 'Proceed with installing skills that have restrictive, unverified, or missing licenses')
+  .option('--allow-unsafe', 'Proceed with installing skills that triggered high or critical security findings')
   .addHelpText('after', agentHelp)
   .action(add);
 
@@ -88,7 +90,22 @@ program
   .option('-g, --global', 'Only update global installations')
   .option('-a, --agent <agents...>', 'Update for specific agents')
   .option('--check', 'Check for updates without installing')
+  .option('--allow-unsafe', 'Apply updates even if they triggered high or critical security findings')
   .action(update);
+
+// Audit command
+program
+  .command('audit')
+  .alias('scan')
+  .description('Audit installed agent skills (from any source) for malicious patterns and registry advisories')
+  .addOption(new Option('--project', 'Only audit installations in the current project').conflicts('global'))
+  .option('-g, --global', 'Only audit global installations')
+  .option('--all', 'Audit both project and global installations')
+  .option('-a, --agent <agents...>', 'Audit specific agents only')
+  .option('--offline', 'Run local static audit only without querying the SkillsCat registry')
+  .option('--json', 'Output audit results as JSON')
+  .addHelpText('after', agentHelp)
+  .action(audit);
 
 program
   .command('convert <agent>')

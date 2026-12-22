@@ -15,12 +15,18 @@ import { cacheSkill, calculateContentHash } from '../utils/storage/cache';
 import { verboseLog } from '../utils/core/verbose';
 import type { SkillCompanionFile, SkillInfo } from '../utils/source/source';
 import { loadLocalSkill } from '../utils/source/local';
+import {
+  auditSkillBundle,
+  hasBlockingSecurityRisk,
+  type RegistrySecuritySummary,
+} from '../utils/security/audit';
 
 interface UpdateOptions {
   agent?: string[];
   check?: boolean;
   global?: boolean;
   project?: boolean;
+  allowUnsafe?: boolean;
 }
 
 function getUpdateStrategy(skill: InstalledSkill): 'git' | 'registry' | 'local' {
@@ -167,6 +173,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     newContentHash: string;
     companionFiles?: SkillCompanionFile[] | null;
     companionFilesHydrationFailed: boolean;
+    security?: RegistrySecuritySummary | null;
     cacheOwner?: string;
     cacheRepo?: string;
     cacheSource: 'github' | 'registry';
@@ -249,6 +256,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
           newContentHash: latestHash,
           companionFiles: companionResult.files,
           companionFilesHydrationFailed: companionResult.failed,
+          security: latestSkill.security ?? null,
           cacheOwner: skill.source?.owner || latestSkill.owner,
           cacheRepo: skill.source?.repo || latestSkill.repo,
           cacheSource: 'registry',
@@ -351,6 +359,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
 
   let updatedSkills = 0;
   let partialUpdates = 0;
+  let blockedUpdates = 0;
   let writeFailures = 0;
 
   for (const {
@@ -360,10 +369,27 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     newContentHash,
     companionFiles,
     companionFilesHydrationFailed,
+    security,
     cacheOwner,
     cacheRepo,
     cacheSource,
   } of updates) {
+    const auditReport = auditSkillBundle({
+      name: skill.name,
+      content: newContent,
+      companionFiles: companionFiles ?? undefined,
+    }, security);
+    if (hasBlockingSecurityRisk(auditReport) && !options.allowUnsafe) {
+      const top = auditReport.findings[0];
+      warn(
+        `Blocked update for ${skill.name} (${auditReport.riskLevel.toUpperCase()} security risk`
+        + `${top ? `: ${top.filePath} — ${top.reason}` : ''}).`
+      );
+      hint('Review the upstream diff before overriding:', `npx skillscat update ${skill.registrySlug || skill.name} --allow-unsafe`);
+      blockedUpdates++;
+      continue;
+    }
+
     const skillAgents = selectedAgents(skill);
     let successfulWrites = 0;
     for (const agent of skillAgents) {
@@ -420,19 +446,24 @@ export async function update(skillName: string | undefined, options: UpdateOptio
 
   console.log();
   if (updatedSkills === 0 && partialUpdates === 0) {
-    error(`Failed to install ${updates.length} update(s).`);
+    error(blockedUpdates > 0
+      ? `Blocked ${blockedUpdates} update(s) due to security risks.`
+      : `Failed to install ${updates.length} update(s).`);
     process.exit(1);
   }
 
   if (updatedSkills) success(`Updated ${updatedSkills} skill(s) successfully!`);
   if (partialUpdates) warn(`${partialUpdates} skill(s) were partially updated. Rerun update to retry.`);
+  if (blockedUpdates > 0) {
+    warn(`${blockedUpdates} skill update(s) were blocked due to security risks.`);
+  }
   if (writeFailures > 0) {
     warn(`${writeFailures} agent installation(s) could not be updated.`);
   }
   if (checkFailures > 0) {
     warn(`${checkFailures} skill(s) could not be checked completely.`);
   }
-  if (writeFailures > 0 || checkFailures > 0) {
+  if (blockedUpdates > 0 || writeFailures > 0 || checkFailures > 0) {
     process.exit(1);
   }
 }

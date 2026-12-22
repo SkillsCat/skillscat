@@ -9,6 +9,28 @@ import type { SkillCompanionFile } from '../source/source';
 import type { SkillLicenseStatus } from '../source/license';
 import { encodeSlugForSkillPath } from '../core/slug';
 import { fetchWithTimeout } from '../core/fetch';
+import type {
+  CliSecurityDimension,
+  RegistrySecuritySummary,
+} from '../security/audit';
+
+export interface PublicRegistrySecurityReport extends RegistrySecuritySummary {
+  slug: string;
+  analyzedAt: number | null;
+  summary: string | null;
+  dimensions: Array<{
+    dimension: CliSecurityDimension;
+    score: number;
+    reason: string;
+    findingCount: number;
+  }>;
+  findings: Array<{
+    filePath: string;
+    dimension: CliSecurityDimension;
+    score: number;
+    reason: string;
+  }>;
+}
 
 export interface SkillRegistryItem {
   name: string;
@@ -24,6 +46,7 @@ export interface SkillRegistryItem {
   license?: string | null;
   licenseStatus?: SkillLicenseStatus;
   licenseSource?: string | null;
+  security?: RegistrySecuritySummary;
   slug?: string;
   contentHash?: string;
   skillPath?: string;
@@ -45,6 +68,7 @@ export interface RegistryRepoSkillSummary {
   visibility?: 'public' | 'private' | 'unlisted';
   license?: string | null;
   licenseStatus?: SkillLicenseStatus;
+  security?: RegistrySecuritySummary;
   updatedAt?: number;
   stars?: number;
 }
@@ -244,4 +268,28 @@ export async function fetchInstallBundle(slug: string): Promise<{ definition?: s
     else companions.push({ path, content: Buffer.from(file.content, 'utf-8') });
   }
   return { definition, companions };
+}
+
+export async function fetchSkillSecurity(slug: string): Promise<PublicRegistrySecurityReport | null> {
+  const registryUrl = getRegistryUrl();
+  const url = `${registryUrl}/security/${encodeSlugForSkillPath(slug)}`;
+  const headers = await getAuthHeaders();
+  const startTime = Date.now();
+
+  verboseRequest('GET', url, headers);
+
+  try {
+    const response = await fetchWithTimeout(url, { headers });
+    verboseResponse(response.status, response.statusText, Date.now() - startTime);
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json() as PublicRegistrySecurityReport;
+    if (!payload || typeof payload.slug !== 'string' || typeof payload.blocked !== 'boolean') {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }

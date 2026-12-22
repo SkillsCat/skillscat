@@ -11,6 +11,7 @@ import {
   type GitLabRepoLicenseCache,
 } from '../utils/source/git';
 import {
+  hasBlockingLicenseRisk,
   hasLicenseRisk,
   isSkillLicenseStatus,
   readSkillLicenseDeclaration,
@@ -44,6 +45,12 @@ import type { SkillInfo, RepoSource } from '../utils/source/source';
 import { isLocalSource } from '../utils/source/local';
 import { installLocal } from './install-local';
 import { assertSkillFilesSafe, companionFilesAreUpToDate, hasInstallationFiles, writeSkillBundle } from '../utils/storage/skill-files';
+import {
+  auditSkillBundle,
+  hasBlockingSecurityRisk,
+  type CliSkillAuditReport,
+  type RegistrySecuritySummary,
+} from '../utils/security/audit';
 
 export { assertSkillFilesSafe, companionFilesAreUpToDate, syncCompanionFiles } from '../utils/storage/skill-files';
 
@@ -57,6 +64,7 @@ export interface AddOptions {
   yes?: boolean;
   force?: boolean;
   acceptLicenseRisk?: boolean;
+  allowUnsafe?: boolean;
 }
 
 interface ResolvedInstallSkill {
@@ -67,6 +75,7 @@ interface ResolvedInstallSkill {
   trackingSlug: string;
   visibility?: 'public' | 'private' | 'unlisted';
   licenseAssessment?: LicenseAssessment | null;
+  security?: RegistrySecuritySummary | null;
   upstreamUrl?: string;
   cacheOwner?: string;
   cacheRepo?: string;
@@ -268,6 +277,10 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     prepareSpinner.stop(false);
     error(err instanceof Error ? err.message : 'Failed to prepare skill files');
     process.exit(1);
+  }
+
+  if (!await confirmSecurityRisks(selectedEntries, options, source, explicitRepoInstall)) {
+    return;
   }
 
   let installed = 0;
@@ -572,6 +585,7 @@ async function fetchRegistryResolvedSkills(
         visibility: full.visibility ?? summary.visibility,
         license: full.license ?? summary.license,
         licenseStatus: full.licenseStatus ?? summary.licenseStatus,
+        security: full.security ?? summary.security,
       };
       resolved.push(toRegistryResolvedSkill(exact, summary.slug));
     } catch (err) {
@@ -672,6 +686,7 @@ function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string
     trackingSlug: registrySlug,
     visibility: skill.visibility,
     licenseAssessment,
+    security: skill.security ?? null,
     upstreamUrl: skill.githubUrl || undefined,
     cacheOwner: parsedGitSource?.owner || skill.owner,
     cacheRepo: parsedGitSource?.repo || skill.repo,
@@ -702,6 +717,8 @@ function formatLicenseStatusLabel(status: LicenseAssessment['status']): string {
   switch (status) {
     case 'restricted':
       return 'Restricted / Proprietary';
+    case 'unavailable':
+      return 'Upstream unavailable';
     case 'pending':
       return 'Pending verification';
     case 'unknown':
@@ -777,10 +794,28 @@ async function confirmLicenseRisks(
   source: string,
   explicitRepoInstall: boolean
 ): Promise<boolean> {
-  const riskyEntries = entries.filter((entry) => hasLicenseRisk(entry.licenseAssessment, entry.visibility));
-  if (riskyEntries.length === 0) return true;
+  const blockingEntries = entries.filter((entry) => hasBlockingLicenseRisk(entry.licenseAssessment, entry.visibility));
+  const noticeEntries = entries.filter(
+    (entry) => hasLicenseRisk(entry.licenseAssessment, entry.visibility) && !hasBlockingLicenseRisk(entry.licenseAssessment, entry.visibility)
+  );
+  if (blockingEntries.length === 0 && noticeEntries.length === 0) return true;
 
-  warn(`License risk detected for ${riskyEntries.length} skill(s):`);
+  if (blockingEntries.length === 0) {
+    const upstreamUrls = Array.from(new Set(
+      noticeEntries
+        .map((entry) => entry.upstreamUrl)
+        .filter((url): url is string => Boolean(url))
+    ));
+    warn(
+      `License notice: ${noticeEntries.length} skill(s) have no recognized open-source license or are pending review.`
+      + (upstreamUrls.length > 0 ? ` Review upstream terms: ${upstreamUrls.join(', ')}` : ' Review the upstream license before use.')
+    );
+    return true;
+  }
+
+  const riskyEntries = [...blockingEntries, ...noticeEntries];
+
+  warn(`License risk detected for ${blockingEntries.length} skill(s):`);
   dataTable(
     'Skills with licensing concerns:',
     ['Skill', 'Status', 'License', 'Evidence'],
@@ -793,12 +828,16 @@ async function confirmLicenseRisks(
   );
 
   const hasRestricted = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'restricted');
+  const hasUnavailable = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'unavailable');
   const hasUnknown = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'unknown');
   const hasPending = riskyEntries.some((entry) => entry.licenseAssessment?.status === 'pending');
 
   const lines: string[] = [];
   if (hasRestricted) {
-    lines.push('• Restricted or proprietary terms were detected (e.g., written permission required, no redistribution, or non-commercial use only). Installing or using these files without authorization from the rights holder may violate their license.');
+    lines.push('• Restricted or proprietary terms were detected (e.g., written permission required, no redistribution, commercial license required, or non-commercial use only). Installing or using these files without authorization from the rights holder may violate their license.');
+  }
+  if (hasUnavailable) {
+    lines.push('• The upstream repository or skill path could not be verified as available.');
   }
   if (hasUnknown) {
     lines.push('• No recognized open-source license was found, or the terms are custom/ambiguous. Publicly visible repositories without an explicit license remain all rights reserved by default.');
@@ -854,6 +893,124 @@ async function confirmLicenseRisks(
   }
 
   warn('Continuing at your own risk. Ensure your use complies with the upstream license.');
+  return true;
+}
+
+function formatAllowUnsafeCommand(
+  source: string,
+  options: AddOptions,
+  repo: boolean,
+  entries: ResolvedInstallSkill[] = []
+): string {
+  const singlePublishedSlug = entries.length === 1 && entries[0]?.registrySlug ? entries[0].registrySlug : null;
+  const target = singlePublishedSlug ?? source;
+  const parts = ['npx', 'skillscat', 'add', target];
+  if (!singlePublishedSlug) {
+    if (repo) parts.push('--repo');
+    if (options.skill?.length) parts.push('--skill', ...options.skill);
+  }
+  if (options.globalAgent && options.globalAgent.length > 0) {
+    parts.push('--global-agent', ...options.globalAgent);
+  } else if (options.global) {
+    parts.push('--global');
+  }
+  if (options.agent && options.agent.length > 0) {
+    parts.push('--agent', ...options.agent);
+  }
+  if (options.yes) parts.push('--yes');
+  if (options.force) parts.push('--force');
+  if (options.acceptLicenseRisk) parts.push('--accept-license-risk');
+  parts.push('--allow-unsafe');
+  return parts.map((part) => quoteShellArgument(part)).join(' ');
+}
+
+function formatSecurityRiskLabel(report: CliSkillAuditReport): string {
+  if (report.blocked || report.riskLevel === 'fatal') return 'CRITICAL / BLOCKED';
+  if (report.riskLevel === 'high') return 'HIGH';
+  if (report.riskLevel === 'mid') return 'MEDIUM';
+  return 'LOW';
+}
+
+async function confirmSecurityRisks(
+  entries: ResolvedInstallSkill[],
+  options: AddOptions,
+  source: string,
+  explicitRepoInstall: boolean
+): Promise<boolean> {
+  const audited = entries.map((entry) => ({
+    entry,
+    report: auditSkillBundle(entry.skill, entry.security),
+  }));
+  const blocking = audited.filter(({ report }) => hasBlockingSecurityRisk(report));
+
+  if (blocking.length === 0) {
+    return true;
+  }
+
+  warn(`Security risk detected for ${blocking.length} skill(s):`);
+  dataTable(
+    'Skills with security concerns:',
+    ['Skill', 'Risk', 'Top Finding'],
+    blocking.map(({ entry, report }) => {
+      const top = report.findings[0];
+      return [
+        entry.skill.name,
+        formatSecurityRiskLabel(report),
+        top ? `${top.filePath}: ${top.reason}` : 'Flagged by security review',
+      ];
+    })
+  );
+
+  const hasCritical = blocking.some(({ report }) => report.blocked || report.riskLevel === 'fatal');
+  const hasBundledDeps = blocking.some(({ report }) => report.hasBundledDependencies);
+  const lines: string[] = [];
+  if (hasCritical) {
+    lines.push('• One or more skills triggered critical security or malware indicators (such as malicious payload delivery, VirusTotal detections, credential theft, or destructive commands).');
+  } else {
+    lines.push('• One or more skills triggered high-risk security indicators (such as unattended command execution, suspicious remote hosts, obfuscated scripts, or sensitive credential targeting).');
+  }
+  if (hasBundledDeps) {
+    lines.push('• Pre-bundled node_modules dependencies were found inside the skill directory, which is a common supply-chain attack vector.');
+  }
+  lines.push('Inspect SKILL.md and all companion files carefully before trusting an AI coding agent with these instructions.');
+
+  box(lines.join('\n'), 'Security Risk Warning');
+
+  if (options.allowUnsafe) {
+    warn('Proceeding despite security risks because --allow-unsafe was provided.');
+    return true;
+  }
+
+  if (options.yes) {
+    error('Installation blocked due to security risk.');
+    hint(
+      'Inspect the skill before installing. To override at your own risk:',
+      formatAllowUnsafeCommand(source, options, explicitRepoInstall, entries)
+    );
+    process.exit(1);
+  }
+
+  let proceed = false;
+  try {
+    proceed = await confirm('Proceed with installation despite these security risks?', false);
+  } catch (err) {
+    if (err instanceof PromptInputClosedError) {
+      error('Installation blocked due to security risk. Rerun interactively to confirm or pass --allow-unsafe.');
+      hint(
+        'To install anyway at your own risk:',
+        formatAllowUnsafeCommand(source, { ...options, yes: true }, explicitRepoInstall, entries)
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
+
+  if (!proceed) {
+    cancelled('Installation cancelled due to security risk.');
+    return false;
+  }
+
+  warn('Continuing despite security findings at your own risk.');
   return true;
 }
 
