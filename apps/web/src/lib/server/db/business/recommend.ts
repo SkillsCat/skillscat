@@ -85,8 +85,8 @@ async function findFreshRelatedIds(
   const findIds = async () => {
     const matches = await db.prepare(`
       WITH recent AS (
-        SELECT id, trending_score, origin_relation_type FROM skills INDEXED BY skills_licensed_recent_idx
-        WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
+        SELECT id, trending_score, origin_relation_type FROM skills INDEXED BY skills_catalog_recent_idx
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
         ORDER BY (${firstPublishedSql()}) DESC, id LIMIT 48
       )
       SELECT r.id FROM recent r
@@ -108,7 +108,7 @@ async function findFreshRelatedIds(
 // recency and the source exclusion before taking the best twelve.
 const FRESH_RELATED_FROM = `
     FROM json_each(?) candidate CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-    WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
       AND s.id = candidate.value AND s.id <> ?
       AND (${firstPublishedSql('s')}) >= ? AND EXISTS (
       SELECT 1 FROM skill_categories sc WHERE sc.skill_id = s.id
@@ -450,8 +450,8 @@ async function loadRecommendPairSkillIds(
     ? await db.prepare(`
         WITH trending_pool AS MATERIALIZED (
           SELECT id, trending_score as trendingScore
-          FROM skills INDEXED BY skills_licensed_trending_idx
-          WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
+          FROM skills INDEXED BY skills_catalog_trending_idx
+          WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
           ORDER BY trending_score DESC
           LIMIT ?
         )
@@ -486,7 +486,7 @@ async function loadRecommendPairSkillIds(
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE sc1.category_slug = ?
           AND s.id = sc1.skill_id
-          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
         ORDER BY s.trending_score DESC
         LIMIT ?
       `).bind(pair.secondCategory, pair.firstCategory, RECOMMEND_PAIR_CACHE_FETCH_LIMIT).all<{ id: string }>();
@@ -546,7 +546,7 @@ async function loadRecommendMultiCategoryCandidates(
           SELECT
             ${skillColumnsBase}
           FROM skills s INDEXED BY skills_visibility_id_idx
-          WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+          WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
             AND s.id IN (${idPh})
         `).bind(...neededIds).all<RecommendSkillCandidateRow>();
         return hydrated.results;
@@ -631,7 +631,7 @@ export async function getLightweightRecommendedSkills(
     WITH seed_ids(priority, id) AS (VALUES ${rankedIdValues(seedIds)}), seeds AS (
       SELECT ${LIGHTWEIGHT_RANK_COLUMNS}
       FROM seed_ids seed CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible' AND s.id = seed.id
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible' AND s.id = seed.id
       ${seedIds.length > seedLimit ? 'ORDER BY seed.priority LIMIT ?' : ''}
     ), fresh AS (
       SELECT ${LIGHTWEIGHT_RANK_COLUMNS} ${FRESH_RELATED_FROM}
@@ -666,7 +666,7 @@ export async function getLightweightRecommendedSkills(
       ORDER BY a.rowid DESC LIMIT 1
     ) AS authorAvatar
     FROM ranked CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-    WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible' AND s.id = ranked.id
+    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible' AND s.id = ranked.id
     ORDER BY ranked.priority
   `).bind(...topIds).all<SkillListRow>(), 'hydrate selected cards and avatars');
 
@@ -796,7 +796,7 @@ export async function getRecommendedSkills(
         FROM matched_ids matched
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE s.id = matched.skillId
-          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
         ORDER BY matched.sharedCategoryCount DESC, s.trending_score DESC
         LIMIT ?
       `).bind(...discovery.orderedCategories, ...excludeIds, tier1Limit).all<RecommendSkillCandidateRow>(),
@@ -818,7 +818,7 @@ export async function getRecommendedSkills(
           ${SKILL_COLUMNS_BASE}
         , NULL as authorAvatar
         FROM skills s INDEXED BY skills_visibility_id_idx
-        WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
           AND s.id IN (${seedPh})
           AND s.id NOT IN (${exPh})
         ORDER BY s.trending_score DESC
@@ -884,7 +884,7 @@ export async function getRecommendedSkills(
         FROM matched_ids matched
         CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
         WHERE s.id = matched.skillId
-          AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+          AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
         ORDER BY matched.sharedCategoryCount DESC, s.trending_score DESC
         LIMIT ?
       `).bind(...discovery.fallbackCategories, ...excludeIds, tier1SupplementLimit).all<RecommendSkillCandidateRow>(),
@@ -903,8 +903,8 @@ export async function getRecommendedSkills(
         SELECT
           ${SKILL_COLUMNS_BASE}
         , NULL as authorAvatar
-        FROM skills s INDEXED BY skills_licensed_trending_idx
-        WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+        FROM skills s INDEXED BY skills_catalog_trending_idx
+        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
           AND s.id NOT IN (${exPh})
           AND EXISTS (
             SELECT 1
@@ -948,7 +948,7 @@ export async function getRecommendedSkills(
       FROM matched_ids matched
       CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
       WHERE s.id = matched.skillId
-        AND s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
+        AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
       ORDER BY matched.sharedTagCount DESC, s.trending_score DESC
       LIMIT ?
     `).bind(...skillTags, ...excludeIds, tier2Limit).all<RecommendSkillCandidateRow>(),

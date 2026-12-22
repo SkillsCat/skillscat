@@ -84,7 +84,11 @@ import {
   type CanonicalSkillCandidate,
 } from '../src/lib/server/skill/dedup';
 import { normalizeExtractedSkillTitle, stripYamlInlineComment } from '../src/lib/server/skill/title';
-import { buildSecurityContentFingerprint } from '../src/lib/server/security';
+import {
+  buildSecurityContentFingerprint,
+  classifySecurityFileKind,
+  isBundledDependencyPath,
+} from '../src/lib/server/security';
 import {
   buildSecurityAnalysisMessage,
   markSkillSecurityDirty,
@@ -114,7 +118,7 @@ import {
   getOrBuildRepositoryTreeIndex,
   type RepositoryTreeIndex,
 } from './shared/github-license';
-import { GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
+import { GITHUB_LICENSE_GRANT_SQL, isDiscoverableLicenseStatus, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
 import {
   assessSkillQuality,
   QUALITY_MAX_CONTENT_CHARS,
@@ -2396,6 +2400,46 @@ export function extractStoredFileShas(
   return shas;
 }
 
+function getIndexedBlobSecurityPriority(relativePath: string): number {
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const lower = normalized.toLowerCase();
+  if (lower === 'skill.md') return 0;
+  if (isBundledDependencyPath(normalized)) {
+    const kind = classifySecurityFileKind(normalized, isTextFile(normalized) ? 'text' : 'binary');
+    return kind === 'script' || kind === 'code' || kind === 'binary' ? 4 : 5;
+  }
+  const kind = classifySecurityFileKind(normalized, isTextFile(normalized) ? 'text' : 'binary');
+  if (kind === 'script' || kind === 'code') return 1;
+  if (kind === 'config' || kind === 'binary') return 2;
+  return 3;
+}
+
+/**
+ * Prioritize SKILL.md and first-party scripts/code/config ahead of bundled
+ * dependencies (e.g. node_modules/) so large dependency trees cannot push
+ * primary skill files past MAX_FILES while still preserving bundled-dependency
+ * evidence in the trailing slots.
+ */
+export function prioritizeScopedBlobsForIndexing<T extends { normPath: string }>(
+  scopedBlobs: readonly T[],
+  prefixLength: number
+): T[] {
+  if (scopedBlobs.length <= 1) {
+    return [...scopedBlobs];
+  }
+  return scopedBlobs
+    .map((blob, index) => {
+      const relativePath = prefixLength > 0 ? blob.normPath.slice(prefixLength) : blob.normPath;
+      return {
+        blob,
+        index,
+        priority: getIndexedBlobSecurityPriority(relativePath),
+      };
+    })
+    .sort((left, right) => left.priority - right.priority || left.index - right.index)
+    .map((entry) => entry.blob);
+}
+
 /**
  * Fetch all files from skill directory using GitHub Tree API
  */
@@ -2421,7 +2465,7 @@ async function fetchDirectoryFiles(
   const index = treeIndex ?? getOrBuildRepositoryTreeIndex(treeData);
   const normalizedScope = (skillPath || '').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
   const prefixLength = normalizedScope ? normalizedScope.length + 1 : 0;
-  const scopedBlobs = index.getBlobsForSkillPath(normalizedScope);
+  const scopedBlobs = prioritizeScopedBlobsForIndexing(index.getBlobsForSkillPath(normalizedScope), prefixLength);
 
   for (let i = 0; i < scopedBlobs.length; i++) {
     if (fileCount >= MAX_FILES) {
@@ -2926,7 +2970,7 @@ export async function createSkill(
           (SELECT id FROM organizations WHERE github_org_id = ? AND verified_at IS NOT NULL LIMIT 1),
           ${GITHUB_INDEX_VISIBILITY_SQL}, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
-          AND (? <> 'redistributable' OR ${GITHUB_LICENSE_GRANT_SQL})
+          AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})
       `)
         .bind(
           repo.owner.login, repo.name,
@@ -3014,7 +3058,7 @@ async function updateSkill(
   const updateGuard = {
     sql: `github_hidden_visibility IS NULL
       AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
-      AND (? <> 'redistributable' OR ${GITHUB_LICENSE_GRANT_SQL})`,
+      AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})`,
     values: [repository, license.status, repository, commitSha],
   };
 
@@ -3975,7 +4019,7 @@ async function processMessage(
       skillSlug = existingSkill.slug;
       log.log(`Updated canonical skill: ${skillId}`);
     } else {
-      const curationResult = license.status === 'redistributable' ? await checkAndConvertPrivateSkill(
+      const curationResult = isDiscoverableLicenseStatus(license.status) ? await checkAndConvertPrivateSkill(
         fullHash,
         exactBundleFingerprint,
         repo,

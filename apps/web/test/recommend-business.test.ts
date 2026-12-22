@@ -98,14 +98,14 @@ function createRecommendDb(): DatabaseSync {
       updated_at INTEGER NOT NULL DEFAULT 0
     );
 
-    CREATE INDEX skills_licensed_recent_idx ON skills (${firstPublishedSql()} DESC, id) WHERE visibility = 'public';
+    CREATE INDEX skills_catalog_recent_idx ON skills (${firstPublishedSql()} DESC, id) WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
     CREATE INDEX skills_visibility_id_idx
       ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_licensed_trending_idx
+    CREATE INDEX skills_catalog_trending_idx
       ON skills (trending_score DESC, id)
-      WHERE visibility = 'public';
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
     CREATE INDEX skills_repo_visibility_trending_idx
       ON skills (repo_owner, visibility, trending_score DESC);
     CREATE INDEX authors_username_idx
@@ -364,7 +364,7 @@ describe('orderRecommendDiscoveryCategories', () => {
       // hydration queries remain.
       expect(secondDb.queries.some((sql) => sql.includes('WITH trending_pool AS MATERIALIZED'))).toBe(false);
       expect(secondDb.queries.some((sql) => sql.includes('JOIN skill_categories sc2'))).toBe(false);
-      expect(secondDb.queries.some((sql) => sql.includes('FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = \'public\' AND s.license_status = \'redistributable\' AND s.quality_status = \'eligible\' AND s.id IN'))).toBe(true);
+      expect(secondDb.queries.some((sql) => sql.includes("FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible' AND s.id IN"))).toBe(true);
     } finally {
       if (originalCaches === undefined) {
         delete globalRef.caches;

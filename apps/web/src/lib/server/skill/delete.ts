@@ -324,7 +324,7 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
     const statements = [
       ...revokePublicDiscoveryStatements(
         db,
-        "SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status = 'redistributable'",
+        "SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')",
         [skill.id]
       ),
       deleteStatement,

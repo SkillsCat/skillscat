@@ -99,10 +99,10 @@ function createCategoryStatsDb(): DatabaseSync {
       ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_licensed_public_rank_idx
-      ON skills (trending_score DESC, id)
-      WHERE visibility = 'public' AND license_status = 'redistributable';
-    CREATE INDEX skills_licensed_category_rank_idx
+    CREATE INDEX skills_catalog_public_rank_idx
+      ON skills (trending_score DESC, id, license_status, visibility)
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
+    CREATE INDEX skills_catalog_category_rank_idx
       ON skills (
         CASE
           WHEN classification_method = 'direct' THEN 0
@@ -111,9 +111,11 @@ function createCategoryStatsDb(): DatabaseSync {
           ELSE 3
         END ASC,
         trending_score DESC,
-        id
+        id,
+        license_status,
+        visibility
       )
-      WHERE visibility = 'public' AND license_status = 'redistributable';
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
   `);
 
   return sqlite;
@@ -283,14 +285,14 @@ describe('category public stats', () => {
     const db = new SqliteD1Database(sqlite);
     await syncCategoryPublicStats(db as never, ['broad'], 5000);
 
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_licensed_public_rank_idx'))).toBe(true);
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_licensed_category_rank_idx'))).toBe(true);
+    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_catalog_public_rank_idx'))).toBe(true);
+    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_catalog_category_rank_idx'))).toBe(true);
 
     const trendingPlan = sqlite.prepare(`
       EXPLAIN QUERY PLAN
       SELECT s.id
-      FROM skills s INDEXED BY skills_licensed_public_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      FROM skills s INDEXED BY skills_catalog_public_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -300,15 +302,15 @@ describe('category public stats', () => {
       LIMIT 96
     `).all() as { detail: string }[];
     expect(trendingPlan.some((row) => (
-      row.detail.includes('COVERING INDEX skills_licensed_public_rank_idx')
+      row.detail.includes('COVERING INDEX skills_catalog_public_rank_idx')
     ))).toBe(true);
     expect(trendingPlan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);
 
     const plan = sqlite.prepare(`
       EXPLAIN QUERY PLAN
       SELECT s.id
-      FROM skills s INDEXED BY skills_licensed_category_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      FROM skills s INDEXED BY skills_catalog_category_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -324,7 +326,7 @@ describe('category public stats', () => {
       LIMIT 96
     `).all() as { detail: string }[];
 
-    expect(plan.some((row) => row.detail.includes('skills_licensed_category_rank_idx'))).toBe(true);
+    expect(plan.some((row) => row.detail.includes('skills_catalog_category_rank_idx'))).toBe(true);
     expect(plan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);
   });
 

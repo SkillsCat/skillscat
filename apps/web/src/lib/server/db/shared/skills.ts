@@ -1,5 +1,6 @@
 import type { FileNode, SkillCardData } from '$lib/types';
 import type { CachedSkillCardRaw, CategoryRow, SkillListRow } from '$lib/server/db/shared/types';
+import { queryAllWithSecurityGate, type SecurityGateJoinColumns } from '$lib/server/security/gate';
 
 export function parseFileTree(fileStructureRaw: string | null): FileNode[] {
   if (!fileStructureRaw) return [];
@@ -40,27 +41,49 @@ export async function hydrateCachedSkills(
   const skillIds = skills.map((s) => s.id);
   const placeholders = skillIds.map(() => '?').join(',');
 
-  const result = await db.prepare(`
-    SELECT
-      s.id, s.name, s.slug, s.description, s.stars, s.forks, s.trending_score AS trendingScore,
-      s.repo_owner as repoOwner,
-      s.repo_name as repoName,
-      COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
-      a.avatar_url as authorAvatar
-    FROM skills s INDEXED BY skills_visibility_id_idx
-    LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+  type HydratedRow = {
+    id: string; name: string; slug: string; description: string | null; stars: number; forks: number; trendingScore: number;
+    repoOwner: string;
+    repoName: string;
+    updatedAt: number;
+    authorAvatar: string | null;
+  } & SecurityGateJoinColumns;
+
+  const whereClause = `
+    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
       ${requireQuality ? "AND s.quality_status = 'eligible'" : ''}
       AND s.id IN (${placeholders})
-  `)
-    .bind(...skillIds)
-    .all<{
-      id: string; name: string; slug: string; description: string | null; stars: number; forks: number; trendingScore: number;
-      repoOwner: string;
-      repoName: string;
-      updatedAt: number;
-      authorAvatar: string | null;
-    }>();
+  `;
+  const rows = await queryAllWithSecurityGate<HydratedRow>(
+    db,
+    `
+      SELECT
+        s.id, s.name, s.slug, s.description, s.stars, s.forks, s.trending_score AS trendingScore,
+        s.repo_owner as repoOwner,
+        s.repo_name as repoName,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        a.avatar_url as authorAvatar,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats
+      FROM skills s INDEXED BY skills_visibility_id_idx
+      LEFT JOIN authors a ON s.repo_owner = a.username
+      LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
+      ${whereClause}
+    `,
+    `
+      SELECT
+        s.id, s.name, s.slug, s.description, s.stars, s.forks, s.trending_score AS trendingScore,
+        s.repo_owner as repoOwner,
+        s.repo_name as repoName,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        a.avatar_url as authorAvatar
+      FROM skills s INDEXED BY skills_visibility_id_idx
+      LEFT JOIN authors a ON s.repo_owner = a.username
+      ${whereClause}
+    `,
+    skillIds
+  );
 
   const skillMap = new Map<string, {
     name: string; slug: string; description: string | null; stars: number; forks: number; trendingScore: number;
@@ -70,7 +93,7 @@ export async function hydrateCachedSkills(
     authorAvatar?: string;
   }>();
 
-  for (const row of result.results || []) {
+  for (const row of rows) {
     skillMap.set(row.id, {
       name: row.name, slug: row.slug, description: row.description, stars: row.stars, forks: row.forks, trendingScore: row.trendingScore,
       repoOwner: row.repoOwner,

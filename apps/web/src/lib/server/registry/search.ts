@@ -5,6 +5,7 @@ import { normalizeSearchText } from '$lib/server/ranking/search-precompute';
 import { buildPrefixRange, type PrefixRange } from '$lib/server/text/prefix-range';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
 import { schedulePublicSkillVisibilityRecheck } from '$lib/server/skill/visibility';
+import { filterUnblockedSkills } from '$lib/server/security/gate';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -307,13 +308,13 @@ function buildVisibilityFilter(
 ): { sql: string; params: Array<string | number> } {
   if (!access.userId && !access.orgId) {
     return {
-      sql: `${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status = 'redistributable'`,
+      sql: `${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status NOT IN ('restricted', 'unavailable')`,
       params: []
     };
   }
 
   const params: Array<string | number> = [];
-  const privatePredicates: string[] = [`${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status = 'redistributable'`];
+  const privatePredicates: string[] = [`${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status NOT IN ('restricted', 'unavailable')`];
 
   if (access.userId) {
     privatePredicates.push(`(${tableAlias}.owner_id = ? AND ${tableAlias}.org_id IS NULL)`);
@@ -582,7 +583,8 @@ async function fetchSearchTermResults(
       authorAvatar: row.authorAvatar || undefined,
     }));
 
-  return { skills, total };
+  const safeSkills = await filterUnblockedSkills(db, skills);
+  return { skills: safeSkills, total };
 }
 
 async function fetchSimpleSearchResults(
@@ -732,5 +734,6 @@ async function fetchSimpleSearchResults(
       authorAvatar: row.authorAvatar || undefined,
     }));
 
-  return { skills, total };
+  const safeSkills = await filterUnblockedSkills(db, skills);
+  return { skills: safeSkills, total };
 }

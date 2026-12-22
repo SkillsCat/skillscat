@@ -174,7 +174,7 @@ describe('sitemap snapshot policy', () => {
     const r2Get = vi.fn();
 
     const response = await createCachedSitemapResponse({
-      cacheKey: 'sitemap:v5:core:licensed-v1:xml',
+      cacheKey: 'sitemap:v5:core:catalog-v1:xml',
       ttl: 86400,
       cacheControl: 'public, max-age=3600, s-maxage=86400',
       debugTag: 'core',

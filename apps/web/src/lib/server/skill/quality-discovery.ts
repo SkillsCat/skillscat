@@ -7,8 +7,8 @@ export async function countQualityEligibleSkills(db: D1Database): Promise<number
   // Public list browsing is capped at 100 pages of 24 items.
   const row = await db.prepare(`
     SELECT COUNT(*) AS total FROM (
-      SELECT id FROM skills INDEXED BY skills_licensed_trending_idx
-      WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible' LIMIT 2400
+      SELECT id FROM skills INDEXED BY skills_catalog_trending_idx
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' LIMIT 2400
     )
   `).first<{ total: number }>();
   return row?.total ?? 0;
@@ -25,12 +25,12 @@ export async function filterQualityEligibleSkills<T extends { id: string; stars?
     const rows = await db.prepare(`
       SELECT id, stars, forks FROM skills INDEXED BY skills_visibility_id_idx
       WHERE id IN (SELECT value FROM json_each(?))
-        AND visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
+        AND visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
     `).bind(serialized).all<{ id: string; stars: number | null; forks: number | null }>();
     return rows.results;
   };
   const rows = !waitUntil || typeof caches === 'undefined' ? await load() : (await getCached(
-    'quality:eligible:licensed:v1:' + await computeSha256Hex(serialized), load, 60,
+    'quality:eligible:catalog:v1:' + await computeSha256Hex(serialized), load, 60,
     { waitUntil, allowLegacyFallback: false, revision: await getLicenseDiscoveryRevision(db) }
   )).data;
   const eligible = new Map(rows.map(row => [row.id, row]));

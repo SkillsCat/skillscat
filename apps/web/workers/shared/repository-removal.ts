@@ -7,7 +7,7 @@ import { checkPublicRepository } from './github-availability';
 export async function markRepositoryUnavailable(db: D1Database, owner: string, name: string) {
   const key = `${owner}/${name}`.toLowerCase();
   const publicRows = `SELECT id FROM skills INDEXED BY skills_github_repo_metrics_idx WHERE ${GITHUB_REPO_FILTER}
-    AND github_hidden_visibility IS NULL AND visibility = 'public' AND license_status = 'redistributable'`;
+    AND github_hidden_visibility IS NULL AND visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')`;
   const results = await db.batch([
     ...revokePublicDiscoveryStatements(db, publicRows, [owner, name]),
     // Remember historical private/unlisted choices even on rows indexed before OAuth linking.

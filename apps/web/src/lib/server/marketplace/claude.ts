@@ -243,8 +243,8 @@ async function fetchMarketplaceSkills(db: D1Database): Promise<MarketplaceSkillR
       s.skill_path as skillPath,
       s.github_url as githubUrl,
       s.commit_sha as commitSha
-    FROM skills s INDEXED BY skills_licensed_public_rank_idx
-    WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+    FROM skills s INDEXED BY skills_catalog_public_rank_idx
+    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
       AND s.source_type = 'github'
       AND s.repo_owner IS NOT NULL
       AND s.repo_owner != ''

@@ -253,7 +253,7 @@ export const DELETE: RequestHandler = async ({ params, platform, request, locals
       const statements: D1PreparedStatement[] = [
         ...revokePublicDiscoveryStatements(
           db,
-          `SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status = 'redistributable'`,
+          `SELECT id FROM skills WHERE id = ? AND visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')`,
           [skill.id]
         ),
         db

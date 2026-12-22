@@ -27,7 +27,7 @@ export const SITEMAP_INDEX_CACHE_TTL = 86400;
 export const SITEMAP_DYNAMIC_CACHE_TTL = 86400;
 export const SITEMAP_RECENT_CACHE_TTL = 900;
 export const SITEMAP_CORE_CACHE_TTL = 86400;
-export const SITEMAP_CORE_CACHE_KEY = getSitemapXmlCacheKey('core:licensed-v1');
+export const SITEMAP_CORE_CACHE_KEY = getSitemapXmlCacheKey('core:catalog-v1');
 export const DEFAULT_SITEMAP_REFRESH_MIN_INTERVAL_SECONDS = 3600;
 export const SITEMAP_HOT_CACHE_TTL_BUFFER_SECONDS = 300;
 export const SITEMAP_FULL_SNAPSHOT_MAX_AGE_SECONDS = 26 * 60 * 60;
@@ -358,9 +358,9 @@ export async function getExpandedCoreSitemapPages(
   const publicSkillsRow = await db.prepare(`
     WITH bounded_skills AS (
       SELECT ${buildSkillFreshnessExpr()} AS freshness_ts
-      FROM skills s INDEXED BY skills_licensed_recent_idx
+      FROM skills s INDEXED BY skills_catalog_recent_idx
       WHERE s.visibility = 'public'
-        AND s.license_status = 'redistributable'
+        AND s.license_status NOT IN ('restricted', 'unavailable')
         AND s.quality_status = 'eligible'
       ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
       LIMIT ?

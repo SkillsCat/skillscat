@@ -132,7 +132,7 @@ describe('license-only upstream changes and Cloudflare work', () => {
     } finally { sqlite.close(); }
   });
 
-  it('holds siblings that inherited a deleted root grant and preserves independent declarations', async () => {
+  it('queues recheck for siblings that inherited a deleted root grant without busting discovery revision', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
       const remote = upstream(['one','two','independent']);
@@ -145,7 +145,7 @@ describe('license-only upstream changes and Cloudflare work', () => {
       }
       await auditSkillLicenses(githubEnv(db), 1000);
       expect(sqlite.prepare("SELECT id FROM skills WHERE license_status='redistributable'").all()).toEqual([{ id: 'independent' }]);
-      expect(await readLicenseDiscoveryRevision(db)).toBe(1);
+      expect(await readLicenseDiscoveryRevision(db)).toBe(0);
       await auditSkillLicenses(githubEnv(db), 2000);
       expect(sqlite.prepare("SELECT count(*) AS n FROM skills WHERE license_status='unknown'").get()?.n).toBe(2);
     } finally { sqlite.close(); }

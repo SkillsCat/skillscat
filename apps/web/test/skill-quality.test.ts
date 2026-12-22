@@ -28,7 +28,8 @@ function database() {
     source_type TEXT DEFAULT 'upload', content_hash TEXT, commit_sha TEXT, file_structure TEXT,
     readme TEXT, stars INTEGER DEFAULT 0, forks INTEGER DEFAULT 0, trending_score REAL DEFAULT 0,
     download_count_90d INTEGER DEFAULT 0, download_count_30d INTEGER DEFAULT 0,
-    first_published_at INTEGER, created_at INTEGER, indexed_at INTEGER, last_commit_at INTEGER, updated_at INTEGER
+    first_published_at INTEGER, created_at INTEGER, indexed_at INTEGER, last_commit_at INTEGER, updated_at INTEGER,
+    classification_method TEXT
   );
   CREATE TABLE category_public_stats(category_slug TEXT PRIMARY KEY);
   CREATE TABLE authors (username TEXT, avatar_url TEXT);
@@ -38,6 +39,7 @@ function database() {
   // Exercise the Drizzle-generated migration, including its real partial indexes.
   sqlite.exec(readFileSync(new URL('../migrations/0035_productive_tombstone.sql', import.meta.url), 'utf8'));
   sqlite.exec(readFileSync(new URL('../migrations/0040_skill_discovery_licenses.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0044_catalog_blocklist_license_indexes.sql', import.meta.url), 'utf8'));
   const queries: string[] = [];
   const db = {
     prepare(sql: string) {
@@ -106,10 +108,10 @@ describe('discovery quality and cost', () => {
     const second = await getRecentSkillsPaginated({ DB: db }, 2, 24);
     expect(first.total).toBe(26);
     expect(second.skills.map((s) => s.id)).toEqual(['2', '1']);
-    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN SELECT id FROM skills INDEXED BY skills_licensed_recent_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status = 'redistributable'
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN SELECT id FROM skills INDEXED BY skills_catalog_recent_idx
+      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status NOT IN ('restricted', 'unavailable')
       ORDER BY CASE WHEN first_published_at IS NOT NULL THEN first_published_at WHEN created_at IS NOT NULL THEN created_at ELSE indexed_at END DESC, id LIMIT 24`).all();
-    expect(JSON.stringify(plan)).toContain('skills_licensed_recent_idx');
+    expect(JSON.stringify(plan)).toContain('skills_catalog_recent_idx');
     expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
     sqlite.close();
   });

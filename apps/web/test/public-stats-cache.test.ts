@@ -45,7 +45,7 @@ function createSkill(index: number) {
 describe('public stats cache', () => {
   it('serves public skill totals from R2 without counting skills', async () => {
     const r2 = createR2({
-      'cache/lists/test/stats/licensed-public-v1.json': JSON.stringify({
+      'cache/lists/test/stats/catalog-public-v1.json': JSON.stringify({
         data: { totalSkills: 42 },
         generatedAt: Date.now(),
       }),
@@ -63,7 +63,7 @@ describe('public stats cache', () => {
 
   it('serves public skill totals from R2 without a DB binding', async () => {
     const r2 = createR2({
-      'cache/lists/test/stats/licensed-public-v1.json': JSON.stringify({
+      'cache/lists/test/stats/catalog-public-v1.json': JSON.stringify({
         data: { totalSkills: 42 },
         generatedAt: Date.now(),
       }),
@@ -77,7 +77,7 @@ describe('public stats cache', () => {
     const generatedAt = Date.now();
     const now = vi.spyOn(Date, 'now').mockReturnValue(generatedAt + 59 * 60_000);
     try {
-      const r2 = createR2({ 'cache/stats/licensed-public-v1.json': JSON.stringify({ data: { totalSkills: 42 }, generatedAt }) });
+      const r2 = createR2({ 'cache/stats/catalog-public-v1.json': JSON.stringify({ data: { totalSkills: 42 }, generatedAt }) });
       const db = { prepare: vi.fn(() => ({ first: async () => ({ total: 43 }) })) };
       const env = { R2: r2, DB: db as never };
       expect(await getStats(env)).toEqual({ totalSkills: 42 });
@@ -98,7 +98,7 @@ describe('public stats cache', () => {
     const now = Date.now();
     const cachedSkills = Array.from({ length: 24 }, (_, index) => createSkill(index + 1));
     const r2 = createR2({
-      'cache/lists/test/top-licensed-v1.json': JSON.stringify({
+      'cache/lists/test/top-catalog-v1.json': JSON.stringify({
         data: cachedSkills,
         generatedAt: now,
       }),
@@ -158,7 +158,7 @@ describe('public stats cache', () => {
     const cachedSkills = Array.from({ length: 24 }, (_, index) => createSkill(index + 1));
     const liveRows = Array.from({ length: 25 }, (_, index) => createSkill(index + 2));
     const r2 = createR2({
-      'cache/lists/test/top-licensed-v1.json': JSON.stringify({
+      'cache/lists/test/top-catalog-v1.json': JSON.stringify({
         data: cachedSkills,
         generatedAt: now,
       }),
@@ -185,7 +185,7 @@ describe('public stats cache', () => {
           };
         }
 
-        if (sql.includes('FROM skills INDEXED BY skills_licensed_top_idx')) {
+        if (sql.includes('FROM skills INDEXED BY skills_catalog_top_idx')) {
           return {
             bind: () => ({
               all: async () => ({ results: liveRows }),
@@ -220,7 +220,7 @@ describe('public stats cache', () => {
     const now = Date.now();
     const liveRows = Array.from({ length: 25 }, (_, index) => createSkill(index + 1));
     const r2 = createR2({
-      'cache/lists/test/top-licensed-v1.json': JSON.stringify({
+      'cache/lists/test/top-catalog-v1.json': JSON.stringify({
         data: [createSkill(1)],
         generatedAt: now,
       }),
@@ -231,7 +231,7 @@ describe('public stats cache', () => {
     });
     const db = {
       prepare: vi.fn((sql: string) => {
-        if (sql.includes('FROM skills INDEXED BY skills_licensed_top_idx')) {
+        if (sql.includes('FROM skills INDEXED BY skills_catalog_top_idx')) {
           return {
             bind: () => ({
               all: async () => ({ results: liveRows }),

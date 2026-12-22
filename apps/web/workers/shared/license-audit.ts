@@ -10,8 +10,9 @@ import { flattenFileTree } from '../../src/lib/server/skill/r2-bundle';
 import { computeSha256Hex } from '../../src/lib/server/skill/dedup';
 import type { FileNode } from '../../src/lib/types';
 import {
-  assessLicenseFile, assessSkillLicense, assessLicenseDeclaration, isLicenseFile, LICENSE_TEXT_LIMIT,
-  GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, unknownLicense, type LicenseAssessment,
+  assessLicenseFile, assessSkillLicense, assessLicenseDeclaration, isDiscoverableLicenseStatus, isLicenseFile,
+  LICENSE_TEXT_LIMIT, GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, unavailableLicense, unknownLicense,
+  type LicenseAssessment,
 } from '../../src/lib/server/skill/license';
 import { GithubLicenseReader } from './github-license';
 import type { IndexingEnv } from './types';
@@ -77,7 +78,7 @@ async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessme
       }
     }
   }
-  if (!markdown) return unknownLicense('missing_skill');
+  if (!markdown) return unavailableLicense('missing_skill');
 
   const rootNotice = notices.find(file => !file.source.includes('/'));
   let bundle: LicenseAssessment;
@@ -128,7 +129,7 @@ export async function auditSkillLicenses(
     `).bind(now).all<AuditRow>();
     candidates = [...due.results, ...candidates.slice(0, LICENSE_AUDIT_BATCH - due.results.length)];
   }
-  const counts = { reviewed: 0, redistributable: 0, restricted: 0, unknown: 0, pending: 0, deferred: 0,
+  const counts = { reviewed: 0, redistributable: 0, restricted: 0, unavailable: 0, unknown: 0, pending: 0, deferred: 0,
     eligibilityChanges: 0, repositoryWithdrawals: 0, unchanged: 0, githubRequests: 0 };
   if (!candidates.length) return counts;
   const repositories = candidates.flatMap(row => row.source_type === 'github' && row.repo_owner && row.repo_name
@@ -191,20 +192,21 @@ export async function auditSkillLicenses(
         head = publicRepo?.headSha ?? meta?.defaultBranchRef?.target?.oid ?? null;
         const canonicalName = publicRepo ? publicRepo.ownerLogin + '/' + publicRepo.name : meta?.nameWithOwner;
         if (!meta && !publicRepo) {
-          // Never revoke an already-granted skill on a transient GitHub failure
-          // or unconfirmed missing lookup; defer to avoid head-of-line starvation.
-          if (row.license_status === 'redistributable') {
+          // Never change a previously resolved skill status (either an existing
+          // grant or a hidden restricted/unavailable state) on a transient GitHub
+          // failure; defer to avoid head-of-line starvation.
+          if (row.license_status !== 'pending') {
             counts.deferred++;
             writes.push(env.DB.prepare(`
               UPDATE skills SET license_next_check_at = ?
-              WHERE id = ? AND license_status = 'redistributable' AND license_next_check_at = ? AND github_hidden_visibility IS NULL
-            `).bind(now + 3_600_000, row.id, row.license_next_check_at));
+              WHERE id = ? AND license_status = ? AND license_next_check_at = ? AND github_hidden_visibility IS NULL
+            `).bind(now + 3_600_000, row.id, row.license_status, row.license_next_check_at));
             continue;
           }
           license = { status: 'pending', label: null, source: 'github_unavailable' };
         } else if (!reader || !row.repo_owner || !row.repo_name || (!publicRepo && meta?.visibility !== 'PUBLIC')
           || canonicalName?.toLowerCase() !== key) {
-          license = unknownLicense('source_unavailable');
+          license = unavailableLicense('source_unavailable');
           head = null;
         } else if (!head || !row.commit_sha) {
           license = unknownLicense('missing_revision');
@@ -225,9 +227,13 @@ export async function auditSkillLicenses(
           license = await reader.review(head, row.skill_path || '');
           const root = await reader.observeCurrentRoot(env.DB, head, now, row.license_status === 'redistributable' ? row.license_source : null);
           counts.repositoryWithdrawals += root.withdrawn;
-          if (root.coversPreviousGrant && row.license_status === 'redistributable') continue;
-          const provenIndexedGrant = row.license_status === 'redistributable' && row.license_checked_commit === row.commit_sha;
-          if (license.status === 'redistributable' && head !== row.commit_sha && !provenIndexedGrant) {
+          if (root.coversPreviousGrant && isDiscoverableLicenseStatus(row.license_status)) continue;
+          const provenIndexed = row.license_checked_commit === row.commit_sha && isDiscoverableLicenseStatus(row.license_status);
+          const needsIndexedCheck = (license.status === 'redistributable' || row.license_status === 'restricted')
+            && isDiscoverableLicenseStatus(license.status)
+            && head !== row.commit_sha
+            && !provenIndexed;
+          if (needsIndexedCheck) {
             reviewedRevision = row.commit_sha;
             license = await reader.review(row.commit_sha, row.skill_path || '');
           }
@@ -237,32 +243,47 @@ export async function auditSkillLicenses(
     } catch (error) {
       if (error instanceof LicenseBudgetExhausted || exhausted) {
         counts.deferred++;
-        // Hold a previously granted skill if we actually saw a different head.
-        // Untouched legacy rows retain their place for the next time slice.
+        // Preserve untouched rows (including hidden restricted/unavailable rows)
+        // for the next time slice; only downgrade a previously granted skill to
+        // pending if we actually observed a different head.
         if (row.license_status !== 'redistributable' || !head || head === row.license_checked_head) continue;
       } else {
         console.warn('License audit deferred for', row.id, error);
-        // If no upstream head change was observed, keep an existing grant intact
-        // and retry in an hour instead of revoking and busting sitewide caches.
-        if (row.license_status === 'redistributable' && (!head || head === row.license_checked_head)) {
+        // Never reopen a restricted/unavailable skill on transient errors, and
+        // keep an existing grant intact when no upstream head change was seen.
+        if (
+          row.license_status === 'restricted'
+          || row.license_status === 'unavailable'
+          || (row.license_status === 'redistributable' && (!head || head === row.license_checked_head))
+        ) {
           counts.deferred++;
           writes.push(env.DB.prepare(`
             UPDATE skills SET license_next_check_at = ?
-            WHERE id = ? AND license_status = 'redistributable' AND license_next_check_at = ?
-          `).bind(now + 3_600_000, row.id, row.license_next_check_at));
+            WHERE id = ? AND license_status = ? AND license_next_check_at = ?
+          `).bind(now + 3_600_000, row.id, row.license_status, row.license_next_check_at));
           continue;
         }
       }
       license = { status: 'pending', label: null, source: 'evidence_unavailable' };
     }
-    const grant = license.status === 'redistributable' && row.source_type === 'github';
+    const checkGithubBlock = isDiscoverableLicenseStatus(license.status) && row.source_type === 'github' && Boolean(row.repo_owner && row.repo_name);
+    const blockGuardSql = !checkGithubBlock
+      ? ''
+      : head
+        ? 'AND ' + GITHUB_LICENSE_GRANT_SQL
+        : 'AND NOT EXISTS (SELECT 1 FROM github_license_blocks WHERE repository = ? AND blocked = 1)';
+    const blockGuardValues = !checkGithubBlock
+      ? []
+      : head
+        ? [(row.repo_owner + '/' + row.repo_name).toLowerCase(), head]
+        : [(row.repo_owner + '/' + row.repo_name).toLowerCase()];
     const expected = {
       sql: `source_type = ? AND slug = ? AND repo_owner IS ? AND repo_name IS ? AND skill_path IS ?
         AND commit_sha IS ? AND content_hash IS ? AND last_commit_at IS ?
-        AND license_checked_at IS ? AND license_next_check_at = ? ${grant ? 'AND ' + GITHUB_LICENSE_GRANT_SQL : ''}`,
+        AND license_checked_at IS ? AND license_next_check_at = ? ${blockGuardSql}`,
       values: [row.source_type, row.slug, row.repo_owner, row.repo_name, row.skill_path, row.commit_sha,
         row.content_hash, row.last_commit_at, row.license_checked_at, row.license_next_check_at,
-        ...(grant ? [(row.repo_owner + '/' + row.repo_name).toLowerCase(), head] : [])],
+        ...blockGuardValues],
     };
     const update = env.DB.prepare(`
       UPDATE skills SET license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = ?,
@@ -270,7 +291,7 @@ export async function auditSkillLicenses(
       WHERE id = ? AND ${expected.sql}
     `).bind(license.status, license.label, license.source, now, nextLicenseCheck(license, row.source_type, now),
       head, head ? row.commit_sha : null, row.id, ...expected.values);
-    const changed = (row.license_status === 'redistributable') !== (license.status === 'redistributable');
+    const changed = isDiscoverableLicenseStatus(row.license_status) !== isDiscoverableLicenseStatus(license.status);
     if (changed) writes.push(...licenseChangeStatements(env.DB, row.id, license.status, expected));
     outcomes.push({ index: writes.length, status: license.status, changed, renewal: false });
     writes.push(update);

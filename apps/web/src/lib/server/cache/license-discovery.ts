@@ -1,3 +1,9 @@
+import {
+  discoverableLicenseStatusSql,
+  hiddenLicenseStatusSql,
+  isDiscoverableLicenseStatus,
+} from '../skill/license';
+
 // A lease has a fixed deadline shared by the Worker and its anonymous CDN response.
 export const LICENSE_REVISION_TTL_MS = 30_000;
 interface RevisionLease { revision: Promise<number>; expiresAt: number }
@@ -49,11 +55,11 @@ export function licenseChangeStatements(
   db: D1Database, skillId: string, nextStatus: string,
   expected?: { sql: string; values: Array<string | number | null> }
 ) {
-  const grant = nextStatus === 'redistributable';
+  const discoverable = isDiscoverableLicenseStatus(nextStatus);
   const changed = `SELECT id FROM skills WHERE id = ? AND visibility = 'public'
-    AND license_status ${grant ? '<>' : '='} 'redistributable' ${expected ? 'AND ' + expected.sql : ''}`;
+    AND ${discoverable ? hiddenLicenseStatusSql() : discoverableLicenseStatusSql()} ${expected ? 'AND ' + expected.sql : ''}`;
   const values = [skillId, ...(expected?.values ?? [])];
-  if (!grant) return revokePublicDiscoveryStatements(db, changed, values);
+  if (!discoverable) return revokePublicDiscoveryStatements(db, changed, values);
   return [db.prepare(`
     UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
     WHERE category_slug IN (SELECT category_slug FROM skill_categories WHERE skill_id IN (${changed}))

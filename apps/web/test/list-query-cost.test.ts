@@ -62,11 +62,11 @@ function createListDb(): DatabaseSync {
     CREATE INDEX skills_visibility_id_idx ON skills (visibility, id);
     CREATE INDEX skills_visibility_trending_desc_idx
       ON skills (visibility, trending_score DESC);
-    CREATE INDEX skills_licensed_trending_idx
+    CREATE INDEX skills_catalog_trending_idx
       ON skills (trending_score DESC, id)
-      WHERE visibility = 'public';
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
 
-    CREATE INDEX skills_licensed_recent_idx ON skills ((${firstPublishedSql()}) DESC, id) WHERE visibility = 'public';
+    CREATE INDEX skills_catalog_recent_idx ON skills ((${firstPublishedSql()}) DESC, id) WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
     CREATE TABLE authors (
       username TEXT PRIMARY KEY NOT NULL,
       avatar_url TEXT
@@ -170,7 +170,7 @@ describe('public list query cost guards', () => {
       'skill-26',
     ]);
     const listQuery = db.queries.find((sql) => sql.includes('WITH ranked AS'));
-    expect(listQuery).toContain('INDEXED BY skills_licensed_trending_idx');
+    expect(listQuery).toContain('INDEXED BY skills_catalog_trending_idx');
     expect(listQuery?.indexOf('LIMIT 240')).toBeLessThan(listQuery?.indexOf('FROM candidates') ?? 0);
 
     const plan = sqlite.prepare(`
@@ -187,8 +187,8 @@ describe('public list query cost guards', () => {
           forks,
           trending_score as trendingScore,
           COALESCE(last_commit_at, updated_at) as updatedAt
-        FROM skills INDEXED BY skills_licensed_trending_idx
-        WHERE visibility = 'public'
+        FROM skills INDEXED BY skills_catalog_trending_idx
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
         ORDER BY trending_score DESC
         LIMIT 6 OFFSET 0
       )
@@ -198,7 +198,7 @@ describe('public list query cost guards', () => {
         ON ranked.repoOwner = a.username
     `).all() as { detail: string }[];
 
-    expect(plan.some((row) => row.detail.includes('skills_licensed_trending_idx'))).toBe(true);
+    expect(plan.some((row) => row.detail.includes('skills_catalog_trending_idx'))).toBe(true);
     expect(plan.some((row) => row.detail.includes('authors_username_idx'))).toBe(true);
     expect(plan.some((row) => /^SCAN skills$/u.test(row.detail))).toBe(false);
     expect(plan.some((row) => row.detail.includes('TEMP B-TREE'))).toBe(false);

@@ -4,7 +4,7 @@ import { observeRootLicense, type ObserveRootLicenseResult } from './repository-
 import { decodeBase64ToUtf8 } from './utils/text';
 import type { GitHubTreeItem, GitHubTreeResponse } from './types';
 import {
-  assessLicenseFile, assessSkillLicense, isLicenseFile, LICENSE_TEXT_LIMIT, unknownLicense,
+  assessLicenseFile, assessSkillLicense, isLicenseFile, LICENSE_TEXT_LIMIT, unavailableLicense, unknownLicense,
   type LicenseAssessment,
 } from '../../src/lib/server/skill/license';
 
@@ -329,7 +329,7 @@ export class GithubLicenseReader {
       }
     }
     const key = head + ':' + (notice?.status ?? 'absent') + ':' + (notice?.source ?? removed ?? '');
-    const mayCoverPreviousGrant = Boolean(removed || (notice && notice.status !== 'redistributable'));
+    const mayCoverPreviousGrant = Boolean(removed || notice?.status === 'restricted');
     const previous = this.observations.get(key);
     if (previous) {
       const prior = await previous;
@@ -390,7 +390,7 @@ export class GithubLicenseReader {
     }
     this.validatedTrees.add(ref);
     const md = treeIndex.exactSkillMdByDir.get(skillPath);
-    if (!md || !REGULAR_BLOB_MODE.test(md.mode)) return unknownLicense('missing_skill');
+    if (!md || !REGULAR_BLOB_MODE.test(md.mode)) return unavailableLicense('missing_skill');
     const markdown = indexed?.markdown ?? await this.loadText(md, 512 * 1024, ref);
     if (!markdown) return unknownLicense(md.path);
 
@@ -418,9 +418,10 @@ export class GithubLicenseReader {
       const notice = assessLicenseFile(content, entry.path);
       notices.push(notice);
       // GitHub's license endpoint may recognize just one of several root
-      // notices, or return 404 for a custom license visible in the Git tree.
-      if (!entry.path.includes('/') && notice.status !== 'redistributable'
-        && this.blockingRootNotices.get(ref)?.status !== 'restricted') this.blockingRootNotices.set(ref, notice);
+      // notices, or return 404 for a restrictive license visible in the Git tree.
+      if (!entry.path.includes('/') && notice.status === 'restricted') {
+        this.blockingRootNotices.set(ref, notice);
+      }
     }
     const inherited = notices.find(notice => {
       const slashIndex = notice.source.lastIndexOf('/');

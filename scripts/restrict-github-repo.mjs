@@ -12,7 +12,7 @@ const [owner, repo] = repository.toLowerCase().split('/');
 if (repo === '.' || repo === '..') process.exit(2);
 
 // Submit the exclusion, discovery invalidation, saved preferences and catalog updates together. All are idempotent.
-const publicFilter = `source_type='github' AND repo_owner='${owner}' COLLATE NOCASE AND repo_name='${repo}' COLLATE NOCASE AND github_hidden_visibility IS NULL AND visibility='public' AND license_status='redistributable'`;
+const publicFilter = `source_type='github' AND repo_owner='${owner}' COLLATE NOCASE AND repo_name='${repo}' COLLATE NOCASE AND github_hidden_visibility IS NULL AND visibility='public' AND license_status NOT IN ('restricted','unavailable')`;
 const statements = decision === 'exclude' ? [
   `INSERT INTO license_discovery_state (id, revision) SELECT 1, 1 WHERE EXISTS (SELECT 1 FROM skills WHERE ${publicFilter})
    ON CONFLICT(id) DO UPDATE SET revision = revision + 1`,

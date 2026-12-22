@@ -7,8 +7,27 @@ export interface LicenseAssessment {
   source: string;
 }
 
-// These exact identifiers qualify for catalog discovery. Custom terms and SPDX
-// expressions outside this list need review. A matching substring is insufficient.
+export const HIDDEN_LICENSE_STATUSES = ['restricted', 'unavailable'] as const;
+
+export function isHiddenLicenseStatus(status: SkillLicenseStatus | string | null | undefined): boolean {
+  return status === 'restricted' || status === 'unavailable';
+}
+
+export function isDiscoverableLicenseStatus(status: SkillLicenseStatus | string | null | undefined): boolean {
+  return !isHiddenLicenseStatus(status);
+}
+
+export function discoverableLicenseStatusSql(alias = ''): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `${prefix}license_status NOT IN ('restricted', 'unavailable')`;
+}
+
+export function hiddenLicenseStatusSql(alias = ''): string {
+  const prefix = alias ? `${alias}.` : '';
+  return `${prefix}license_status IN ('restricted', 'unavailable')`;
+}
+
+// These exact identifiers qualify as recognized open-source redistributable licenses.
 const LICENSE_IDS = new Map([
   '0BSD', 'AFL-3.0', 'AGPL-3.0', 'AGPL-3.0-only', 'AGPL-3.0-or-later',
   'Apache-2.0', 'Artistic-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'BSL-1.0',
@@ -21,9 +40,50 @@ const LICENSE_IDS = new Map([
   'UPL-1.0', 'WTFPL', 'Zlib',
 ].map(id => [id.toLowerCase(), id]));
 
+const LICENSE_ALIASES = new Map<string, string>([
+  ['mit license', 'MIT'],
+  ['the mit license', 'MIT'],
+  ['apache 2.0', 'Apache-2.0'],
+  ['apache-2', 'Apache-2.0'],
+  ['apache license 2.0', 'Apache-2.0'],
+  ['apache license, version 2.0', 'Apache-2.0'],
+  ['bsd 2-clause', 'BSD-2-Clause'],
+  ['bsd 2-clause license', 'BSD-2-Clause'],
+  ['bsd 3-clause', 'BSD-3-Clause'],
+  ['bsd 3-clause license', 'BSD-3-Clause'],
+  ['isc license', 'ISC'],
+  ['gplv2', 'GPL-2.0'],
+  ['gpl 2.0', 'GPL-2.0'],
+  ['gplv3', 'GPL-3.0'],
+  ['gpl 3.0', 'GPL-3.0'],
+  ['the unlicense', 'Unlicense'],
+  ['cc0', 'CC0-1.0'],
+  ['cc0 1.0', 'CC0-1.0'],
+]);
+
 export const LICENSE_TEXT_LIMIT = 65_536;
 const FRONTMATTER_LIMIT = 16_384;
-const RESTRICTIVE_TERMS = /\b(?:no redistribution|not for redistribution|no reuse without (?:prior )?written (?:permission|consent)|redistribution (?:is )?(?:strictly )?(?:prohibited|forbidden)|(?:for (?:personal|internal|non-commercial) use only))\b/i;
+const RESTRICTIVE_DECLARATION_PATTERN = /^(?:LicenseRef-)?(?:proprietary|private|unlicensed|commercial(?:[- ]only)?|enterprise|closed[- ]source|non[- ]commercial)\b|^LicenseRef-[^\s]*(?:proprietary|commercial|enterprise|private|non[- ]?commercial|internal|restricted)\b|^all rights reserved\b|^CC-BY-NC(?:-|$)|^(?:BUSL|Elastic|SSPL|FSL|PolyForm-(?:Noncommercial|Small-Business|Strict|Internal-Use|Shield)|Commons-Clause)(?:[-.\d]|$)/i;
+const RESTRICTIVE_TERMS = new RegExp([
+  // Explicit prohibition on redistribution, resale, or commercial use
+  String.raw`\b(?:no redistribution|not for redistribution|redistribution (?:is )?(?:strictly )?(?:prohibited|forbidden|not (?:permitted|allowed))|do not (?:redistribute|republish|resell)|may not (?:be )?(?:redistributed|republished|resold|sublicensed)|commercial use (?:is )?(?:prohibited|forbidden|not (?:permitted|allowed)))`,
+  // Private / written authorization required for use or redistribution (avoids BSD-3 endorsement clause)
+  String.raw`\b(?:no (?:use|copying|reproduction|distribution|redistribution|reuse)|(?:not|never|prohibit(?:ed)?|forbid(?:den)?|may not|cannot|must not)\b[^.\n]{0,80}\b(?:copy|modify|distribute|redistribute|reproduce|share|sublicense|resell|reuse)\b[^.\n]{0,80}) without (?:the )?(?:prior |express )?written (?:permission|consent|authorization|approval|agreement)\b`,
+  // Personal / internal / non-commercial / evaluation-only restrictions
+  String.raw`\b(?:for (?:personal|internal|non-commercial|evaluation|educational) use only|non-commercial use only|internal use only)\b`,
+  // Explicit commercial / enterprise / private license requirement
+  String.raw`\b(?:(?:requires?|require|needs?|subject to) (?:a )?(?:separate |paid |valid )?(?:commercial|enterprise|private|written) licen[cs]e|(?:commercial|enterprise|private) licen[cs]e (?:is )?(?:required|needed|necessary|mandatory)|(?:separate|paid) commercial licen[cs]e|custom commercial terms|commercial terms apply|licen[cs]ed separately|(?:contact|reach out to|email|inquire with)\b(?:[^.\n]|\.(?=\w)){0,60}\b(?:for|to obtain|regarding) (?:a )?(?:(?:commercial|enterprise|private|paid)\s+)?licen[cs](?:e|ing))\b`,
+  // Named source-available / restrictive licenses
+  String.raw`\b(?:business source license|server side public license|elastic license(?: 2\.0)?|functional source license|commons clause|polyform (?:noncommercial|small business|strict|internal use|shield) license)\b`,
+  // Chinese restrictive terms
+  String.raw`(?:禁止|不得|严禁|不允许)(?:任何形式的)?(?:再分发|二次分发|分发|转载|商用|商业使用)`,
+  String.raw`(?:需要|须获得|必须获得|请联系[^，。\n]{0,20}(?:获取|购买))(?:单独的?)?(?:商业授权|商用授权|企业授权|书面授权|书面许可|私下授权|付费授权)`,
+  String.raw`(?:仅限|仅供)(?:个人|内部|非商业|非商用|学习|评估)(?:使用|用途)`,
+  String.raw`(?:闭源|专有)(?:软件)?(?:许可证|协议|授权)`,
+  String.raw`(?:保留所有权利|版权所有)[，,。.\s]{0,6}(?:未经(?:书面)?(?:许可|授权)(?:不得|禁止))`,
+].join('|'), 'i');
+const RESTRICTIVE_FILENAME_PATTERN = /(?:^|\/)(?:licen[cs]es?|copying)[._-](?:proprietary|commercial|enterprise|private)(?:\.[^/]+)?$/i;
+const PERMISSIVE_GRANT_PHRASE = /\b(?:permission is hereby granted|redistribution and use\b[^.\n]{0,60}\bare permitted|hereby grant|grant of copyright license|free and unencumbered|permission to use,\s*copy,\s*modify|public domain)\b/i;
 // Match the complete standard grant and disclaimer. A title or a few opening
 // words also occur in licenses that add restrictions later in the document.
 const MIT_BODY = `Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -44,6 +104,10 @@ SOFTWARE.`.replace(/\s+/g, ' ');
 
 export function unknownLicense(source: string, label: string | null = null): LicenseAssessment {
   return { status: 'unknown', source, label };
+}
+
+export function unavailableLicense(source: string, label: string | null = null): LicenseAssessment {
+  return { status: 'unavailable', source, label };
 }
 
 function knownSpdxExpression(label: string): boolean {
@@ -68,15 +132,16 @@ function knownSpdxExpression(label: string): boolean {
 
 export function assessLicenseDeclaration(value: string, source: string): LicenseAssessment {
   const label = value.trim();
-  const known = LICENSE_IDS.get(label.toLowerCase());
+  const lower = label.toLowerCase();
+  const known = LICENSE_IDS.get(lower) ?? LICENSE_ALIASES.get(lower);
   if (known) return { status: 'redistributable', label: known, source };
   if (knownSpdxExpression(label)) return { status: 'redistributable', label, source };
-  const restricted = /^(?:LicenseRef-)?(?:proprietary|private|unlicensed|commercial only)\b|^all rights reserved\b|^CC-BY-NC(?:-|$)/i.test(label) || RESTRICTIVE_TERMS.test(label);
+  const restricted = RESTRICTIVE_DECLARATION_PATTERN.test(label) || RESTRICTIVE_TERMS.test(label);
   return { status: restricted ? 'restricted' : 'unknown', label: label.slice(0, 128) || null, source };
 }
 
-const NON_LICENSE_EXTENSIONS = /\.(?:[cm]?[jt]sx?|d\.ts|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bash|zsh|ps1|bat|json|ya?ml|toml|xml|ini|cfg|conf|env|css|scss|less|svelte|vue|svg|png|jpe?g|gif|webp|ico|pdf|wasm|sql|lock|map)$/i;
-const NON_LICENSE_DOC_SUFFIX = /(?:^|\/)(?:licen[cs]es?|copying)[_-](?:check|checker|guide|docs?|header|headers|policy|audit|scanner|helper|utils?|script|test|spec|files?)(?:\.[^/]+)?$/i;
+const NON_LICENSE_EXTENSIONS = /\.(?:[cm]?[jt]sx?|d\.ts|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|bash|zsh|ps1|bat|json|ya?ml|toml|xml|ini|cfg|conf|env|csv|css|scss|less|svelte|vue|svg|png|jpe?g|gif|webp|ico|pdf|wasm|sql|lock|map)$/i;
+const NON_LICENSE_DOC_SUFFIX = /(?:^|\/)(?:licen[cs]es?|copying)[_-](?:check|checker|guide|docs?|faq|header|headers|policy|audit|scanner|helper|utils?|script|test|spec|files?|status|pending|3rdparty|third[-_]?party|notice|notices|summary|list|table|inventory)(?:\.[^/]+)?$/i;
 
 // Standard full-text matchers for common OSI/permissive licenses so uploads and
 // subdirectory license files work without GitHub's /license SPDX metadata.
@@ -177,7 +242,7 @@ export function assessLicenseFile(text: string | null, path: string, spdx?: stri
   const matchedBody = matchStandardLicenseBody(trimmed);
   const declaration = matchedBody ? assessLicenseDeclaration(matchedBody, path)
     : trimmed.length <= 128 ? assessLicenseDeclaration(trimmed.replace(/^SPDX-License-Identifier:\s*/i, ''), path) : null;
-  if (declaration) {
+  if (declaration && declaration.status !== 'unknown') {
     if (declaration.status === 'redistributable' && metadata && metadata.label !== declaration.label) {
       // Allow equivalent SPDX family refinement (e.g. GPL-3.0 body with GPL-3.0-only metadata),
       // but never let MIT (attribution required) refine into MIT-0 (no attribution).
@@ -188,6 +253,18 @@ export function assessLicenseFile(text: string | null, path: string, spdx?: stri
     }
     return declaration;
   }
+  // A standalone LICENSE file that only reserves all rights without granting any
+  // license (unlike a BSD copyright line paired with standard redistribution terms)
+  // is treated as explicitly restrictive.
+  if (!metadata || metadata.status !== 'redistributable') {
+    if (RESTRICTIVE_FILENAME_PATTERN.test(path)) {
+      return { status: 'restricted', label: 'Proprietary', source: path };
+    }
+    if (/\ball rights reserved\b/i.test(trimmed) && !PERMISSIVE_GRANT_PHRASE.test(trimmed)) {
+      return { status: 'restricted', label: 'All Rights Reserved', source: path };
+    }
+  }
+  if (declaration) return declaration;
   // GitHub's matcher can still call an amended MIT text "MIT".
   return metadata && metadata.label !== 'MIT' ? metadata : unknownLicense(path, spdx || null);
 }
@@ -218,7 +295,7 @@ export function isLicenseFile(path: string): boolean {
   return true;
 }
 
-/** Every applicable notice must pass. A nested MIT declaration cannot lift a repository restriction. */
+/** Explicit restrictions always win. A nested MIT declaration cannot lift a repository restriction. */
 export function assessSkillLicense(
   markdown: string,
   notices: LicenseAssessment[],
@@ -229,7 +306,7 @@ export function assessSkillLicense(
   // Agent Skills also permits a reference to a license file. Resolve only an
   // exact local path for which the caller actually supplied verified evidence.
   if (declaration?.status === 'unknown' && declaration.label) {
-    const path = /^(?:see\s+)?(?:\.\/)?([\w./-]+)$/i.exec(declaration.label)?.[1];
+    const path = /^(?:(?:see|complete terms in|full text in|refer to)\s+)?(?:\.\/)?([\w./-]+)$/i.exec(declaration.label)?.[1];
     if (path && isLicenseFile(path) && !path.split('/').some(part => !part || part === '..' || part === '.')) {
       const source = directory ? directory + '/' + path : path;
       declaration = [...notices, fallback].find(item => item?.source === source) ?? declaration;
@@ -237,6 +314,7 @@ export function assessSkillLicense(
   }
   const evidence = [...notices, ...(declaration ? [declaration] : []), ...(fallback ? [fallback] : [])];
   return evidence.find(item => item.status === 'restricted')
+    ?? evidence.find(item => item.status === 'unavailable')
     ?? evidence.find(item => item.status !== 'redistributable')
     ?? declaration ?? fallback ?? unknownLicense('SKILL.md');
 }

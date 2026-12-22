@@ -38,7 +38,7 @@ export interface SkillCardData {
   classificationMethod?: 'ai' | 'keyword' | 'direct' | null;
 }
 
-export type SkillLicenseStatus = 'redistributable' | 'restricted' | 'unknown' | 'pending';
+export type SkillLicenseStatus = 'redistributable' | 'restricted' | 'unavailable' | 'unknown' | 'pending';
 
 export interface SkillDetail extends SkillCardData {
   githubUrl: string | null;

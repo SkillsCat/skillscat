@@ -260,7 +260,7 @@ const en = {
           {
             title: '5.4 License Screening, Upstream Visibility Changes, and Cache Expiration',
             paragraphs: [
-              'Public discovery listings (including the homepage, rankings, categories, public search, recommendations, and registry/OpenClaw search) are filtered to include only entries with a recognized redistributable license. Entries with restricted, proprietary, custom, unverified, or missing license terms are withheld from public discovery and trigger risk warnings in the SkillsCat CLI.',
+              'Public discovery listings (including the homepage, rankings, categories, public search, recommendations, and registry/OpenClaw search) filter out entries with explicit redistribution prohibitions, commercial or private authorization requirements, proprietary terms, or unavailable upstream sources. Entries without an explicit open-source license or awaiting background verification remain visible unless restricted or withdrawn by the creator; the SkillsCat CLI blocks restricted entries by default unless confirmed and displays upstream license notices for entries without a recognized license.',
               'Background checks periodically review indexed GitHub repositories for visibility, deletion, and license changes. When we detect that a GitHub repository has become private, internal, or deleted, we remove the indexed entries and clean up stored database rows, R2 files, archives, and derived caches. However, because of database, object storage, CDN, and browser caching, changing a repository\'s visibility or license on GitHub does not immediately cut off every cached copy; previously cached responses may remain accessible until they expire or are invalidated.',
             ],
           },
@@ -554,7 +554,7 @@ const zhCN = {
           {
             title: '5.4 许可证筛选、上游可见性变化与缓存过期',
             paragraphs: [
-              '公共发现列表（包括首页、榜单、分类、公共搜索、推荐以及 Registry/OpenClaw 搜索）仅展示已识别为明确允许再分发的条目。包含专有、禁止再分发、自定义、未核验或缺失许可证的条目会被暂缓或移出公共发现列表，并在通过 SkillsCat CLI 安装时触发风险拦截与提示。',
+              '公共发现列表（包括首页、榜单、分类、公共搜索、推荐以及 Registry/OpenClaw 搜索）会隐去包含明确禁止再分发、需要商业授权或私下授权、专有条款以及上游来源不可用/已缺失的条目。未声明明确开源许可证或等待后台核验的公开条目仍可展示，创作者可随时通过可见性控制或版权通道下架；通过 SkillsCat CLI 安装时，明确受限条目默认触发风险拦截，未识别到明确开源许可证的条目会提示用户自行核对上游许可条款。',
               '后台任务会定期检查已索引 GitHub 仓库的可见性、删除状态与许可证变化。当我们检测到 GitHub 仓库转为私有、内部可见或被删除后，后台会下架对应条目并清理数据库记录、R2 文件、归档及衍生缓存。但由于数据库、对象存储、CDN 和浏览器缓存机制，仅在 GitHub 上修改仓库可见性或许可证并不能保证立即切断所有已缓存路径；此前已缓存的响应可能持续存在直至过期或失效。',
             ],
           },

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { auditSkillLicenses, LICENSE_AUDIT_BATCH } from '../workers/shared/license-audit';
 import { GithubLicenseReader } from '../workers/shared/github-license';
 import { graphqlBatchRepoMetadata } from '../src/lib/server/github-client/queries';
-import { getLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
+import { getLicenseDiscoveryRevision, readLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
 import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { createMigratedDb } from './helpers/migrated-db';
 
@@ -65,7 +65,7 @@ describe('bounded license review using the migrated catalog', () => {
       expect(sqlite.prepare("SELECT license_status,license_source FROM skills WHERE id='0'").get()).toEqual({ license_status: 'restricted', license_source: 'LICENSE' });
       expect(sqlite.prepare("SELECT license_status, license_checked_at FROM skills WHERE id='1'").get()).toMatchObject({ license_status: 'unknown', license_checked_at: 1000 });
       expect(sqlite.prepare("SELECT license_status FROM skills WHERE id='2'").get()?.license_status).toBe('redistributable');
-      expect(await getLicenseDiscoveryRevision(db)).toBe(0);
+      expect(await readLicenseDiscoveryRevision(db)).toBe(1);
     } finally { sqlite.close(); }
   });
 
@@ -97,28 +97,43 @@ describe('bounded license review using the migrated catalog', () => {
       expect(review).not.toHaveBeenCalledWith('old', 'downgrade');
       expect(sqlite.prepare("SELECT commit_sha, license_status, license_checked_at FROM skills WHERE id='race'").get())
         .toMatchObject({ commit_sha: 'new', license_status: 'restricted', license_checked_at: null });
-      expect(await getLicenseDiscoveryRevision(db)).toBe(1);
+      expect(await getLicenseDiscoveryRevision(db)).toBe(2);
       expect(sqlite.prepare("SELECT license_next_check_at FROM skills WHERE id='allowed'").get()?.license_next_check_at).toBe(1000 + 30 * 86_400_000);
       expect(sqlite.prepare("SELECT license_next_check_at FROM skills WHERE id='failure'").get()?.license_next_check_at).toBe(3_601_000);
     } finally { sqlite.close(); }
   });
 
-  it('preserves existing redistributable grants when GitHub GraphQL fails transiently', async () => {
+  it('preserves existing resolved statuses when GitHub GraphQL fails transiently and marks non-public repos unavailable', async () => {
     const { sqlite, db } = createMigratedDb();
     try {
       sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,
         license_status,license_label,license_source,license_checked_head,license_checked_commit,license_next_check_at)
-        VALUES ('keep','Tool','org/keep','github','org','repo','','sha-1','redistributable','MIT','sha-1:LICENSE','sha-1','sha-1',1)`).run();
+        VALUES
+          ('keep','Tool','org/keep','github','org','repo','','sha-1','redistributable','MIT','sha-1:LICENSE','sha-1','sha-1',1),
+          ('stay-restricted','Tool','org/stay','github','org','repo','r','sha-1','restricted','Proprietary','sha-1:LICENSE','sha-1','sha-1',1)`).run();
       vi.mocked(graphqlBatchRepoMetadata).mockImplementation(async (rows, opts) => {
         opts.onChunkError?.(rows, new Error('503 transient'));
         return new Map();
       });
       const result = await auditSkillLicenses({ DB: db, R2: bucket(), GITHUB_TOKEN: 'test-token' }, 5_000);
-      expect(result.deferred).toBe(1);
+      expect(result.deferred).toBe(2);
       expect(result.eligibilityChanges).toBe(0);
       expect(await getLicenseDiscoveryRevision(db)).toBe(0);
       expect(sqlite.prepare("SELECT license_status, license_checked_head, license_next_check_at FROM skills WHERE id='keep'").get())
         .toEqual({ license_status: 'redistributable', license_checked_head: 'sha-1', license_next_check_at: 5_000 + 3_600_000 });
+      expect(sqlite.prepare("SELECT license_status, license_next_check_at FROM skills WHERE id='stay-restricted'").get())
+        .toEqual({ license_status: 'restricted', license_next_check_at: 5_000 + 3_600_000 });
+
+      sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,license_next_check_at)
+        VALUES ('gone','Gone','org/gone','github','org','private-repo','','sha-2',1)`).run();
+      vi.mocked(graphqlBatchRepoMetadata).mockResolvedValueOnce(new Map([['gone', {
+        stargazerCount: 0, forkCount: 0, pushedAt: null, visibility: 'PRIVATE', nameWithOwner: 'org/private-repo', defaultBranchRef: { target: { oid: 'sha-2' } },
+      }]]));
+      const goneResult = await auditSkillLicenses({ DB: db, R2: bucket(), GITHUB_TOKEN: 'test-token' }, 6_000);
+      expect(goneResult).toMatchObject({ reviewed: 1, unavailable: 1, eligibilityChanges: 1 });
+      expect(sqlite.prepare("SELECT license_status, license_source FROM skills WHERE id='gone'").get())
+        .toEqual({ license_status: 'unavailable', license_source: 'source_unavailable' });
+      expect(await readLicenseDiscoveryRevision(db)).toBe(1);
     } finally { sqlite.close(); }
   });
 

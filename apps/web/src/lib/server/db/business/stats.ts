@@ -48,7 +48,7 @@ interface PublicStatsCachePayload {
 
 const pendingPredefinedCategoryStatsSync = new WeakMap<D1Database, Promise<void>>();
 const CATEGORY_PUBLIC_TOP_SKILL_IDS_LIMIT = 96;
-const PUBLIC_STATS_CACHE_KEY = 'stats/licensed-public-v1';
+const PUBLIC_STATS_CACHE_KEY = 'stats/catalog-public-v1';
 // This is the homepage's display count. The trending cron refreshes it hourly.
 const PUBLIC_STATS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
 const categoryPublicStatsColumnSupportCache = new WeakMap<object, CategoryPublicStatsColumnSupport>();
@@ -96,7 +96,7 @@ async function loadCategoryAggregates(
     FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
     JOIN skills s
       ON s.id = sc.skill_id
-     AND s.visibility = 'public' AND s.license_status = 'redistributable'
+     AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
     WHERE sc.category_slug IN (${placeholders})
     GROUP BY sc.category_slug
   `)
@@ -125,8 +125,8 @@ async function loadTopSkillIdsForCategory(
   if (categorySkillCount >= GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS) {
     const result = await db.prepare(`
       SELECT s.id as skillId
-      FROM skills s INDEXED BY skills_licensed_public_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      FROM skills s INDEXED BY skills_catalog_public_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -150,7 +150,7 @@ async function loadTopSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status = 'redistributable'
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
     ORDER BY s.trending_score DESC
     LIMIT ?
   `)
@@ -173,8 +173,8 @@ async function loadTopRankedSkillIdsForCategory(
   if (categorySkillCount >= GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS) {
     const result = await db.prepare(`
       SELECT s.id as skillId
-      FROM skills s INDEXED BY skills_licensed_category_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      FROM skills s INDEXED BY skills_catalog_category_rank_idx
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -204,7 +204,7 @@ async function loadTopRankedSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status = 'redistributable'
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
     ORDER BY CASE
       WHEN s.classification_method = 'direct' THEN 0
       WHEN s.classification_method = 'ai' THEN 1
@@ -337,7 +337,7 @@ export async function writeCachedPublicStats(
 }
 
 export async function loadPublicStatsLive(db: D1Database): Promise<PublicStats> {
-  const result = await db.prepare("SELECT COUNT(*) as total FROM skills INDEXED BY skills_licensed_public_rank_idx WHERE visibility = 'public' AND license_status = 'redistributable'")
+  const result = await db.prepare("SELECT COUNT(*) as total FROM skills INDEXED BY skills_catalog_public_rank_idx WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')")
     .first<{ total: number }>();
 
   return {

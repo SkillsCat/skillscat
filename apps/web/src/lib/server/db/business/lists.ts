@@ -8,6 +8,11 @@ import { addCategoriesToSkills, hydrateCachedSkills, normalizeCachedSkill } from
 import type { CachedSkillCardRaw, DbEnv, SkillListRow } from '$lib/server/db/shared/types';
 import { getCached } from '$lib/server/cache';
 import { countQualityEligibleSkills, QUALITY_DISCOVERY_COUNT_KEY } from '$lib/server/skill/quality-discovery';
+import {
+  filterUnblockedSkills,
+  queryAllWithSecurityGate,
+  type SecurityGateJoinColumns,
+} from '$lib/server/security/gate';
 
 interface CategoryListSnapshotRow {
   publicSkillCount: number;
@@ -103,7 +108,7 @@ async function loadCategorySkillsByIds(
     WHERE sc.category_slug = ?
       AND sc.skill_id IN (${placeholders})
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status = 'redistributable'
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
   `)
     .bind(categorySlug, ...skillIds)
     .all<SkillListRow>();
@@ -124,7 +129,7 @@ async function countSkillsByCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status = 'redistributable'
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
   `)
     .bind(categorySlug)
     .first<{ total: number }>();
@@ -216,7 +221,7 @@ async function loadCategorySkillsLive(
       SELECT s.id, ${categoryRankSql} AS classificationRank, s.trending_score AS score
       FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
       CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-      WHERE sc.category_slug = ? AND s.id = sc.skill_id AND s.visibility = 'public' AND s.license_status = 'redistributable'
+      WHERE sc.category_slug = ? AND s.id = sc.skill_id AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
     ), page AS MATERIALIZED (
       SELECT id, classificationRank, score FROM members
       ORDER BY classificationRank, score DESC, id LIMIT ? OFFSET ?
@@ -248,7 +253,7 @@ async function loadCategoryRankHeadPage(
   const result = await db.prepare(`
     WITH head AS (
       SELECT s.id, ${categoryRankSql} AS rank, s.trending_score AS score
-      FROM skills s INDEXED BY skills_licensed_category_rank_idx WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      FROM skills s INDEXED BY skills_catalog_category_rank_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
       ORDER BY rank, score DESC, s.id LIMIT ?
     )
     SELECT h.id FROM head h
@@ -360,8 +365,8 @@ export async function getTrendingSkillsPaginated(
       SELECT id, name, slug, description, repo_owner AS repoOwner, repo_name AS repoName,
         stars, forks, trending_score AS trendingScore,
         COALESCE(last_commit_at, updated_at) AS updatedAt, NULL AS authorAvatar
-      FROM skills INDEXED BY skills_licensed_trending_idx
-      WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible' AND id NOT IN (SELECT value FROM json_each(?))
+      FROM skills INDEXED BY skills_catalog_trending_idx
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' AND id NOT IN (SELECT value FROM json_each(?))
       ORDER BY trending_score DESC, id ASC LIMIT ? OFFSET ?
     `).bind(JSON.stringify(head.map((row) => row.id)), limit - rows.length,
       Math.max(0, offset - Math.max(head.length, limit))).all<SkillListRow>();
@@ -391,29 +396,55 @@ export async function getRecentSkills(
   // 从 D1 读取
   if (!env.DB) return [];
 
-  const result = await env.DB.prepare(`
-    SELECT
-      s.id,
-      s.name,
-      s.slug,
-      s.description,
-      s.repo_owner as repoOwner,
-      s.repo_name as repoName,
-      s.stars,
-      s.forks,
-      s.trending_score as trendingScore,
-      COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
-      a.avatar_url as authorAvatar
-    FROM skills s INDEXED BY skills_licensed_recent_idx
-    LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public' AND s.license_status = 'redistributable' AND s.quality_status = 'eligible'
-    ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
-    LIMIT ?
-  `)
-    .bind(limit)
-    .all<SkillListRow>();
+  type SecurityListRow = SkillListRow & SecurityGateJoinColumns;
+  const rows = await queryAllWithSecurityGate<SecurityListRow>(
+    env.DB,
+    `
+      SELECT
+        s.id,
+        s.name,
+        s.slug,
+        s.description,
+        s.repo_owner as repoOwner,
+        s.repo_name as repoName,
+        s.stars,
+        s.forks,
+        s.trending_score as trendingScore,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        a.avatar_url as authorAvatar,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats
+      FROM skills s INDEXED BY skills_catalog_recent_idx
+      LEFT JOIN authors a ON s.repo_owner = a.username
+      LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
+      ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
+      LIMIT ?
+    `,
+    `
+      SELECT
+        s.id,
+        s.name,
+        s.slug,
+        s.description,
+        s.repo_owner as repoOwner,
+        s.repo_name as repoName,
+        s.stars,
+        s.forks,
+        s.trending_score as trendingScore,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        a.avatar_url as authorAvatar
+      FROM skills s INDEXED BY skills_catalog_recent_idx
+      LEFT JOIN authors a ON s.repo_owner = a.username
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
+      ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
+      LIMIT ?
+    `,
+    [limit]
+  );
 
-  return addCategoriesToSkills(env.DB, result.results);
+  return addCategoriesToSkills(env.DB, rows);
 }
 
 /**
@@ -436,7 +467,7 @@ export async function getRecentSkillsPaginated(
     return { skills: [], total: knownTotal };
   }
 
-  const result = await env.DB.prepare(`
+  const recentRankedCte = `
     WITH ranked AS (
       SELECT
         id,
@@ -449,21 +480,37 @@ export async function getRecentSkillsPaginated(
         forks,
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
-      FROM skills INDEXED BY skills_licensed_recent_idx
-      WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
+      FROM skills INDEXED BY skills_catalog_recent_idx
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
       ORDER BY (${firstPublishedSql()}) DESC, id ASC
       LIMIT ? OFFSET ?
     )
-    SELECT ranked.*, a.avatar_url as authorAvatar
-    FROM ranked
-    LEFT JOIN authors a INDEXED BY authors_username_idx
-      ON ranked.repoOwner = a.username
-  `)
-    .bind(queryLimit, offset)
-    .all<SkillListRow>();
+  `;
+  const rows = await queryAllWithSecurityGate<SkillListRow & SecurityGateJoinColumns>(
+    env.DB,
+    `
+      ${recentRankedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats
+      FROM ranked
+      LEFT JOIN authors a INDEXED BY authors_username_idx
+        ON ranked.repoOwner = a.username
+      LEFT JOIN skill_security_state ss ON ss.skill_id = ranked.id
+    `,
+    `
+      ${recentRankedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar
+      FROM ranked
+      LEFT JOIN authors a INDEXED BY authors_username_idx
+        ON ranked.repoOwner = a.username
+    `,
+    [queryLimit, offset]
+  );
 
-  const hasMoreOnFirstPage = offset === 0 && result.results.length > limit;
-  const pageRows = hasMoreOnFirstPage ? result.results.slice(0, limit) : result.results;
+  const hasMoreOnFirstPage = offset === 0 && rows.length > limit;
+  const pageRows = hasMoreOnFirstPage ? rows.slice(0, limit) : rows;
 
   // Category hydration is independent of the total. Keep the empty/short-page
   // fast path (no count query) and overlap the two reads on a full first page.
@@ -503,7 +550,7 @@ export async function getTopSkills(
   // 从 D1 读取
   if (!env.DB) return [];
 
-  const result = await env.DB.prepare(`
+  const topRankedCte = `
     WITH ranked AS (
       SELECT
         id,
@@ -516,21 +563,36 @@ export async function getTopSkills(
         forks,
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
-      FROM skills INDEXED BY skills_licensed_top_idx
-      WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
+      FROM skills INDEXED BY skills_catalog_top_idx
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
       LIMIT ?
     )
-    SELECT ranked.*, a.avatar_url as authorAvatar
-    FROM ranked
-    LEFT JOIN authors a ON ranked.repoOwner = a.username
-  `)
-    .bind(limit)
-    .all<SkillListRow>();
+  `;
+  const rows = await queryAllWithSecurityGate<SkillListRow & SecurityGateJoinColumns>(
+    env.DB,
+    `
+      ${topRankedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats
+      FROM ranked
+      LEFT JOIN authors a ON ranked.repoOwner = a.username
+      LEFT JOIN skill_security_state ss ON ss.skill_id = ranked.id
+    `,
+    `
+      ${topRankedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar
+      FROM ranked
+      LEFT JOIN authors a ON ranked.repoOwner = a.username
+    `,
+    [limit]
+  );
 
-  return addCategoriesToSkills(env.DB, result.results);
+  return addCategoriesToSkills(env.DB, rows);
 }
 
 /**
@@ -556,7 +618,7 @@ export async function getTopSkillsPaginated(
   const topRatedSortScoreSql = buildTopRatedSortScoreSql('stars', 'download_count_90d', 'trending_score');
   const recentActivitySortSql = buildRecentActivitySortSql('last_commit_at', 'updated_at');
 
-  const result = await env.DB.prepare(`
+  const topPaginatedCte = `
     WITH ranked AS (
       SELECT
         id,
@@ -569,22 +631,37 @@ export async function getTopSkillsPaginated(
         forks,
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
-      FROM skills INDEXED BY skills_licensed_top_idx
-      WHERE visibility = 'public' AND license_status = 'redistributable' AND quality_status = 'eligible'
+      FROM skills INDEXED BY skills_catalog_top_idx
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
       LIMIT ? OFFSET ?
     )
-    SELECT ranked.*, a.avatar_url as authorAvatar
-    FROM ranked
-    LEFT JOIN authors a ON ranked.repoOwner = a.username
-  `)
-    .bind(queryLimit, offset)
-    .all<SkillListRow>();
+  `;
+  const rows = await queryAllWithSecurityGate<SkillListRow & SecurityGateJoinColumns>(
+    env.DB,
+    `
+      ${topPaginatedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats
+      FROM ranked
+      LEFT JOIN authors a ON ranked.repoOwner = a.username
+      LEFT JOIN skill_security_state ss ON ss.skill_id = ranked.id
+    `,
+    `
+      ${topPaginatedCte}
+      SELECT ranked.*, a.avatar_url as authorAvatar
+      FROM ranked
+      LEFT JOIN authors a ON ranked.repoOwner = a.username
+    `,
+    [queryLimit, offset]
+  );
 
-  const hasMoreOnFirstPage = offset === 0 && result.results.length > limit;
-  const pageRows = hasMoreOnFirstPage ? result.results.slice(0, limit) : result.results;
+  const hasMoreOnFirstPage = offset === 0 && rows.length > limit;
+  const pageRows = hasMoreOnFirstPage ? rows.slice(0, limit) : rows;
 
   // Category hydration is independent of the total. Keep the empty/short-page
   // fast path (no count query) and overlap the two reads on a full first page.
@@ -629,9 +706,12 @@ export async function getSkillsByCategory(
   if (canUsePrecomputedPage) {
     const precomputedRows = await loadCategorySkillsByIds(env.DB, categorySlug, requestedIds);
     if (precomputedRows.length === requestedIds.length) {
-      const pageRows = offset === 0 && typeof totalFromStats === 'number' && totalFromStats > limit
-        ? precomputedRows.slice(0, limit)
-        : precomputedRows;
+      const pageRows = await filterUnblockedSkills(
+        env.DB,
+        offset === 0 && typeof totalFromStats === 'number' && totalFromStats > limit
+          ? precomputedRows.slice(0, limit)
+          : precomputedRows
+      );
 
       const skills = await addCategoriesToSkills(env.DB, pageRows);
       return {
@@ -647,7 +727,7 @@ export async function getSkillsByCategory(
   const live = headRows
     ? { rows: headRows, total: verifiedTotal ?? await countSkillsByCategory(env.DB, categorySlug) }
     : await loadCategorySkillsLive(env.DB, categorySlug, queryLimit, offset);
-  const skills = await addCategoriesToSkills(env.DB, live.rows.slice(0, limit));
+  const skills = await addCategoriesToSkills(env.DB, await filterUnblockedSkills(env.DB, live.rows.slice(0, limit)));
   return { skills, total: live.total };
 }
 

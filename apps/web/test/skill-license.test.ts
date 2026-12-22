@@ -17,8 +17,13 @@ const rootLicense = { ...githubFile('SPDX-License-Identifier: MIT'), path: 'LICE
 
 describe('license evidence for public discovery', () => {
   it.each([
-    ['MIT', 'redistributable'], ['Unlicense', 'redistributable'], ['"Apache-2.0" # note', 'redistributable'],
+    ['MIT', 'redistributable'], ['MIT license', 'redistributable'], ['Apache 2.0', 'redistributable'],
+    ['Unlicense', 'redistributable'], ['"Apache-2.0" # note', 'redistributable'],
     ['UNLICENSED', 'restricted'], ['LicenseRef-Proprietary', 'restricted'], ['CC-BY-NC-4.0', 'restricted'],
+    ['Commercial', 'restricted'], ['Enterprise', 'restricted'], ['BUSL-1.1', 'restricted'],
+    ['SSPL-1.0', 'restricted'], ['Elastic-2.0', 'restricted'], ['FSL-1.1-MIT', 'restricted'],
+    ['PolyForm-Noncommercial-1.0.0', 'restricted'], ['All rights reserved', 'restricted'],
+    ['BSL-1.0', 'redistributable'],
     ['MIT except for marketplaces', 'unknown'], ['NOASSERTION', 'unknown'], ['MIT OR LicenseRef-Custom', 'unknown'],
     ['(MIT OR Apache-2.0) AND BSD-2-Clause', 'redistributable'], ['MIT AND OR MIT', 'unknown'],
     ['(MIT OR Apache-2.0', 'unknown'], ['MIT WITH LicenseRef-Terms', 'unknown'],
@@ -41,6 +46,9 @@ describe('license evidence for public discovery', () => {
   it('resolves local references and holds malformed or ambiguous declarations', () => {
     expect(assessUploadLicense(frontmatter('See LICENSE.txt'), [file('LICENSE.txt', 'MIT')])).toMatchObject({
       label: 'MIT', status: 'redistributable', source: 'LICENSE.txt',
+    });
+    expect(assessUploadLicense(frontmatter('Complete terms in LICENSE.txt'), [file('LICENSE.txt', 'Apache-2.0')])).toMatchObject({
+      label: 'Apache-2.0', status: 'redistributable', source: 'LICENSE.txt',
     });
     expect(assessUploadLicense(frontmatter('See LICENSE.txt'), [file('LICENSE', 'MIT')]).status).toBe('unknown');
     for (const yaml of ['license: MIT\nlicense: Proprietary', 'license: "MIT', '<<: {license: proprietary}']) {
@@ -78,6 +86,7 @@ describe('license evidence for public discovery', () => {
       tree: { sha: 'head', tree, truncated: false }, markdown: frontmatter('LICENSE.txt'), contents: new Map(),
     });
     expect(await review(entries)).toMatchObject({ status: 'redistributable', label: 'MIT', source: 'tool/LICENSE.txt' });
+    expect(await review(entries.filter(entry => entry.path !== 'tool/SKILL.md'))).toMatchObject({ status: 'unavailable', source: 'missing_skill' });
     expect(await review([...entries, { ...blob('tool/COPYING', 'link'), mode: '120000' }])).toMatchObject({ status: 'unknown' });
     expect(await review([...entries, ...Array.from({ length: 5 }, (_, i) => blob('tool/LICENSE.' + i, String(i)))])).toMatchObject({ status: 'unknown' });
   });
@@ -131,12 +140,40 @@ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH RE
     expect(isLicenseFile('LICENSE')).toBe(true);
     expect(isLicenseFile('LICENSE.txt')).toBe(true);
     expect(isLicenseFile('LICENSE-APACHE')).toBe(true);
+    expect(isLicenseFile('LICENSE-ENTERPRISE')).toBe(true);
     expect(isLicenseFile('COPYING.LESSER')).toBe(true);
     expect(isLicenseFile('src/license.ts')).toBe(false);
     expect(isLicenseFile('licenses.json')).toBe(false);
+    expect(isLicenseFile('LICENSE-3rdparty.csv')).toBe(false);
+    expect(isLicenseFile('LICENSE-FAQ.md')).toBe(false);
+    expect(isLicenseFile('LICENSE-PENDING.md')).toBe(false);
+    expect(isLicenseFile('LICENSE_STATUS.md')).toBe(false);
     expect(isLicenseFile('scripts/license-check.py')).toBe(false);
     expect(isLicenseFile('docs/license-guide.md')).toBe(false);
     expect(isLicenseFile('copying-files.md')).toBe(false);
+
+    // Explicit commercial, private authorization, standalone All Rights Reserved, and Chinese restrictions
+    expect(assessLicenseFile('A commercial license is required to use this package.', 'LICENSE')).toMatchObject({ status: 'restricted' });
+    expect(assessLicenseFile('Contact sales@example.com for a commercial license.', 'LICENSE')).toMatchObject({ status: 'restricted' });
+    expect(assessLicenseFile('You may not distribute or reuse this software without prior written authorization.', 'LICENSE')).toMatchObject({ status: 'restricted' });
+    expect(assessLicenseFile('Enterprise terms.', 'LICENSE-ENTERPRISE')).toMatchObject({ status: 'restricted' });
+    expect(assessLicenseFile('Copyright (c) 2026 Acme Corp.\nAll rights reserved.', 'LICENSE')).toMatchObject({ status: 'restricted', label: 'All Rights Reserved' });
+    expect(assessLicenseFile('本技能禁止再分发，如需商用需要商业授权。', 'LICENSE')).toMatchObject({ status: 'restricted' });
+    expect(assessLicenseFile('版权所有，未经书面授权不得使用或传播。', 'LICENSE')).toMatchObject({ status: 'restricted' });
+
+    // Standard BSD-3-Clause with "All rights reserved" and endorsement clause must remain redistributable
+    const bsd3Text = `BSD 3-Clause License
+
+Copyright (c) 2026 Example. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
+    expect(assessLicenseFile(bsd3Text, 'LICENSE', 'BSD-3-Clause')).toMatchObject({ status: 'redistributable', label: 'BSD-3-Clause' });
 
     // MIT (requires attribution) must never be refined into MIT-0 (no attribution)
     expect(assessLicenseFile(markdownMit, 'LICENSE', 'MIT-0')).toMatchObject({ status: 'unknown' });

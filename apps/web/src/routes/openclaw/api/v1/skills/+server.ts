@@ -1,5 +1,5 @@
 import { licenseChangeStatements } from '$lib/server/cache/license-discovery';
-import { assessUploadLicense } from '$lib/server/skill/license';
+import { assessUploadLicense, isDiscoverableLicenseStatus } from '$lib/server/skill/license';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import {
@@ -278,7 +278,7 @@ async function fetchOpenClawSkillListPage(input: {
         s.created_at as createdAt,
         COALESCE(s.last_commit_at, s.updated_at) as updatedAt
       FROM skills s INDEXED BY ${indexHint}
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
       ORDER BY ${orderBySql}
       LIMIT ? OFFSET ?
     `)
@@ -637,12 +637,12 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
       await snapshotOpenClawVersionFiles(r2, compatSlug, payload.version, files);
       await replaceOpenClawCurrentFiles(r2, nativeSlug, files);
       await writeOpenClawManifest(r2, nextManifest);
-      const existingBecamePublicRedistributable = Boolean(
-        existing && existing.visibility !== 'public' && license.status === 'redistributable'
+      const existingBecamePublicDiscoverable = Boolean(
+        existing && existing.visibility !== 'public' && isDiscoverableLicenseStatus(license.status)
       );
       await db.batch([
         ...(existing ? licenseChangeStatements(db, existing.id, license.status) : []),
-        ...(existingBecamePublicRedistributable
+        ...(existingBecamePublicDiscoverable
           ? [db.prepare(`
               UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
               WHERE category_slug IN (SELECT category_slug FROM skill_categories WHERE skill_id = ?)

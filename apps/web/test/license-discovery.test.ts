@@ -29,42 +29,55 @@ describe('licensed public discovery', () => {
       expect(await getStats({ DB: db })).toEqual({ totalSkills: 0 });
     } finally { sqlite.close(); }
   });
-  it('filters each public list, count, category seed, recommendation and search before returning results', async () => {
+  it('hides only restricted, unavailable, and non-public entries across lists, counts, categories, recommendations and search', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
       const add = sqlite.prepare(`INSERT INTO skills(id, name, slug, repo_owner, repo_name, description,
         stars, trending_score, visibility, quality_status, license_status) VALUES (?, ?, ?, 'example', ?, 'A tool', ?, ?, ?, 'eligible', ?)`);
       const rows = [
-        ['banned', 'public', 'restricted'], ['unreviewed', 'public', 'pending'], ['custom', 'public', 'unknown'],
-        ['unlisted', 'unlisted', 'redistributable'], ['private', 'private', 'redistributable'], ['allowed', 'public', 'redistributable'],
+        ['banned', 'public', 'restricted'],
+        ['missing', 'public', 'unavailable'],
+        ['unreviewed', 'public', 'pending'],
+        ['custom', 'public', 'unknown'],
+        ['unlisted', 'unlisted', 'redistributable'],
+        ['private', 'private', 'redistributable'],
+        ['allowed', 'public', 'redistributable'],
       ] as const;
       for (const [i, [id, visibility, status]] of rows.entries()) {
-        add.run(id, 'License test ' + id, 'example/' + id, id, 100-i, 100-i, visibility, status);
+        add.run(id, 'License test ' + id, 'example/' + id, id, 100 - i, 100 - i, visibility, status);
         sqlite.prepare("INSERT INTO skill_categories(skill_id,category_slug) VALUES (?, 'development')").run(id);
       }
       sqlite.exec(`INSERT INTO category_public_stats(category_slug, public_skill_count, top_ranked_skill_ids_json)
-        VALUES ('development', 999, '["banned","custom","allowed"]')`);
+        VALUES ('development', 999, '["banned","missing","custom","allowed"]')`);
       const env = { DB: db };
       const ids = (cards: Array<{ id: string }>) => cards.map(card => card.id);
-      expect(ids(await getTopSkills(env))).toEqual(['allowed']);
-      expect(ids(await getRecentSkills(env))).toEqual(['allowed']);
-      expect(ids(await getTrendingSkills(env))).toEqual(['allowed']);
-      expect(await getStats(env)).toEqual({ totalSkills: 1 });
+      const expectedIds = ['unreviewed', 'custom', 'allowed'];
+      expect(ids(await getTopSkills(env))).toEqual(expectedIds);
+      expect(ids(await getRecentSkills(env)).sort()).toEqual([...expectedIds].sort());
+      expect(ids(await getTrendingSkills(env))).toEqual(expectedIds);
+      expect(await getStats(env)).toEqual({ totalSkills: 3 });
       const category = () => getSkillsByCategory(env, 'development', 5);
-      expect(await category()).toMatchObject({ total: 1, skills: [{ id: 'allowed' }] });
+      expect(await category()).toMatchObject({ total: 3, skills: expectedIds.map(id => ({ id })) });
       await syncCategoryPublicStats(db, ['development']);
       expect(sqlite.prepare('SELECT license_reviewed, public_skill_count, top_ranked_skill_ids_json FROM category_public_stats').get())
-        .toEqual({ license_reviewed: 1, public_skill_count: 1, top_ranked_skill_ids_json: '["allowed"]' });
-      expect(ids(await getLightweightRecommendedSkills(env, 'source', ['development']))).toEqual(['allowed']);
-      expect(ids(await getRecommendedSkills(env, 'source', ['development']))).toEqual(['allowed']);
+        .toEqual({ license_reviewed: 1, public_skill_count: 3, top_ranked_skill_ids_json: JSON.stringify(expectedIds) });
+      expect(ids(await getLightweightRecommendedSkills(env, 'source', ['development']))).toEqual(expectedIds);
+      expect(ids(await getRecommendedSkills(env, 'source', ['development']))).toEqual(expectedIds);
       const registry = () => resolveRegistrySearch({ db, request: new Request('https://example.test'), locals: {} as App.Locals },
         { query: 'license', category: '', offset: 0, limit: 10, includePrivate: false });
-      expect((await registry()).data).toMatchObject({ total: 1, skills: [{ id: 'allowed' }] });
+      expect((await registry()).data).toMatchObject({ total: 3, skills: expectedIds.map(id => ({ id })) });
       const suggest = () => suggestions({ url: new URL('https://example.test/api/search?q=license'), platform: { env } } as never);
-      expect(await (await suggest()).json()).toMatchObject({ data: { skills: [{ id: 'allowed' }] } });
+      expect(await (await suggest()).json()).toMatchObject({ data: { skills: expectedIds.map(id => ({ id })) } });
 
-      await db.batch([...licenseChangeStatements(db, 'allowed', 'restricted'),
-        db.prepare("UPDATE skills SET license_status='restricted' WHERE id='allowed'")]);
+      // Restricting or marking unavailable hides the affected skills and bumps discovery invalidation.
+      await db.batch([
+        ...licenseChangeStatements(db, 'allowed', 'restricted'),
+        db.prepare("UPDATE skills SET license_status='restricted' WHERE id='allowed'"),
+        ...licenseChangeStatements(db, 'custom', 'unavailable'),
+        db.prepare("UPDATE skills SET license_status='unavailable' WHERE id='custom'"),
+        ...licenseChangeStatements(db, 'unreviewed', 'restricted'),
+        db.prepare("UPDATE skills SET license_status='restricted' WHERE id='unreviewed'"),
+      ]);
       expect(await category()).toEqual({ skills: [], total: 0 });
       expect(sqlite.prepare('SELECT license_reviewed FROM category_public_stats').get()?.license_reviewed).toBe(0);
       expect((await registry()).data.skills).toEqual([]);

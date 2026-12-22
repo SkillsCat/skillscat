@@ -225,10 +225,21 @@ export const skills = sqliteTable('skills', {
     sql.raw('download_count_90d DESC'), sql.raw('download_count_30d DESC'),
     sql.raw('trending_score DESC'), sql.raw(`${TOP_RATED_RECENT_ACTIVITY_SQL} DESC`)
   ).where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_catalog_recent_idx').on(sql.raw(`${firstPublishedSql()} DESC`), table.id, table.licenseStatus, table.qualityStatus, table.visibility)
+    .where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_trending_idx').on(sql.raw('trending_score DESC'), table.id, table.licenseStatus, table.qualityStatus, table.visibility)
+    .where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_top_idx').on(
+    sql.raw(`${TOP_RATED_SORT_SCORE_SQL} DESC`), sql.raw('stars DESC'),
+    sql.raw('download_count_90d DESC'), sql.raw('download_count_30d DESC'),
+    sql.raw('trending_score DESC'), sql.raw(`${TOP_RATED_RECENT_ACTIVITY_SQL} DESC`)
+  ).where(sql`${table.visibility} = 'public' AND ${table.qualityStatus} = 'eligible' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
   index('skills_license_review_idx').on(table.licenseNextCheckAt, table.repoOwner, table.repoName, table.id)
     .where(sql`${table.licenseNextCheckAt} IS NOT NULL`),
   index('skills_licensed_public_rank_idx').on(sql.raw('trending_score DESC'), table.id)
     .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_catalog_public_rank_idx').on(sql.raw('trending_score DESC'), table.id, table.licenseStatus, table.visibility)
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
   index('skills_public_first_published_idx').on(sql.raw(`${firstPublishedSql()} DESC`), table.id).where(sql`${table.visibility} = 'public'`),
   index('skills_public_seo_freshness_idx').on(sql.raw(`${seoFreshnessSql()} DESC`), table.slug).where(sql`${table.visibility} = 'public'`),
   index('skills_public_content_updated_idx').on(table.contentUpdatedAt, table.slug).where(sql`${table.visibility} = 'public'`),
@@ -256,6 +267,8 @@ export const skills = sqliteTable('skills', {
     .where(sql`${table.visibility} = 'public'`),
   index('skills_licensed_category_rank_idx').on(sql.raw(CATEGORY_CLASSIFICATION_RANK_SQL), sql.raw('trending_score DESC'), table.id)
     .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_catalog_category_rank_idx').on(sql.raw(CATEGORY_CLASSIFICATION_RANK_SQL), sql.raw('trending_score DESC'), table.id, table.licenseStatus, table.visibility)
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
   index('skills_visibility_stars_desc_idx').on(table.visibility, table.stars),
   index('skills_repo_visibility_trending_idx').on(table.repoOwner, table.visibility, table.trendingScore),
   index('skills_visibility_recent_expr_idx').on(
@@ -392,6 +405,47 @@ export const skills = sqliteTable('skills', {
       table.slug
     )
     .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} = 'redistributable'`),
+  index('skills_catalog_openclaw_updated_slug_idx')
+    .on(
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_openclaw_trending_rank_idx')
+    .on(
+      sql.raw('trending_score DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_openclaw_stars_rank_idx')
+    .on(
+      sql.raw('stars DESC'),
+      sql.raw('download_count_90d DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_openclaw_downloads_rank_idx')
+    .on(
+      sql.raw('download_count_90d DESC'),
+      sql.raw('download_count_30d DESC'),
+      sql.raw('stars DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
+  index('skills_catalog_openclaw_installs_current_rank_idx')
+    .on(
+      sql.raw('download_count_30d DESC'),
+      sql.raw('download_count_90d DESC'),
+      sql.raw('stars DESC'),
+      sql.raw('CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END DESC'),
+      table.slug
+    )
+    .where(sql`${table.visibility} = 'public' AND ${table.licenseStatus} NOT IN ('restricted', 'unavailable')`),
   index('skills_public_non_archived_indexed_idx')
     .on(sql.raw('indexed_at DESC'), table.id)
     .where(sql`${table.visibility} = 'public' AND ${table.tier} != 'archived'`),

@@ -13,6 +13,7 @@ import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMet
 import { reconcileRepositoryVisibility } from '../workers/shared/trending/repo-visibility';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import {
+  calculateTrendingScore,
   detectReclassificationNeeded,
   loadRepoSiblingRefreshUpdates,
   queueTrendingHeadSecurityPremium,
@@ -20,6 +21,7 @@ import {
   syncUpdatedSkillCategoryStats,
   syncUpdatedSkillCategoryStatsOncePerDay,
 } from '../workers/trending';
+import { buildTrendingSnapshot } from '../src/lib/server/ranking/trending-snapshot';
 import type { SkillRecord } from '../workers/shared/types';
 
 type RefreshSkill = Pick<SkillRecord, 'id' | 'stars' | 'forks' | 'last_commit_at'>;
@@ -713,6 +715,80 @@ describe('reconcileRepositoryVisibility', () => {
       expect(values.get('github:visibility-sweep:v1')).toBe('bob/repo-23');
     } finally {
       fetchSpy.mockRestore();
+      sqlite.close();
+    }
+  });
+});
+
+describe('anti-leaderboard-gaming and security gating', () => {
+  it('attenuates artificial install spikes for 0-star repos and caps installScore', () => {
+    const now = Date.now();
+    const zeroStarFlood = calculateTrendingScore({
+      stars: 0,
+      starSnapshots: [],
+      indexedAt: now - 30 * 86400000,
+      lastCommitAt: now - 86400000,
+      downloadCount7d: 100_000_000,
+    });
+    const starredHealthy = calculateTrendingScore({
+      stars: 50,
+      starSnapshots: [{ d: '2026-12-01', s: 40 }],
+      indexedAt: now - 30 * 86400000,
+      lastCommitAt: now - 86400000,
+      downloadCount7d: 100,
+    });
+    const starredFlood = calculateTrendingScore({
+      stars: 50,
+      starSnapshots: [],
+      indexedAt: now - 30 * 86400000,
+      lastCommitAt: now - 86400000,
+      downloadCount7d: 100_000_000,
+    });
+
+    expect(zeroStarFlood).toBe(0);
+    expect(starredHealthy).toBeGreaterThan(zeroStarFlood);
+    expect(starredFlood).toBeLessThan(130);
+  });
+
+  it('excludes fatal and VirusTotal-malicious skills from trending snapshots and keeps unscanned repos out of fresh discovery head', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const now = Date.now();
+    try {
+      sqlite.prepare(`
+        INSERT INTO skills (
+          id, name, slug, description, repo_owner, repo_name, stars, forks,
+          trending_score, visibility, license_status, quality_status, tier,
+          first_published_at, created_at, indexed_at, updated_at
+        ) VALUES
+          ('safe-old', 'Safe Old', 'acme/safe-old', 'Safe', 'acme', 'safe-old', 100, 10, 50, 'public', 'redistributable', 'eligible', 'warm', ?, ?, ?, ?),
+          ('fatal-skill', 'Fatal Skill', 'evil/fatal', 'Evil', 'evil', 'fatal', 500, 10, 200, 'public', 'redistributable', 'eligible', 'hot', ?, ?, ?, ?),
+          ('vt-malicious', 'VT Malicious', 'evil/vt', 'Evil VT', 'evil', 'vt', 400, 10, 180, 'public', 'redistributable', 'eligible', 'hot', ?, ?, ?, ?),
+          ('fresh-unscanned', 'Fresh Unscanned', 'new/unscanned', 'Unscanned', 'new', 'unscanned', 10, 1, 10, 'public', 'redistributable', 'eligible', 'cool', ?, ?, ?, ?),
+          ('fresh-scanned', 'Fresh Scanned', 'new/scanned', 'Scanned', 'new', 'scanned', 10, 1, 9, 'public', 'redistributable', 'eligible', 'cool', ?, ?, ?, ?)
+      `).run(
+        now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000,
+        now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000,
+        now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000, now - 30 * 86400000,
+        now - 1 * 86400000, now - 1 * 86400000, now - 1 * 86400000, now - 1 * 86400000,
+        now - 1 * 86400000, now - 1 * 86400000, now - 1 * 86400000, now - 1 * 86400000
+      );
+      sqlite.prepare(`
+        INSERT INTO skill_security_state (
+          skill_id, status, current_risk_level, report_risk_level, vt_last_stats
+        ) VALUES
+          ('safe-old', 'completed', 'low', 'low', NULL),
+          ('fatal-skill', 'completed', 'fatal', 'low', NULL),
+          ('vt-malicious', 'completed', 'mid', 'low', '{"malicious":3,"harmless":60}'),
+          ('fresh-scanned', 'completed', 'low', 'low', NULL)
+      `).run();
+
+      const snapshot = await buildTrendingSnapshot(db, now);
+      const ids = snapshot.data.map((item) => item.id);
+      expect(ids).toContain('safe-old');
+      expect(ids).toContain('fresh-scanned');
+      expect(ids).not.toContain('fatal-skill');
+      expect(ids).not.toContain('vt-malicious');
+    } finally {
       sqlite.close();
     }
   });

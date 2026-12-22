@@ -126,7 +126,7 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
           UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
           WHERE category_slug IN (
             SELECT category_slug FROM skill_categories WHERE skill_id IN (
-              SELECT id FROM skills WHERE id = ? AND visibility <> 'public' AND license_status = 'redistributable'
+              SELECT id FROM skills WHERE id = ? AND visibility <> 'public' AND license_status NOT IN ('restricted', 'unavailable')
             )
           )
             AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)

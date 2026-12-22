@@ -7,6 +7,7 @@ import {
   SEARCH_PAGE_FUZZY_HEAD_SCAN_MULTIPLIER,
 } from '$lib/server/db/shared/constants';
 import { addCategoriesToSkills } from '$lib/server/db/shared/skills';
+import { filterUnblockedSkills } from '$lib/server/security/gate';
 import type { DbEnv, SkillListRow } from '$lib/server/db/shared/types';
 
 /**
@@ -35,7 +36,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_name_idx
-        WHERE visibility = 'public' AND license_status = 'redistributable'
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
           AND LOWER(name) >= ?
           ${prefixRange.end ? 'AND LOWER(name) < ?' : ''}
           AND LOWER(name) LIKE ?
@@ -45,7 +46,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_slug_idx
-        WHERE visibility = 'public' AND license_status = 'redistributable'
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
           AND LOWER(slug) >= ?
           ${prefixRange.end ? 'AND LOWER(slug) < ?' : ''}
           AND LOWER(slug) LIKE ?
@@ -55,7 +56,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE visibility = 'public' AND license_status = 'redistributable'
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
           AND LOWER(repo_owner) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_owner) < ?' : ''}
           AND LOWER(repo_owner) LIKE ?
@@ -65,7 +66,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE visibility = 'public' AND license_status = 'redistributable'
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
           AND LOWER(repo_name) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_name) < ?' : ''}
           AND LOWER(repo_name) LIKE ?
@@ -163,9 +164,9 @@ export async function searchSkills(
         s.trending_score as trendingScore,
         COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
         a.avatar_url as authorAvatar
-      FROM skills s INDEXED BY skills_licensed_public_rank_idx
+      FROM skills s INDEXED BY skills_catalog_public_rank_idx
       LEFT JOIN authors a ON s.repo_owner = a.username
-      WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
         ${exclusionSql}
       ORDER BY s.trending_score DESC
       LIMIT ?
@@ -224,9 +225,9 @@ export async function searchSkills(
           s.trending_score as trendingScore,
           COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
           a.avatar_url as authorAvatar
-        FROM skills s INDEXED BY skills_licensed_public_rank_idx
+        FROM skills s INDEXED BY skills_catalog_public_rank_idx
         LEFT JOIN authors a ON s.repo_owner = a.username
-        WHERE s.visibility = 'public' AND s.license_status = 'redistributable'
+        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
           AND (
             LOWER(s.name) LIKE ?
             OR LOWER(s.slug) LIKE ?
@@ -257,5 +258,6 @@ export async function searchSkills(
     }
   }
 
-  return addCategoriesToSkills(env.DB, Array.from(merged.values()).slice(0, limit));
+  const safeRows = await filterUnblockedSkills(env.DB, Array.from(merged.values()).slice(0, limit));
+  return addCategoriesToSkills(env.DB, safeRows);
 }

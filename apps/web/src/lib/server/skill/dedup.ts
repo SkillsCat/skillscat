@@ -265,7 +265,7 @@ export async function convertPrivateSkillToPublicGithub(
         OR org_id IN (SELECT id FROM organizations WHERE github_org_id = ? AND verified_at IS NOT NULL))
       AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
       AND ${GITHUB_INDEX_VISIBILITY_SQL} = 'public'
-      AND (? <> 'redistributable' OR ${GITHUB_LICENSE_GRANT_SQL})
+      AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})
   `)
     .bind(
       input.repoOwner, input.repoName,

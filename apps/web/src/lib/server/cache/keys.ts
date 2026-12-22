@@ -76,9 +76,14 @@ export function getRegistrySkillCacheKey(slug: string): string {
   return `registry:skill:v3:${encodeCacheKeySegment(slug)}`;
 }
 
+export function getRegistrySecurityCacheKey(slug: string): string {
+  return `registry:security:v1:${encodeCacheKeySegment(slug)}`;
+}
+
 export function getRegistrySkillCacheInvalidationKeys(slug: string): string[] {
   return [
     getRegistrySkillCacheKey(slug),
+    getRegistrySecurityCacheKey(slug),
     `registry:skill:v2:${encodeCacheKeySegment(slug)}`,
     `registry:skill:${slug}`,
   ];

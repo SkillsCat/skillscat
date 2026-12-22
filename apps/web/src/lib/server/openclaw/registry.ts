@@ -117,16 +117,16 @@ export function getOpenClawIndexHint(sort: OpenClawSort): string {
   switch (sort) {
     case 'downloads':
     case 'installsAllTime':
-      return 'skills_licensed_openclaw_downloads_rank_idx';
+      return 'skills_catalog_openclaw_downloads_rank_idx';
     case 'installsCurrent':
-      return 'skills_licensed_openclaw_installs_current_rank_idx';
+      return 'skills_catalog_openclaw_installs_current_rank_idx';
     case 'stars':
-      return 'skills_licensed_openclaw_stars_rank_idx';
+      return 'skills_catalog_openclaw_stars_rank_idx';
     case 'trending':
-      return 'skills_licensed_openclaw_trending_rank_idx';
+      return 'skills_catalog_openclaw_trending_rank_idx';
     case 'updated':
     default:
-      return 'skills_licensed_openclaw_updated_slug_idx';
+      return 'skills_catalog_openclaw_updated_slug_idx';
   }
 }
 

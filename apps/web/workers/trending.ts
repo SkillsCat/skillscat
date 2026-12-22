@@ -52,6 +52,7 @@ import {
   markSkillSecurityPremiumDue,
   queueSecurityAnalysis,
 } from '../src/lib/server/security/state';
+import { filterUnblockedSkills } from '../src/lib/server/security/gate';
 import {
   buildSkillMetricDate,
 } from '../src/lib/server/skill/metrics';
@@ -154,13 +155,16 @@ export function calculateTrendingScore(skill: {
   else if (daysSinceActivity > 90) activityPenalty = 0.7;
   else if (daysSinceActivity > 30) activityPenalty = 0.9;
 
-  // Download boost: 0 downloads → 1.0x, 10 → ~1.52x, 100 → 2.0x (capped)
+  // Download/install boost: cap installScore and attenuate telemetry impact for
+  // low-star repositories so artificial install bursts cannot push brand-new
+  // 0-star repos to the top of trending leaderboards.
   const downloads7d = skill.downloadCount7d ?? 0;
-  const downloadBoost = Math.min(2.0, 1.0 + Math.log2(downloads7d + 1) * 0.15);
+  const starTrustFactor = Math.min(1.0, Math.log2(Math.max(0, skill.stars) + 1) / Math.log2(11));
+  const downloadBoost = Math.min(2.0, 1.0 + Math.log2(downloads7d + 1) * 0.15 * starTrustFactor);
 
   const ageSinceDiscovery = Math.max(0, (now - skill.indexedAt) / 86400000);
   const discoveryBoost = ageSinceDiscovery <= 14 ? 4 * (1 - ageSinceDiscovery / 14) : 0;
-  const installScore = Math.log2(Math.max(0, downloads7d) + 1) * 6;
+  const installScore = Math.min(36, Math.log2(Math.max(0, downloads7d) + 1) * 6) * starTrustFactor;
   const growthScore = Math.log2(dailyGrowth7d + 1) * 12;
   const score = (baseScore * 0.2 + growthScore * velocityMultiplier + installScore)
     * recencyBoost * activityPenalty * downloadBoost + discoveryBoost;
@@ -1105,8 +1109,8 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
              stars, forks,
              trending_score as trendingScore,
              COALESCE(last_commit_at, updated_at) as updatedAt
-      FROM skills INDEXED BY skills_licensed_top_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status = 'redistributable'
+      FROM skills INDEXED BY skills_catalog_top_idx
+      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status NOT IN ('restricted', 'unavailable')
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
@@ -1117,7 +1121,8 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
     LEFT JOIN authors a ON ranked.repoOwner = a.username
   `).all<SkillListItem>();
 
-  const topPayload = JSON.stringify({ data: top.results, generatedAt: now, licenseRevision });
+  const safeTopResults = await filterUnblockedSkills(env.DB, top.results || []);
+  const topPayload = JSON.stringify({ data: safeTopResults, generatedAt: now, licenseRevision });
   await Promise.all(
     buildListCacheKeys('top', env.CACHE_VERSION).map((path) =>
       env.R2.put(path, topPayload, { httpMetadata: { contentType: 'application/json' } })
@@ -1132,21 +1137,22 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
            s.trending_score as trendingScore,
            COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
            a.avatar_url as authorAvatar
-    FROM skills s INDEXED BY skills_licensed_recent_idx
+    FROM skills s INDEXED BY skills_catalog_recent_idx
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.license_status = 'redistributable'
+    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.license_status NOT IN ('restricted', 'unavailable')
     ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
     LIMIT 100
   `).all<SkillListItem>();
 
-  const recentPayload = JSON.stringify({ data: recent.results, generatedAt: now, licenseRevision });
+  const safeRecentResults = await filterUnblockedSkills(env.DB, recent.results || []);
+  const recentPayload = JSON.stringify({ data: safeRecentResults, generatedAt: now, licenseRevision });
   await Promise.all(
     buildListCacheKeys('recent', env.CACHE_VERSION).map((path) =>
       env.R2.put(path, recentPayload, { httpMetadata: { contentType: 'application/json' } })
     )
   );
 
-  await writeHomeSnapshot({ ...env, licenseRevision }, { stats: publicStats, trending: snapshot.data, recent: recent.results || [], top: top.results || [] }, now);
+  await writeHomeSnapshot({ ...env, licenseRevision }, { stats: publicStats, trending: snapshot.data, recent: safeRecentResults, top: safeTopResults }, now);
 
   console.log('Cache lists regenerated');
 }

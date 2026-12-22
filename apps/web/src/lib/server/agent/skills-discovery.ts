@@ -139,7 +139,7 @@ async function fetchDiscoverySkillRows(db: D1Database): Promise<DiscoverySkillRo
       description,
       content_hash AS contentHash
     FROM skills INDEXED BY skills_visibility_slug_idx
-    WHERE visibility = 'public' AND license_status = 'redistributable'
+    WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
       AND tier != 'archived'
     ORDER BY slug ASC
   `).all<DiscoverySkillRow>();
@@ -190,7 +190,7 @@ async function fetchArtifactSkill(db: D1Database, slug: string): Promise<Artifac
       content_hash AS contentHash
     FROM skills INDEXED BY skills_visibility_slug_idx
     WHERE visibility = 'public'
-      AND license_status = 'redistributable'
+      AND license_status NOT IN ('restricted', 'unavailable')
       AND slug = ?
       AND tier != 'archived'
     LIMIT 1
@@ -231,7 +231,7 @@ async function loadArtifactContent(
     FROM skills
     WHERE id = ?
       AND visibility = 'public'
-      AND license_status = 'redistributable'
+      AND license_status NOT IN ('restricted', 'unavailable')
     LIMIT 1
   `)
     .bind(skill.id)
