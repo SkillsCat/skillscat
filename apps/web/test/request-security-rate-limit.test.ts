@@ -204,4 +204,34 @@ describe('request security rate limiting', () => {
     expect(kv.gets).toBe(0);
     expect(kv.puts).toBe(0);
   });
+
+  it('rate limits POST /api/skills/[slug]/track-install via the single shared DO instance', async () => {
+    const kv = new MemoryKV();
+    const stateDo = new MemoryStateNamespace();
+
+    for (let index = 0; index < 20; index += 1) {
+      const response = await runRequestSecurity(createEvent({
+        pathname: '/api/skills/acme%2Fdemo/track-install',
+        routeId: '/api/skills/[slug]/track-install',
+        method: 'POST',
+        userAgent: 'skillscat-cli/1.0',
+        kv,
+        stateDo,
+      }));
+      expect(response).toBeNull();
+    }
+
+    const blocked = await runRequestSecurity(createEvent({
+      pathname: '/api/skills/acme%2Fdemo/track-install',
+      routeId: '/api/skills/[slug]/track-install',
+      method: 'POST',
+      userAgent: 'skillscat-cli/1.0',
+      kv,
+      stateDo,
+    }));
+
+    expect(blocked?.status).toBe(429);
+    expect(blocked?.headers.get('x-ratelimit-limit')).toBe('20');
+    expect(new Set(stateDo.objectNames)).toEqual(new Set(['rate-limit-global']));
+  });
 });

@@ -54,7 +54,7 @@ dataset = "skillscat_classification_batches"
 crons = ["17 * * * *"]
 
 [vars]
-TYPESAFE_MODEL = "jev-1.13.0"
+TYPESAFE_MODEL = "jev-1.16.0"
 AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 FREE_MODELS = "openrouter/free"
 CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -90,7 +90,7 @@ binding = "CLASSIFICATION_ANALYTICS"
 dataset = "skillscat_classification_batches"
 
 [env.production.vars]
-TYPESAFE_MODEL = "jev-1.13.0"
+TYPESAFE_MODEL = "jev-1.16.0"
 AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 FREE_MODELS = "openrouter/free"
 CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"

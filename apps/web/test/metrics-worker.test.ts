@@ -43,6 +43,14 @@ describe('metrics worker aggregation', () => {
         metric: 'install',
         skillId: 'skill-1',
         occurredAt: occurredAt + 3_000,
+        dedupeKey: 'install:skill-1:bucket:client-1',
+      },
+      {
+        type: 'skill_metric',
+        metric: 'install',
+        skillId: 'skill-1',
+        occurredAt: occurredAt + 3_500,
+        dedupeKey: 'install:skill-1:bucket:client-1',
       },
       {
         type: 'skill_metric',

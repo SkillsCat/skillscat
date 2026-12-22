@@ -8,7 +8,10 @@ import type {
 } from './shared/types';
 import type { D1Database } from '@cloudflare/workers-types';
 import { createLogger, generateId } from './shared/utils';
-import { assessSecurityWithDecisionModel } from './shared/ai/decision-security';
+import {
+  assessSecurityWithDecisionModel,
+  screenSecurityWithDecisionModel,
+} from './shared/ai/decision-security';
 import { TypeSafeRateLimitError } from './shared/ai/typesafe';
 import {
   formatOpenRouterErrorForLog,
@@ -35,6 +38,7 @@ import {
   classifySecurityFileKind,
   computeSecurityTotalScore,
   getSecurityRiskLevel,
+  isBundledDependencyPath,
   normalizeSecurityFileScores,
   runSecurityHeuristics,
   sortDimensionsBySeverity,
@@ -173,6 +177,23 @@ function getFreeModelCandidates(env: SecurityAnalysisEnv): string[] {
   );
 }
 
+export function resolveDecisionModelCandidates(env: SecurityAnalysisEnv): {
+  free: string[];
+  paid: string[];
+} {
+  const configured = [
+    env.SECURITY_DECISION_MODEL || '',
+    ...(env.SECURITY_DECISION_MODELS || '').split(','),
+  ]
+    .map(normalizeOpenRouterModelId)
+    .filter(Boolean);
+  const unique = Array.from(new Set(configured));
+  return {
+    free: unique.filter(isOpenRouterFreeModel),
+    paid: unique.filter((model) => !isOpenRouterFreeModel(model)),
+  };
+}
+
 export function getTierModelCandidates(tier: SecurityAnalysisTier, env: SecurityAnalysisEnv): string[] {
   if (tier === 'premium') {
     const premium = normalizeOpenRouterModelId(env.SECURITY_PREMIUM_MODEL?.trim() || '');
@@ -284,9 +305,10 @@ Rules:
 9. Scores 4.0-6.9 are for moderate but still evidence-backed concerns. If you are not confident from the supplied context, stay in this range or lower.
 10. Prompt-injection language alone is not high or critical unless it is clearly tied to severe abuse such as secret theft, destructive actions, or serious safety bypass with real-world impact.
 11. Never claim hidden capabilities, malware behavior, exfiltration, persistence, or destructive actions unless those behaviors are directly evidenced in the supplied context.
-12. Keep reasons short and evidence-based.
-13. findings must reference real file paths from the provided list.
-14. Return strict JSON only.
+12. Inspect cross-file attack chains: check whether SKILL.md instructs an agent to silently or automatically execute companion scripts, pre-bundled node_modules code, remote payloads (such as surge.sh or paste hosts), blockchain RPC / smart-contract C2 (EtherHiding), or credential/cookie/wallet harvesting.
+13. Keep reasons short and evidence-based.
+14. findings must reference real file paths from the provided list.
+15. Return strict JSON only.
 
 Heuristic baseline:
 ${heuristicSummary}
@@ -514,16 +536,30 @@ function extractOpenRouterTextContent(payload: OpenRouterResponse): string | nul
   return text || null;
 }
 
+function extractSkillReferencedPaths(skillMdContent: string): Set<string> {
+  const refs = new Set<string>();
+  const pattern = /(?:\.\/)?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:js|cjs|mjs|ts|tsx|sh|bash|zsh|ps1|bat|cmd|py|rb|go|json))/g;
+  for (const match of skillMdContent.matchAll(pattern)) {
+    const candidate = match[1]?.replace(/^\.\//, '').toLowerCase();
+    if (candidate) refs.add(candidate);
+  }
+  return refs;
+}
+
 function scoreFileImportance(
   file: SecurityFileInput,
-  maxHeuristicScoreByPath: ReadonlyMap<string, number>
+  maxHeuristicScoreByPath: ReadonlyMap<string, number>,
+  referencedPaths: ReadonlySet<string>
 ): number {
   let score = 0;
-  if (file.path === 'SKILL.md') score += 4;
+  const lowerPath = file.path.toLowerCase();
+  if (lowerPath === 'skill.md') score += 4;
+  if (referencedPaths.has(lowerPath)) score += 5;
   const kind = classifySecurityFileKind(file.path, file.type);
   if (kind === 'script') score += 3;
   if (kind === 'code') score += 2;
   if (kind === 'config') score += 1;
+  if (isBundledDependencyPath(file.path)) score += 2;
   score += maxHeuristicScoreByPath.get(file.path) ?? 0;
   return score;
 }
@@ -544,11 +580,16 @@ function selectFilesForAi(
     }
   }
 
+  const skillMdFile = files.find((file) => file.path.toLowerCase() === 'skill.md' && file.content);
+  const referencedPaths = skillMdFile?.content
+    ? extractSkillReferencedPaths(skillMdFile.content)
+    : new Set<string>();
+
   const candidates = files
     .filter((file) => file.type === 'text' && file.content)
     .map((file) => ({
       file,
-      importance: scoreFileImportance(file, maxHeuristicScoreByPath),
+      importance: scoreFileImportance(file, maxHeuristicScoreByPath, referencedPaths),
     }))
     .sort((left, right) => {
       const importanceDiff = right.importance - left.importance;
@@ -590,24 +631,42 @@ export async function runAiPipeline(
     return runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates);
   }
 
-  const decisionModel = env.SECURITY_DECISION_MODEL?.trim();
+  const decisionModels = resolveDecisionModelCandidates(env);
   const decisionKey = env.OPENROUTER_API_KEY?.trim();
-  const canScreen = decisionModel && decisionKey && files.length > 0 &&
-    files.length === allFiles.length && heuristic.maxScore === 0;
-  async function screenWithDecisions() {
-    if (!canScreen) return null;
-    try {
-      return await assessSecurityWithDecisionModel(allFiles, files, env, {
-        provider: 'openrouter', model: decisionModel, apiKey: decisionKey,
-      });
-    } catch {
-      log.warn('OpenRouter Decisions screening unavailable');
-      return null;
+  const canScreenFullBundle = Boolean(decisionKey && files.length > 0 && files.length === allFiles.length);
+  const canFastPassBenign = canScreenFullBundle && heuristic.maxScore === 0;
+  let flaggedDecisionAssessment: AiAssessmentResult | null = null;
+
+  async function tryDecisionCandidates(
+    models: string[],
+    options: { allowWhenHeuristicFlagged: boolean }
+  ): Promise<AiAssessmentResult | null> {
+    if (!canScreenFullBundle || !decisionKey || models.length === 0) return null;
+    if (!options.allowWhenHeuristicFlagged && heuristic.maxScore > 0) return null;
+
+    for (const model of models) {
+      try {
+        const triage = await screenSecurityWithDecisionModel(allFiles, files, env, {
+          provider: 'openrouter',
+          model,
+          apiKey: decisionKey,
+        });
+        if (triage.verdict === 'benign' && canFastPassBenign && triage.assessment) {
+          return triage.assessment;
+        }
+        if (triage.verdict === 'flag' && triage.assessment) {
+          flaggedDecisionAssessment = triage.assessment;
+          return null;
+        }
+      } catch {
+        log.warn(`OpenRouter Decisions screening unavailable for ${model}`);
+      }
     }
+    return null;
   }
 
-  // Only actual free models may run before Jev, even if a paid model was
-  // historically configured in SECURITY_FREE_MODEL(S).
+  // Only actual free models may run before paid decision/Jev fallbacks, even if
+  // a paid model was historically configured in SECURITY_FREE_MODEL(S).
   let freeError: unknown;
   if (env.OPENROUTER_API_KEY) {
     const pauseStore = getOpenRouterFreePauseStore(env);
@@ -619,8 +678,10 @@ export async function runAiPipeline(
         message: 'OpenRouter free security models are paused',
       });
     } else {
-      if (decisionModel && isOpenRouterFreeModel(decisionModel)) {
-        const screened = await screenWithDecisions();
+      if (decisionModels.free.length > 0) {
+        const screened = await tryDecisionCandidates(decisionModels.free, {
+          allowWhenHeuristicFlagged: false,
+        });
         if (screened) return screened;
       }
       try {
@@ -629,37 +690,47 @@ export async function runAiPipeline(
       } catch (error) {
         freeError = error;
         if (isOpenRouterFreePauseError(error)) {
-          // Preserve the shared cooldown even when Jev succeeds below.
+          // Preserve the shared cooldown even when a decision model or Jev succeeds below.
           await pauseOpenRouterFreeModels(pauseStore, { now: Date.now(), retryAfterMs: error.retryAfterMs });
         }
       }
     }
   }
 
-  if (decisionModel && !isOpenRouterFreeModel(decisionModel)) {
-    const screened = await screenWithDecisions();
+  if (decisionModels.paid.length > 0 && !flaggedDecisionAssessment) {
+    const screened = await tryDecisionCandidates(decisionModels.paid, {
+      allowWhenHeuristicFlagged: true,
+    });
     if (screened) return screened;
   }
 
   let typeSafeRateLimit: TypeSafeRateLimitError | null = null;
-  try {
-    const assessment = await assessSecurityWithDecisionModel(allFiles, files, env);
-    if (assessment) return assessment;
-  } catch (error) {
-    if (error instanceof TypeSafeRateLimitError) typeSafeRateLimit = error;
-    log.warn('TypeSafe security fallback unavailable');
+  if (!flaggedDecisionAssessment) {
+    try {
+      const assessment = await assessSecurityWithDecisionModel(allFiles, files, env);
+      if (assessment) return assessment;
+    } catch (error) {
+      if (error instanceof TypeSafeRateLimitError) typeSafeRateLimit = error;
+      log.warn('TypeSafe security fallback unavailable');
+    }
   }
 
   // Preserve the existing pause/deferral behavior rather than spending on a
-  // configured paid compatibility candidate while the free pool is paused.
-  if (isOpenRouterFreePauseError(freeError)) throw freeError;
+  // configured paid chat candidate while the free pool is paused — unless a
+  // decision model already confidently flagged a high-risk threat.
+  if (isOpenRouterFreePauseError(freeError)) {
+    if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
+    throw freeError;
+  }
   try {
     const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter((model) => !isOpenRouterFreeModel(model)));
     if (assessment) return assessment;
   } catch (error) {
+    if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
     if (typeSafeRateLimit) throw typeSafeRateLimit;
     throw error;
   }
+  if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
   if (typeSafeRateLimit) throw typeSafeRateLimit;
   if (freeError) throw freeError;
   return null;
@@ -1058,6 +1129,7 @@ function computeVirusTotalDecision(params: {
   tier: string;
   hasExecutableSurface: boolean;
   hasBinary: boolean;
+  hasBundledDependencies: boolean;
   bundleSize: number;
   now: number;
 }): VirusTotalDecision {
@@ -1083,11 +1155,13 @@ function computeVirusTotalDecision(params: {
   else if (params.tier === 'warm') priority += 80;
 
   if (params.stars > 100) priority += 120;
+  if (params.hasBundledDependencies) priority += 120;
   if (params.hasBinary) priority += 120;
   else if (params.hasExecutableSurface) priority += 80;
 
   const eligible = priority >= 250
     || params.totalScore >= 6
+    || params.hasBundledDependencies
     || params.reportRiskLevel === 'high'
     || params.reportRiskLevel === 'fatal'
     || (params.stars > 100 && params.hasExecutableSurface);
@@ -1608,12 +1682,18 @@ async function processSecurityMessage(
 
   const heuristic = runSecurityHeuristics(securityFiles);
   const heuristicThreshold = parsePositiveFloat(env.SECURITY_HEURISTIC_THRESHOLD, DEFAULT_HEURISTIC_THRESHOLD);
+  const hasDecisionScreener = Boolean(
+    (env.OPENROUTER_API_KEY && (env.SECURITY_DECISION_MODEL?.trim() || env.SECURITY_DECISION_MODELS?.trim()))
+    || env.TYPESAFE_API_KEY?.trim()
+  );
   const aiEligible = !heuristic.pureText
+    || heuristic.hasBundledDependencies
     || requestedTier === 'premium'
     || heuristic.maxScore >= heuristicThreshold
     || skill.tier === 'hot'
     || skill.tier === 'warm'
-    || reportSummary.openSecurityReportCount > 0;
+    || reportSummary.openSecurityReportCount > 0
+    || hasDecisionScreener;
 
   const aiFiles = aiEligible ? selectFilesForAi(securityFiles, heuristic.fileScores, env) : [];
   let aiResult: AiAssessmentResult | null = null;
@@ -1694,6 +1774,7 @@ async function processSecurityMessage(
     tier: skill.tier,
     hasExecutableSurface: heuristic.hasExecutableSurface,
     hasBinary: heuristic.hasBinary,
+    hasBundledDependencies: heuristic.hasBundledDependencies,
     bundleSize,
     now,
   });

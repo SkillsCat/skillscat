@@ -1,14 +1,57 @@
 /** Shared typed-question contract used by TypeSafe System One and OpenRouter Decisions. */
-export const DEFAULT_TYPESAFE_MODEL = 'jev-1.13.0';
+export const DEFAULT_TYPESAFE_MODEL = 'jev-1.16.0';
 const DECISION_URLS = {
   typesafe: 'https://api.typesafe.ai/v1/systemone',
-  openrouter: 'https://openrouter.ai/api/alpha/decisions',
+  openrouter: 'https://openrouter.ai/api/v1/decisions',
 };
+const DEFAULT_MAX_STATE_BYTES = 30_000;
+const DEFAULT_MAX_BODY_BYTES = 60_000;
+const LONG_CONTEXT_MAX_STATE_BYTES = 96_000;
+const LONG_CONTEXT_MAX_BODY_BYTES = 140_000;
+const OPENROUTER_LONG_CONTEXT_DECISION_PATTERNS = [
+  /^~?perplexity\/(?:guardian|pplx-decider)/i,
+  /^nvidia\/nemotron-3\.5-decision/i,
+  /^~?typesafe\/jev-/i,
+  /^subquadratic\//i,
+  /^nace-ai\//i,
+  /^upstage\/solar-decide/i,
+  /^scaledown\/classify-/i,
+  /^baseten\/(?:groundhog|bison)-/i,
+  /^respan\/span-02/i,
+  /^celeris\//i,
+];
 
 export interface DecisionEndpoint {
   provider: keyof typeof DECISION_URLS;
   model: string;
   apiKey: string;
+  maxStateBytes?: number;
+  maxBodyBytes?: number;
+}
+
+export function resolveDecisionContextBudget(endpoint: DecisionEndpoint): {
+  maxStateBytes: number;
+  maxBodyBytes: number;
+} {
+  if (endpoint.maxStateBytes && endpoint.maxBodyBytes) {
+    return {
+      maxStateBytes: endpoint.maxStateBytes,
+      maxBodyBytes: endpoint.maxBodyBytes,
+    };
+  }
+  if (
+    endpoint.provider === 'openrouter'
+    && OPENROUTER_LONG_CONTEXT_DECISION_PATTERNS.some((pattern) => pattern.test(endpoint.model))
+  ) {
+    return {
+      maxStateBytes: endpoint.maxStateBytes ?? LONG_CONTEXT_MAX_STATE_BYTES,
+      maxBodyBytes: endpoint.maxBodyBytes ?? LONG_CONTEXT_MAX_BODY_BYTES,
+    };
+  }
+  return {
+    maxStateBytes: endpoint.maxStateBytes ?? DEFAULT_MAX_STATE_BYTES,
+    maxBodyBytes: endpoint.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES,
+  };
 }
 const TIMEOUT_MS = 15_000;
 const DEFAULT_BACKOFF_MS = 60_000;
@@ -145,8 +188,9 @@ export async function evaluateDecisionQuestions<Q extends Record<string, Questio
     && (question.criteria.length < 2 || question.criteria.length > 10))) {
     throw new Error('Invalid decision questions');
   }
+  const { maxStateBytes, maxBodyBytes } = resolveDecisionContextBudget(endpoint);
   const stateJson = JSON.stringify(state);
-  if (stateJson.length > 30_000) return null;
+  if (stateJson.length > maxStateBytes) return null;
 
   const questionJsons: string[] = new Array(entries.length);
   const questionPairs: string[] = new Array(entries.length);
@@ -162,15 +206,14 @@ export async function evaluateDecisionQuestions<Q extends Record<string, Questio
   }
 
   const body = `{"model":${JSON.stringify(model)},"state":${stateJson},"questions":{${questionPairs.join(',')}}}`;
-  if (body.length > 60_000) return null;
+  if (body.length > maxBodyBytes) return null;
 
   // UTF-8 bytes are a conservative token upper bound (at most 3 UTF-8 bytes per
-  // UTF-16 code unit). Leave room for protocol overhead under Jev's 32k
-  // per-question / 64k total context limits. Never silently truncate evidence:
-  // larger inputs use the existing fallback.
-  if ((stateJson.length + longestQuestionChars) * 3 > 30_000 || body.length * 3 > 60_000) {
+  // UTF-16 code unit). Never silently truncate evidence: larger inputs use the
+  // existing fallback.
+  if ((stateJson.length + longestQuestionChars) * 3 > maxStateBytes || body.length * 3 > maxBodyBytes) {
     const stateBytes = Buffer.byteLength(stateJson, 'utf8');
-    if (stateBytes > 30_000) return null;
+    if (stateBytes > maxStateBytes) return null;
     let longestQuestionBytes = 0;
     for (const qJson of questionJsons) {
       if (qJson.length * 3 <= longestQuestionBytes) continue;
@@ -179,7 +222,7 @@ export async function evaluateDecisionQuestions<Q extends Record<string, Questio
         longestQuestionBytes = qBytes;
       }
     }
-    if (stateBytes + longestQuestionBytes > 30_000 || Buffer.byteLength(body, 'utf8') > 60_000) {
+    if (stateBytes + longestQuestionBytes > maxStateBytes || Buffer.byteLength(body, 'utf8') > maxBodyBytes) {
       return null;
     }
   }

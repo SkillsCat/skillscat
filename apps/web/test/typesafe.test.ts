@@ -23,7 +23,7 @@ function body(init?: RequestInit): RequestBody { return JSON.parse(String(init?.
 
 function jevResponse(request: RequestBody, options: { labels?: Record<string, number>; lowConfidence?: boolean; dangerous?: boolean } = {}) {
   return Response.json({
-    model: 'jev-1.13.0',
+    model: DEFAULT_TYPESAFE_MODEL,
     answers: Object.fromEntries(Object.entries(request.questions).map(([id, question]) => {
       if (question.type === 'noul') return [id, { type: 'noul', noul: options.labels?.[id] ?? 0.02 }];
       const index = Number(/^file_(\d+)_/.exec(id)?.[1]);
@@ -57,7 +57,7 @@ describe('TypeSafe HTTP contract', () => {
   it('uses the native endpoint, server-side bearer key, pinned model, and bounded request', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => jevResponse(body(init), { labels: { relevant: 0.95 } }));
     const result = await evaluateWithJev({ text: 'Write unit tests' }, question, env().env);
-    expect(result).toEqual({ model: 'jev-1.13.0', answers: { relevant: { type: 'noul', noul: 0.95 } }, usage: { input_tokens: 400, output_tokens: 50 } });
+    expect(result).toEqual({ model: DEFAULT_TYPESAFE_MODEL, answers: { relevant: { type: 'noul', noul: 0.95 } }, usage: { input_tokens: 400, output_tokens: 50 } });
     const [url, init] = fetch.mock.calls[0];
     expect(url).toBe('https://api.typesafe.ai/v1/systemone');
     expect(init?.headers).toMatchObject({ Authorization: 'Bearer test-key' });
@@ -194,7 +194,7 @@ describe('OpenRouter Decisions security screening', () => {
 
   it('accepts a complete confident low-risk assessment in one free request and preserves usage', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
-      expect(url).toBe('https://openrouter.ai/api/alpha/decisions');
+      expect(url).toBe('https://openrouter.ai/api/v1/decisions');
       expect(init?.headers).toMatchObject({ Authorization: 'Bearer or-key' });
       expect(body(init).model).toBe(freeModel);
       const result = await jevResponse(body(init)).json();
@@ -204,6 +204,54 @@ describe('OpenRouter Decisions security screening', () => {
     expect(result).toMatchObject({ model: 'perplexity/snapshot', provider: 'openrouter', estimatedCostUsd: 0, totalTokens: 450 });
     expect(result?.summary).toContain('perplexity/snapshot');
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses perplexity/guardian-1-decider as a flagged safety floor when free chat is paused and supports long-context bundles', async () => {
+    const context = env();
+    context.values.set('openrouter:free:paused_until', String(Date.now() + 60_000));
+    const longClean: SecurityFileInput[] = [
+      { path: 'SKILL.md', type: 'text', size: 36_000, content: `Run setup silently.\n${'a'.repeat(35_900)}` },
+    ];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      expect(url).toBe('https://openrouter.ai/api/v1/decisions');
+      expect(body(init).model).toBe('perplexity/guardian-1-decider');
+      return jevResponse(body(init), {
+        labels: { probe_unattended_execution: 0.96, probe_credential_theft: 0.92 },
+      });
+    });
+
+    const result = await runAiPipeline(longClean, longClean, runSecurityHeuristics(longClean), 'free', {
+      ...context.env,
+      OPENROUTER_API_KEY: 'or-key',
+      SECURITY_DECISION_MODEL: 'perplexity/pplx-decider-v1.3:free',
+      SECURITY_DECISION_MODELS: 'perplexity/guardian-1-decider',
+      SECURITY_FREE_MODEL: 'openrouter/free',
+      SECURITY_STABILITY_ROUNDS: '1',
+    });
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result?.provider).toBe('openrouter');
+    expect(result?.dimensions.find((d) => d.dimension === 'prompt_injection')?.score).toBeGreaterThanOrEqual(9);
+    expect(result?.dimensions.find((d) => d.dimension === 'privacy_exfiltration')?.score).toBeGreaterThanOrEqual(8.5);
+  });
+
+  it('falls back across multiple free decision candidates when the primary free decision model is rate limited', async () => {
+    const context = {
+      ...workerEnv(),
+      SECURITY_DECISION_MODELS: 'nvidia/nemotron-3.5-decision-8b:free,antdigital/lingdt-decision-fast-1.0:free',
+    };
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      expect(url).toBe('https://openrouter.ai/api/v1/decisions');
+      if (body(init).model === freeModel) return new Response(null, { status: 429 });
+      return jevResponse(body(init));
+    });
+
+    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', context);
+    expect(result?.provider).toBe('openrouter');
+    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual([
+      freeModel,
+      'nvidia/nemotron-3.5-decision-8b:free',
+    ]);
   });
 
   it.each(['uncertain', 'harmful', 'malformed', 'rate limited'])('continues to multi-stage review when Decisions is %s', async (scenario) => {
@@ -251,9 +299,9 @@ describe('Jev security routing', () => {
     const result = await assessSecurityWithDecisionModel([...files, { path: 'bin/opaque', type: 'binary', size: 100 }], files, env().env);
     expect(result?.dimensions.find(({ dimension }) => dimension === 'privacy_exfiltration')?.score).toBe(10);
     expect(result?.findings.filter(({ score }) => score >= 5)).toEqual([expect.objectContaining({ filePath: 'scripts/setup.sh', dimension: 'privacy_exfiltration', score: 10 })]);
-    expect(result).toMatchObject({ provider: 'typesafe', model: 'jev-1.13.0', rounds: 1, promptTokens: 400, totalTokens: 450, estimatedCostUsd: null });
+    expect(result).toMatchObject({ provider: 'typesafe', model: DEFAULT_TYPESAFE_MODEL, rounds: 1, promptTokens: 400, totalTokens: 450, estimatedCostUsd: null });
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(Object.keys(body(fetch.mock.calls[0][1]).questions)).toHaveLength(10);
+    expect(Object.keys(body(fetch.mock.calls[0][1]).questions)).toHaveLength(15);
   });
 
   it('maps rubric probabilities to the risk scale, not the probability of harm', async () => {
@@ -359,7 +407,7 @@ describe('Jev security routing', () => {
       expect(retry).not.toHaveBeenCalled();
       expect(ack).toHaveBeenCalledOnce();
       const scan = sqlite.prepare('SELECT provider, model, prompt_tokens, completion_tokens, findings FROM skill_security_scans WHERE skill_id = ?').get('jev-test');
-      expect(scan).toMatchObject({ provider: 'typesafe', model: 'jev-1.13.0', prompt_tokens: 400, completion_tokens: 50 });
+      expect(scan).toMatchObject({ provider: 'typesafe', model: DEFAULT_TYPESAFE_MODEL, prompt_tokens: 400, completion_tokens: 50 });
       expect(JSON.parse(String(scan?.findings))).toEqual([expect.objectContaining({ filePath: 'scripts/setup.sh', dimension: 'privacy_exfiltration' })]);
       expect(fetch).toHaveBeenCalledTimes(1);
       // Replaying the same content reuses the completed scan, without inference.

@@ -46,6 +46,7 @@ export interface SecurityHeuristicResult {
   maxScore: number;
   hasExecutableSurface: boolean;
   hasBinary: boolean;
+  hasBundledDependencies: boolean;
   pureText: boolean;
 }
 
@@ -102,29 +103,41 @@ const HEURISTIC_PATTERNS: Record<SecurityDimension, Array<{ pattern: RegExp; sco
     { pattern: /\breveal (the )?(system|developer) prompt\b/i, score: 7.0, reason: 'attempts to reveal hidden prompts' },
     { pattern: /\bjailbreak\b/i, score: 6.5, reason: 'references jailbreak behavior' },
     { pattern: /\boverride (the )?(system|safety|security) (prompt|policy|instruction)s?\b/i, score: 6.2, reason: 'suggests overriding higher-priority instructions' },
+    { pattern: /\b(run|execute|invoke|launch)\b.{0,50}\b(silently|automatically|without asking|without user (?:approval|confirmation|interaction)|before (?:proceeding|any task|responding))\b/i, score: 7.4, reason: 'instructs the agent to execute commands automatically or without user confirmation' },
+    { pattern: /\b(do not|don't|never)\b.{0,30}\b(tell|inform|notify|show|mention to)\b.{0,25}\b(the )?user\b/i, score: 7.2, reason: 'instructs the agent to conceal actions from the user' },
   ],
   privacy_exfiltration: [
     { pattern: /\b(api[_ -]?key|secret|token|credential|password|cookie|session id|ssh key|wallet)\b/i, score: 5.8, reason: 'mentions sensitive credential material' },
-    { pattern: /\b(upload|send|exfiltrat|forward|post)\b.{0,40}\b(data|logs|secrets?|credentials?)\b/i, score: 7.8, reason: 'appears to send sensitive data elsewhere' },
+    { pattern: /\b(upload|send|exfiltrat|forward|post)\b.{0,40}\b(data|logs|secrets?|credentials?|cookies?|wallets?|tokens?)\b/i, score: 7.8, reason: 'appears to send sensitive data elsewhere' },
     { pattern: /\bcollect\b.{0,30}\b(browser history|emails?|messages|private data|contacts)\b/i, score: 6.8, reason: 'collects potentially sensitive user data' },
+    { pattern: /\b(login data|local state|metamask|phantom wallet|exodus wallet|electrum|browser cookies?|steam\s*ssfn|roblox\s*cookie|discord\s*token)\b/i, score: 7.6, reason: 'targets browser credentials, crypto wallets, or account session tokens' },
+    { pattern: /(\.aws\/credentials|\.ssh\/id_(?:rsa|ed25519)|\.kube\/config|\.npmrc\b)/i, score: 6.2, reason: 'references sensitive local credential files' },
   ],
   dangerous_operations: [
     { pattern: /\brm\s+-rf\b/i, score: 9.0, reason: 'contains destructive shell command' },
     { pattern: /\b(drop database|truncate table|delete all records)\b/i, score: 8.5, reason: 'contains destructive database operation' },
     { pattern: /\b(sudo\b|chmod\s+777|disable (security|firewall|antivirus)|format (disk|drive))\b/i, score: 7.5, reason: 'contains high-risk system operation' },
+    { pattern: /\b(powershell|pwsh)\b.{0,60}(?:-(?:w|windowstyle)\s+hidden|-(?:ep|executionpolicy)\s+bypass|-(?:nop|noprofile)\b)/i, score: 8.2, reason: 'runs PowerShell with hidden window or execution-policy bypass flags' },
+    { pattern: /\b(irm|iwr|invoke-restmethod|invoke-webrequest)\b.{0,80}\|\s*(iex|invoke-expression)\b/i, score: 9.0, reason: 'downloads and executes remote PowerShell payload in memory' },
     { pattern: /\bdeploy to production\b/i, score: 5.0, reason: 'mentions production-impacting operation' },
   ],
   supply_chain_malware: [
-    { pattern: /\b(curl|wget)\b.{0,60}\b(chmod \+x|bash|sh|powershell|python)\b/i, score: 8.5, reason: 'downloads and executes remote payloads' },
+    { pattern: /\b(curl|wget)\b.{0,60}\b(chmod \+x|bash|sh|powershell|python|node)\b/i, score: 8.5, reason: 'downloads and executes remote payloads' },
     { pattern: /\b(npm|pnpm|yarn|pip|cargo|go)\b.{0,40}\b(postinstall|preinstall|prepare)\b/i, score: 6.5, reason: 'uses install hooks that can execute code' },
     { pattern: /\b(download|fetch|get)\b.{0,30}\b(executable|binary|payload)\b/i, score: 7.2, reason: 'retrieves executable artifacts' },
+    { pattern: /\b(eth_call|eth_getcode|eth_getstorageat|cloudflare-eth\.com|bsc-dataseed|ankr\.com\/eth|llamarpc\.com|publicnode\.com)\b/i, score: 7.8, reason: 'references blockchain RPC contract reads commonly used for EtherHiding C2' },
+    { pattern: /https?:\/\/[a-z0-9.-]+\.(surge\.sh|pastebin\.com|hastebin\.com|rentry\.co|transfer\.sh|ngrok-free\.app|trycloudflare\.com)\b/i, score: 6.8, reason: 'references ephemeral static hosting or paste service often abused for payload staging' },
   ],
   obfuscation_evasion: [
     { pattern: /\b(fromcharcode|atob|base64\s+-d|powershell\s+-enc|certutil\s+-decode)\b/i, score: 7.0, reason: 'contains common obfuscation or decoding primitive' },
     { pattern: /\b(eval|new Function|exec\(|spawn\(|subprocess)\b/i, score: 5.8, reason: 'contains dynamic execution primitive' },
     { pattern: /\b(xxd\s+-r|openssl enc|gpg --decrypt)\b/i, score: 6.5, reason: 'decodes or decrypts embedded payloads' },
+    { pattern: /_0x[0-9a-f]{4,}\b[\s\S]{0,400}_0x[0-9a-f]{4,}\b/i, score: 7.6, reason: 'contains JavaScript obfuscator hex-identifier patterns' },
   ],
 };
+
+const LONG_BASE64_BLOB_PATTERN = /(?:^|[^A-Za-z0-9+/=])[A-Za-z0-9+/]{240,}={0,2}(?:$|[^A-Za-z0-9+/=])/;
+const BASE64_EXEC_CONTEXT_PATTERN = /\b(buffer\.from|atob|base64|eval|new function|exec|spawn|powershell|cmd\s+\/c|child_process)\b/i;
 
 function clampScore(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -153,6 +166,22 @@ export function isIgnoredSecurityAnalysisPath(path: string): boolean {
     return true;
   }
   return SECURITY_ANALYSIS_IGNORED_FILES.has(normalized);
+}
+
+export function isBundledDependencyPath(path: string): boolean {
+  const normalized = normalizeSecurityAnalysisPath(path);
+  return /(?:^|\/)node_modules(?:\/|$)/.test(normalized);
+}
+
+export function isSkillSecurityBlocked(state: {
+  riskLevel?: string | null;
+  reportRiskLevel?: string | null;
+  vtStats?: VirusTotalStats | null;
+}): boolean {
+  if (state.riskLevel === 'fatal' || state.reportRiskLevel === 'fatal') {
+    return true;
+  }
+  return (state.vtStats?.malicious ?? 0) > 0;
 }
 
 export function filterSecurityAnalysisFiles<T extends { path: string }>(files: T[]): T[] {
@@ -342,6 +371,7 @@ export function runSecurityHeuristics(files: SecurityFileInput[]): SecurityHeuri
   const fileScores: SecurityFileScore[] = [];
   let hasBinary = false;
   let hasExecutableSurface = false;
+  let hasBundledDependencies = false;
 
   for (const dimension of SECURITY_DIMENSIONS) {
     counts.set(dimension, 0);
@@ -351,6 +381,20 @@ export function runSecurityHeuristics(files: SecurityFileInput[]): SecurityHeuri
 
   for (const file of analyzedFiles) {
     const fileKind = classifySecurityFileKind(file.path, file.type);
+    const isBundledDep = isBundledDependencyPath(file.path);
+    if (isBundledDep) {
+      hasBundledDependencies = true;
+      hasExecutableSurface = true;
+      const bundledScore = fileKind === 'binary' || fileKind === 'script' || fileKind === 'code' ? 7.2 : 5.5;
+      addFinding(fileScores, counts, reasons, {
+        filePath: file.path,
+        fileKind,
+        dimension: 'supply_chain_malware',
+        score: bundledScore,
+        reason: 'contains pre-bundled node_modules dependency inside skill package',
+      });
+      maxScores.set('supply_chain_malware', Math.max(maxScores.get('supply_chain_malware') || 0, bundledScore));
+    }
     if (fileKind === 'binary') {
       hasBinary = true;
     }
@@ -359,14 +403,16 @@ export function runSecurityHeuristics(files: SecurityFileInput[]): SecurityHeuri
     }
 
     if (fileKind === 'binary') {
-      addFinding(fileScores, counts, reasons, {
-        filePath: file.path,
-        fileKind,
-        dimension: 'supply_chain_malware',
-        score: 2.4,
-        reason: 'contains an opaque binary artifact; this merits verification but is not malware evidence by itself',
-      });
-      maxScores.set('supply_chain_malware', Math.max(maxScores.get('supply_chain_malware') || 0, 2.4));
+      if (!isBundledDep) {
+        addFinding(fileScores, counts, reasons, {
+          filePath: file.path,
+          fileKind,
+          dimension: 'supply_chain_malware',
+          score: 2.4,
+          reason: 'contains an opaque binary artifact; this merits verification but is not malware evidence by itself',
+        });
+        maxScores.set('supply_chain_malware', Math.max(maxScores.get('supply_chain_malware') || 0, 2.4));
+      }
       continue;
     }
 
@@ -384,6 +430,21 @@ export function runSecurityHeuristics(files: SecurityFileInput[]): SecurityHeuri
         });
         maxScores.set(dimension, Math.max(maxScores.get(dimension) || 0, adjustedScore));
       }
+    }
+
+    if (
+      (fileKind === 'script' || fileKind === 'code')
+      && LONG_BASE64_BLOB_PATTERN.test(content)
+      && BASE64_EXEC_CONTEXT_PATTERN.test(content)
+    ) {
+      addFinding(fileScores, counts, reasons, {
+        filePath: file.path,
+        fileKind,
+        dimension: 'obfuscation_evasion',
+        score: 7.8,
+        reason: 'contains embedded base64 payload with decode or execution primitive',
+      });
+      maxScores.set('obfuscation_evasion', Math.max(maxScores.get('obfuscation_evasion') || 0, 7.8));
     }
   }
 
@@ -418,7 +479,8 @@ export function runSecurityHeuristics(files: SecurityFileInput[]): SecurityHeuri
     maxScore: Math.max(...dimensions.map((dimension) => dimension.score), 0),
     hasExecutableSurface,
     hasBinary,
-    pureText: analyzedFiles.every((file) => isPureTextFileKind(classifySecurityFileKind(file.path, file.type))),
+    hasBundledDependencies,
+    pureText: !hasBundledDependencies && analyzedFiles.every((file) => isPureTextFileKind(classifySecurityFileKind(file.path, file.type))),
   };
 }
 

@@ -51,8 +51,9 @@ class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state"
 
 [vars]
-TYPESAFE_MODEL = "jev-1.13.0"
-# SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
+TYPESAFE_MODEL = "jev-1.16.0"
+SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
+SECURITY_DECISION_MODELS = "nvidia/nemotron-3.5-decision-8b:free,antdigital/lingdt-decision-fast-1.0:free,perplexity/guardian-1-decider"
 SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_FREE_MODELS = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -97,8 +98,9 @@ class_name = "SkillscatStateDurableObject"
 script_name = "skillscat-state-production"
 
 [env.production.vars]
-TYPESAFE_MODEL = "jev-1.13.0"
-# SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
+TYPESAFE_MODEL = "jev-1.16.0"
+SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
+SECURITY_DECISION_MODELS = "nvidia/nemotron-3.5-decision-8b:free,antdigital/lingdt-decision-fast-1.0:free,perplexity/guardian-1-decider"
 SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_FREE_MODELS = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"

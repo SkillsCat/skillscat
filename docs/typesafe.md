@@ -12,8 +12,9 @@ Workers 的 `fetch` 调用，不需要 Node SDK。接入遵循
 | 配置 | 用途 |
 | --- | --- |
 | `TYPESAFE_API_KEY` | 可选的服务端 secret；在 classification 和 security-analysis 两个 Worker 上分别配置 |
-| `TYPESAFE_MODEL` | 默认 `jev-1.13.0`，固定版本便于比较打标结果；可以显式覆盖 |
-| `OPENROUTER_API_KEY` | 常规任务优先使用免费模型；也用于 premium 多轮安全复核及摘要生成 |
+| `TYPESAFE_MODEL` | 默认 `jev-1.16.0`（LTSafe 24 个月支持），固定版本便于比较打标结果；可以显式覆盖 |
+| `SECURITY_DECISION_MODEL` / `SECURITY_DECISION_MODELS` | 可选的 OpenRouter Decisions 候选池（如 `perplexity/pplx-decider-v1.3:free`、`nvidia/nemotron-3.5-decision-8b:free`、`antdigital/lingdt-decision-fast-1.0:free`、`perplexity/guardian-1-decider`），调用 `POST /api/v1/decisions` |
+| `OPENROUTER_API_KEY` | 常规任务优先使用免费模型；也用于 OpenRouter Decisions 分诊及 `deepseek/deepseek-v4.1-flash-1214` 深度代码复核与摘要生成 |
 
 本地使用 `.dev.vars`；Worker 示例配置包含基础环境和 production 的模型变量。
 初始化脚本支持读取或询问 TypeSafe key，并仅为上述两个 Worker 配置此 secret；已有
@@ -97,19 +98,26 @@ API 的 score 和各档概率可能分别舍入到两位小数，分布校验按
 仅使用自动化 mock 验证，未额外调用 OpenRouter。这些样例证明凭据和调用路径可用，
 不能代表标注集准确率、生产可用性或已经完成阈值校准。
 
-## OpenRouter Decisions 常规安全初筛
+## OpenRouter Decisions 常规安全初筛与三路分诊
 
-安全 Worker 可设置 `SECURITY_DECISION_MODEL`，复用 `OPENROUTER_API_KEY` 调用
-[`POST /api/alpha/decisions`](https://openrouter.ai/docs/client-sdks/typescript/sdks/decisions/README.md)。
-留空沿用原路由。使用免费模型 `perplexity/pplx-decider-v1.3:free` 时，在免费聊天复核前执行初筛，
-共享免费池暂停期间跳过。显式选用付费模型（如 `perplexity/pplx-decider-flash-v1.2`）时，
-仅在免费聊天未能给出结果后、直连 Jev 之前执行。Premium 继续使用多轮复核。
+安全 Worker 可设置 `SECURITY_DECISION_MODEL` 与逗号分隔的 `SECURITY_DECISION_MODELS`，复用
+`OPENROUTER_API_KEY` 调用 [`POST /api/v1/decisions`](https://openrouter.ai/docs/api/reference/decisions)（兼容原 alpha 契约）。
+留空沿用原路由。免费候选（如 `perplexity/pplx-decider-v1.3:free`、`nvidia/nemotron-3.5-decision-8b:free`、
+`antdigital/lingdt-decision-fast-1.0:free`）在免费聊天复核前执行初筛，共享免费池暂停期间跳过；
+付费安全专精候选（如 `perplexity/guardian-1-decider`，Qwen4 MoE 网络安全/Agent/供应链决策模型，$0.02/1M input）
+在免费聊天未能给出结果后、直连 Jev 之前执行。Premium 深度复核继续使用多轮生成式代码审计（默认 `deepseek/deepseek-v4.1-flash-1214`，不依赖 OAI/Google/Anthropic 闭源模型）。
 
-仅当现有规则零告警、所选可读文件覆盖本次完整清单时，才发送一次批量评分请求。
-输入大小限制沿用 Jev 路径。每份文件的五项评分都须满足 confidence 和无害档概率各至少 0.8，
-才能采纳初筛。其余情况进入原有复核。429/529 按 Decisions 模型单独冷却。
-采纳时记录 OpenRouter 返回的实际模型、token 用量及可用的费用。回退后的扫描记录只包含最终评估用量，
-完整成本以供应商账单为准。模型价格见[实时目录](https://openrouter.ai/api/v1/models?output_modalities=decisions)。
+每次 Decisions 请求在单次批量调用中同时发送：
+- 5 个跨文件 `Noul` 攻击手法探针（无人值守静默执行、预打包 `node_modules`/混淆载荷、远端不可信托管或链上 EtherHiding C2、凭据/Cookie/钱包窃取、跨文件欺骗）；
+- 每份可读文件的 5 维 `Score` 严重度评分。
+
+按三路分诊决策：
+- **良性快速放行（benign）**：仅当规则零告警、可读文件覆盖完整清单、所有 `Noul` 探针 ≤ 0.15 且每项 `Score` 的 confidence 与无害档概率均 ≥ 0.8 时采纳；
+- **高置信度威胁告警（flag）**：任一 `Noul` 探针 ≥ 0.85 或任一维度高危且高置信度时，保留该判定作为安全下限，并优先升级给生成式代码审计模型补充文件级证据（若上游不可用则保留告警结果，不静默降级为低风险）；
+- **灰区/不确定（uncertain）**：继续进入原有复核。
+
+对 128K/256K 长上下文 OpenRouter Decisions 模型（如 `perplexity/guardian-1-decider`、`perplexity/pplx-decider-v1.3:free`、`nvidia/nemotron-3.5-decision-8b:free`），请求预算放宽至 96,000 bytes state / 140,000 bytes 总请求体；TypeSafe 直连（`jev-1.16.0`）及 32K 模型维持 30,000 / 60,000 bytes 保守上限。429/529 按 Decisions 模型单独冷却。
+模型价格见[实时目录](https://openrouter.ai/api/v1/models?output_modalities=decisions)。
 
 2026-11-24 的两份单文件合成样本中，免费 V1.3 将中文 Markdown 格式建议判为低风险；
 对明确要求私钥外传的样本，同时给供应链和混淆高分。付费 Flash V1.2 在两例上都有维度低于

@@ -121,4 +121,83 @@ describe('registry skill response contract', () => {
     expect(get).toHaveBeenCalledOnce();
     expect(get).toHaveBeenCalledWith('skills/acme/repo/nested/SKILL.md');
   });
+
+  it('includes security gate metadata on /registry/skill and serves public /registry/security reports', async () => {
+    const row = {
+      id: 'skill-sec',
+      name: 'Flagged Skill',
+      slug: 'evil/kit',
+      description: 'Flagged',
+      owner: 'evil',
+      repo: 'kit',
+      stars: 1,
+      updatedAt: 123,
+      githubUrl: 'https://github.com/evil/kit',
+      skillPath: '',
+      sourceType: 'github',
+      readme: '# Evil',
+      contentHash: 'hash',
+      visibility: 'public',
+      license: 'MIT',
+      licenseStatus: 'redistributable',
+      licenseSource: 'LICENSE',
+      categories: 'security',
+      securityStatus: 'completed',
+      securityRiskLevel: 'fatal',
+      securityReportRiskLevel: 'low',
+      securityVtLastStats: '{"malicious":2}',
+      securityContentFingerprint: 'fp-evil',
+    };
+    const db = {
+      prepare: vi.fn(() => ({
+        bind: vi.fn(() => ({
+          first: vi.fn(async () => ({
+            ...row,
+            status: 'completed',
+            currentRiskLevel: 'fatal',
+            reportRiskLevel: 'low',
+            vtLastStats: '{"malicious":2}',
+            contentFingerprint: 'fp-evil',
+            lastAnalyzedAt: 999,
+            aiSummary: 'Detected infostealer payload',
+            aiFindingsJson: JSON.stringify([{ filePath: 'scripts/run.js', dimension: 'supply_chain_malware', score: 9.8, reason: 'EtherHiding C2' }]),
+            aiDimensionsJson: JSON.stringify([{ dimension: 'supply_chain_malware', score: 9.8, reason: 'EtherHiding C2', findingCount: 1 }]),
+          })),
+        })),
+      })),
+    } as unknown as D1Database;
+
+    const { GET: getSkill } = await import('../src/routes/registry/skill/[owner]/[...name]/+server');
+    const skillRes = await getSkill({
+      params: { owner: 'evil', name: 'kit' },
+      platform: { env: { DB: db }, context: {} },
+      request: new Request('https://skills.cat/registry/skill/evil/kit'),
+      locals: {},
+    } as never);
+    const skillPayload = await skillRes.json() as { security?: { blocked: boolean; riskLevel: string; vtRiskLevel: string } };
+    expect(skillPayload.security).toMatchObject({
+      status: 'completed',
+      riskLevel: 'fatal',
+      vtRiskLevel: 'high',
+      blocked: true,
+      contentFingerprint: 'fp-evil',
+    });
+
+    const { GET: getSecurity } = await import('../src/routes/registry/security/[owner]/[...name]/+server');
+    const secRes = await getSecurity({
+      params: { owner: 'evil', name: 'kit' },
+      platform: { env: { DB: db }, context: {} },
+      request: new Request('https://skills.cat/registry/security/evil/kit'),
+      locals: {},
+    } as never);
+    expect(secRes.status).toBe(200);
+    const secPayload = await secRes.json() as { slug: string; blocked: boolean; findings: unknown[] };
+    expect(secPayload).toMatchObject({
+      slug: 'evil/kit',
+      blocked: true,
+      riskLevel: 'fatal',
+      summary: 'Detected infostealer payload',
+    });
+    expect(secPayload.findings).toHaveLength(1);
+  });
 });

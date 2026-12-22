@@ -6,6 +6,7 @@ import { getAuthContext } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
 import { getCurrentSkillVisibility } from '$lib/server/skill/visibility';
 import { getRegistrySkillCacheKey } from '$lib/server/cache/keys';
+import { buildSkillSecurityGateInfo, type SkillSecurityGateInfo } from '$lib/server/security/gate';
 import type { SkillLicenseStatus } from '$lib/types';
 import {
   buildGithubSkillR2Keys,
@@ -37,6 +38,11 @@ interface RegistrySkillRow {
   licenseStatus: SkillLicenseStatus | null;
   licenseSource: string | null;
   categories: string | null;
+  securityStatus?: string | null;
+  securityRiskLevel?: string | null;
+  securityReportRiskLevel?: string | null;
+  securityVtLastStats?: string | null;
+  securityContentFingerprint?: string | null;
 }
 
 class PublicSkillCacheBypass extends Error {
@@ -89,6 +95,7 @@ export interface RegistrySkillItem {
   license?: string | null;
   licenseStatus?: SkillLicenseStatus;
   licenseSource?: string | null;
+  security?: SkillSecurityGateInfo;
 }
 
 /**
@@ -213,33 +220,69 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
 };
 
 async function fetchSkillRow(db: D1Database, slug: string): Promise<RegistrySkillRow | null> {
-  return db.prepare(`
-    SELECT
-      s.id,
-      s.name,
-      s.slug,
-      s.description,
-      s.repo_owner as owner,
-      s.repo_name as repo,
-      s.stars,
-      COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
-      s.github_url as githubUrl,
-      s.skill_path as skillPath,
-      s.source_type as sourceType,
-      s.readme,
-      s.content_hash as contentHash,
-      s.visibility,
-      s.license_label as license,
-      s.license_status as licenseStatus,
-      s.license_source as licenseSource,
-      GROUP_CONCAT(sc.category_slug) as categories
-    FROM skills s
-    LEFT JOIN skill_categories sc ON s.id = sc.skill_id
-    WHERE s.slug = ?
-      AND s.github_hidden_visibility IS NULL
-    GROUP BY s.id
-    LIMIT 1
-  `).bind(slug).first<RegistrySkillRow>();
+  try {
+    return await db.prepare(`
+      SELECT
+        s.id,
+        s.name,
+        s.slug,
+        s.description,
+        s.repo_owner as owner,
+        s.repo_name as repo,
+        s.stars,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        s.github_url as githubUrl,
+        s.skill_path as skillPath,
+        s.source_type as sourceType,
+        s.readme,
+        s.content_hash as contentHash,
+        s.visibility,
+        s.license_label as license,
+        s.license_status as licenseStatus,
+        s.license_source as licenseSource,
+        GROUP_CONCAT(sc.category_slug) as categories,
+        ss.status as securityStatus,
+        ss.current_risk_level as securityRiskLevel,
+        ss.report_risk_level as securityReportRiskLevel,
+        ss.vt_last_stats as securityVtLastStats,
+        ss.content_fingerprint as securityContentFingerprint
+      FROM skills s
+      LEFT JOIN skill_categories sc ON s.id = sc.skill_id
+      LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
+      WHERE s.slug = ?
+        AND s.github_hidden_visibility IS NULL
+      GROUP BY s.id
+      LIMIT 1
+    `).bind(slug).first<RegistrySkillRow>();
+  } catch {
+    return db.prepare(`
+      SELECT
+        s.id,
+        s.name,
+        s.slug,
+        s.description,
+        s.repo_owner as owner,
+        s.repo_name as repo,
+        s.stars,
+        COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
+        s.github_url as githubUrl,
+        s.skill_path as skillPath,
+        s.source_type as sourceType,
+        s.readme,
+        s.content_hash as contentHash,
+        s.visibility,
+        s.license_label as license,
+        s.license_status as licenseStatus,
+        s.license_source as licenseSource,
+        GROUP_CONCAT(sc.category_slug) as categories
+      FROM skills s
+      LEFT JOIN skill_categories sc ON s.id = sc.skill_id
+      WHERE s.slug = ?
+        AND s.github_hidden_visibility IS NULL
+      GROUP BY s.id
+      LIMIT 1
+    `).bind(slug).first<RegistrySkillRow>();
+  }
 }
 
 async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefined): Promise<RegistrySkillItem> {
@@ -273,6 +316,21 @@ async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefine
 
   const parsedSlug = parseSkillSlug(row.slug);
 
+  const hasSecurityFields = row.securityStatus !== undefined
+    || row.securityRiskLevel !== undefined
+    || row.securityReportRiskLevel !== undefined
+    || row.securityVtLastStats !== undefined
+    || row.securityContentFingerprint !== undefined;
+  const security = hasSecurityFields
+    ? buildSkillSecurityGateInfo({
+        status: row.securityStatus,
+        currentRiskLevel: row.securityRiskLevel,
+        reportRiskLevel: row.securityReportRiskLevel,
+        vtLastStats: row.securityVtLastStats,
+        contentFingerprint: row.securityContentFingerprint,
+      })
+    : undefined;
+
   return {
     slug: row.slug,
     name: row.name,
@@ -290,6 +348,7 @@ async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefine
     license: row.license ?? null,
     ...(row.licenseStatus ? { licenseStatus: row.licenseStatus } : {}),
     ...(row.licenseSource ? { licenseSource: row.licenseSource } : {}),
+    ...(security ? { security } : {}),
   };
 }
 

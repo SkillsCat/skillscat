@@ -16,6 +16,12 @@ const PRIVATE_READ_LIMIT: RateLimitConfig = {
   prefix: 'rl:api:private-read',
 };
 
+const TRACK_INSTALL_LIMIT: RateLimitConfig = {
+  limit: 20,
+  windowSeconds: 60,
+  prefix: 'rl:api:track-install',
+};
+
 const CSRF_EXEMPT_PATHS = [
   /^\/api\/auth\//,
   /^\/api\/device\/(authorize|code|token|refresh)$/,
@@ -268,11 +274,22 @@ function getAdaptiveRateLimitOptions(env: App.Platform['env'] | undefined): Adap
   };
 }
 
+function isTrackInstallRoute(routeId: string | null, pathname: string): boolean {
+  return (
+    routeId === '/api/skills/[slug]/track-install' ||
+    /^\/api\/skills\/[^/]+\/track-install$/.test(pathname)
+  );
+}
+
 function pickRateLimitConfig(
   routeId: string | null,
   pathname: string,
   method: string,
 ): RateLimitConfig | null {
+  if (method === 'POST' && isTrackInstallRoute(routeId, pathname)) {
+    return TRACK_INSTALL_LIMIT;
+  }
+
   if (!['GET', 'HEAD'].includes(method)) {
     return null;
   }

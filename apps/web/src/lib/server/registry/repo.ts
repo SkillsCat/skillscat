@@ -2,6 +2,7 @@ import { getCached, invalidateCache } from '$lib/server/cache';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getAuthContext, hasScope, requireScope } from '$lib/server/auth/middleware';
 import { getRegistryRepoCacheKey } from '$lib/server/cache/keys';
+import { loadSkillSecurityGateMap, type SkillSecurityGateInfo } from '$lib/server/security/gate';
 import type { SkillLicenseStatus } from '$lib/types';
 
 const MAX_PATH_LENGTH = 512;
@@ -42,6 +43,7 @@ export interface RegistryRepoSkillItem {
   visibility: 'public' | 'private' | 'unlisted';
   license?: string | null;
   licenseStatus?: SkillLicenseStatus;
+  security?: SkillSecurityGateInfo;
   updatedAt: number;
   stars: number;
 }
@@ -316,6 +318,7 @@ async function fetchRepoSkills(
   sql += ' ORDER BY CASE WHEN COALESCE(s.skill_path, \'\') = \'\' THEN 0 ELSE 1 END, COALESCE(s.skill_path, \'\') ASC, s.name COLLATE NOCASE ASC';
 
   const result = await db.prepare(sql).bind(...bindValues).all<{
+    id: string;
     slug: string;
     name: string;
     description: string | null;
@@ -330,20 +333,30 @@ async function fetchRepoSkills(
     stars: number;
   }>();
 
-  const skills: RegistryRepoSkillItem[] = (result.results || []).map((row) => ({
-    slug: row.slug,
-    name: row.name,
-    description: row.description || '',
-    owner: row.owner || owner,
-    repo: row.repo || repo,
-    skillPath: row.skillPath || '',
-    githubUrl: row.githubUrl || '',
-    visibility: (row.visibility || 'public') as RegistryRepoSkillItem['visibility'],
-    license: row.license ?? null,
-    ...(row.licenseStatus ? { licenseStatus: row.licenseStatus } : {}),
-    updatedAt: row.updatedAt || 0,
-    stars: row.stars || 0,
-  }));
+  const rows = result.results || [];
+  const securityGate = await loadSkillSecurityGateMap(
+    db,
+    rows.map((row) => row.id)
+  );
+
+  const skills: RegistryRepoSkillItem[] = rows.map((row) => {
+    const security = securityGate.supported ? securityGate.map.get(row.id) : undefined;
+    return {
+      slug: row.slug,
+      name: row.name,
+      description: row.description || '',
+      owner: row.owner || owner,
+      repo: row.repo || repo,
+      skillPath: row.skillPath || '',
+      githubUrl: row.githubUrl || '',
+      visibility: (row.visibility || 'public') as RegistryRepoSkillItem['visibility'],
+      license: row.license ?? null,
+      ...(row.licenseStatus ? { licenseStatus: row.licenseStatus } : {}),
+      ...(security ? { security } : {}),
+      updatedAt: row.updatedAt || 0,
+      stars: row.stars || 0,
+    };
+  });
 
   return {
     skills,

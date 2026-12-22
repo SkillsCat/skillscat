@@ -43,6 +43,7 @@ export function aggregateSkillMetricMessages(messages: SkillMetricMessage[]): {
   const accessBySkill = new Map<string, AggregatedSkillAccess>();
   const dailyMetricsByKey = new Map<string, AggregatedDailyMetric>();
   const seenAccessDedupeKeys = new Set<string>();
+  const seenInstallDedupeKeys = new Set<string>();
 
   for (const message of messages) {
     if (!message || message.type !== 'skill_metric' || !message.skillId) {
@@ -64,6 +65,11 @@ export function aggregateSkillMetricMessages(messages: SkillMetricMessage[]): {
       current.count += 1;
       current.lastOccurredAt = Math.max(current.lastOccurredAt, occurredAt);
       accessBySkill.set(message.skillId, current);
+    } else if (message.metric === 'install' && message.dedupeKey) {
+      if (seenInstallDedupeKeys.has(message.dedupeKey)) {
+        continue;
+      }
+      seenInstallDedupeKeys.add(message.dedupeKey);
     }
 
     const metricDate = buildSkillMetricDate(occurredAt);

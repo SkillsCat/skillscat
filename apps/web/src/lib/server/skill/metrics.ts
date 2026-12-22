@@ -1,4 +1,5 @@
 const ACCESS_DEDUPE_WINDOW_MS = 30 * 60 * 1000;
+const INSTALL_DEDUPE_WINDOW_MS = 6 * 60 * 60 * 1000;
 const MAX_QUEUE_SEND_FAILURE_LOGS = 20;
 
 export type SkillMetricKind = 'access' | 'download' | 'install';
@@ -33,6 +34,11 @@ export function buildSkillMetricDate(timestamp: number): string {
 export function buildSkillAccessDedupeKey(skillId: string, clientKey: string, occurredAt: number): string {
   const windowBucket = Math.floor(occurredAt / ACCESS_DEDUPE_WINDOW_MS);
   return `${skillId}:${windowBucket}:${hashMetricKey(clientKey)}`;
+}
+
+export function buildSkillInstallDedupeKey(skillId: string, clientKey: string, occurredAt: number): string {
+  const windowBucket = Math.floor(occurredAt / INSTALL_DEDUPE_WINDOW_MS);
+  return `install:${skillId}:${windowBucket}:${hashMetricKey(clientKey)}`;
 }
 
 export function buildSkillMetricMessage(
