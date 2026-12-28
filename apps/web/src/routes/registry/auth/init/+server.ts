@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { createCliAuthSession, type ClientInfo, type PKCEParams } from '$lib/server/auth/cli';
 
 /**
- * POST /api/auth/cli/init - Initialize a CLI auth session
+ * POST /registry/auth/init - Initialize a CLI auth session
  *
  * Request body:
  * {
@@ -40,12 +40,16 @@ export const POST: RequestHandler = async ({ request, platform }) => {
     throw error(400, 'Invalid JSON body');
   }
 
-  if (!body.callback_url) {
+  if (typeof body?.callback_url !== 'string' || !body.callback_url) {
     throw error(400, 'callback_url is required');
   }
 
-  if (!body.state) {
+  if (typeof body?.state !== 'string' || !body.state) {
     throw error(400, 'state is required');
+  }
+
+  if (body.code_challenge !== undefined && typeof body.code_challenge !== 'string') {
+    throw error(400, 'Invalid code_challenge');
   }
 
   // Build PKCE params if provided
@@ -60,12 +64,11 @@ export const POST: RequestHandler = async ({ request, platform }) => {
     const result = await createCliAuthSession(db, body.callback_url, body.state, body.client_info, pkce);
 
     if (!result.success) {
-      throw error(400, result.error);
+      return json({ error: result.error }, { status: 400 });
     }
 
     return json(result.session);
   } catch (e) {
-    if (e instanceof Response) throw e;
     console.error('Failed to create CLI auth session:', e);
     throw error(500, 'Failed to create CLI auth session');
   }

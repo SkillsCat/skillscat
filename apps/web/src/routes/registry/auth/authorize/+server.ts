@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { authorizeCliSession } from '$lib/server/auth/cli';
 
 /**
- * POST /api/auth/cli/authorize - Authorize or deny a CLI auth session
+ * POST /registry/auth/authorize - Authorize or deny a CLI auth session
  *
  * Requires authenticated session.
  *
@@ -37,11 +37,11 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     throw error(400, 'Invalid JSON body');
   }
 
-  if (!body.session_id) {
+  if (typeof body?.session_id !== 'string' || !body.session_id) {
     throw error(400, 'session_id is required');
   }
 
-  if (!body.action || !['approve', 'deny'].includes(body.action)) {
+  if (typeof body?.action !== 'string' || !body.action || !['approve', 'deny'].includes(body.action)) {
     throw error(400, 'action must be "approve" or "deny"');
   }
 
@@ -49,12 +49,11 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     const result = await authorizeCliSession(db, body.session_id, session.user.id, body.action);
 
     if (!result.success) {
-      throw error(400, result.error);
+      return json({ error: result.error }, { status: 400 });
     }
 
     return json({ redirect_url: result.redirectUrl });
   } catch (e) {
-    if (e instanceof Response) throw e;
     console.error('Failed to authorize CLI session:', e);
     throw error(500, 'Failed to authorize CLI session');
   }

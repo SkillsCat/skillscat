@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { exchangeCliAuthCode } from '$lib/server/auth/cli';
 
 /**
- * POST /api/auth/cli/token - Exchange auth code for tokens
+ * POST /registry/auth/token - Exchange auth code for tokens
  *
  * Request body:
  * {
@@ -36,12 +36,16 @@ export const POST: RequestHandler = async ({ request, platform }) => {
     throw error(400, 'Invalid JSON body');
   }
 
-  if (!body.code) {
+  if (typeof body?.code !== 'string' || !body.code) {
     throw error(400, 'code is required');
   }
 
-  if (!body.session_id) {
+  if (typeof body?.session_id !== 'string' || !body.session_id) {
     throw error(400, 'session_id is required');
+  }
+
+  if (body.code_verifier !== undefined && typeof body.code_verifier !== 'string') {
+    throw error(400, 'Invalid code_verifier');
   }
 
   try {

@@ -5,6 +5,7 @@
  * where CLI starts a local server and receives tokens via browser redirect.
  */
 
+import { isCliCallbackUrl } from '$lib/cli-callback';
 import type { D1Database } from '@cloudflare/workers-types';
 
 const CLI_AUTH_SESSION_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
@@ -85,22 +86,6 @@ function generateAuthCode(): string {
 }
 
 /**
- * Validate that callback URL is localhost only
- */
-function isValidCallbackUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
-      parsed.pathname === '/callback'
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Verify PKCE code challenge against code verifier
  * Supports S256 (SHA-256) and plain methods
  */
@@ -137,7 +122,7 @@ export async function createCliAuthSession(
   clientInfo?: ClientInfo,
   pkce?: PKCEParams
 ): Promise<{ success: true; session: CliAuthSessionResponse } | { success: false; error: string }> {
-  if (!isValidCallbackUrl(callbackUrl)) {
+  if (!isCliCallbackUrl(callbackUrl)) {
     return { success: false, error: 'Invalid callback URL. Must be localhost.' };
   }
 
@@ -242,63 +227,29 @@ export async function authorizeCliSession(
   userId: string,
   action: 'approve' | 'deny'
 ): Promise<{ success: true; redirectUrl: string } | { success: false; error: string }> {
-  const now = Date.now();
-
-  // Get session
+  // A session can be open in more than one tab. Only the first decision
+  // changes the pending row and gets a callback to deliver.
+  const approved = action === 'approve';
+  const code = approved ? generateAuthCode() : null;
   const session = await db.prepare(`
-    SELECT id, callback_url, state, status, expires_at
-    FROM cli_auth_sessions
-    WHERE id = ?
+    UPDATE cli_auth_sessions
+    SET status = ?, auth_code = ?, user_id = ?
+    WHERE id = ? AND status = 'pending' AND expires_at > ?
+    RETURNING callback_url, state
   `)
-    .bind(sessionId)
-    .first<{
-      id: string;
-      callback_url: string;
-      state: string;
-      status: string;
-      expires_at: number;
-    }>();
+    .bind(approved ? 'authorized' : 'denied', code, approved ? userId : null, sessionId, Date.now())
+    .first<{ callback_url: string; state: string }>();
 
   if (!session) {
-    return { success: false, error: 'Invalid session' };
-  }
-
-  if (session.expires_at < now) {
-    return { success: false, error: 'Session expired' };
-  }
-
-  if (session.status !== 'pending') {
-    return { success: false, error: 'Session already processed' };
+    return { success: false, error: 'Invalid, expired or already processed session' };
   }
 
   const callbackUrl = new URL(session.callback_url);
-
-  if (action === 'deny') {
-    await db.prepare(`
-      UPDATE cli_auth_sessions SET status = 'denied' WHERE id = ?
-    `)
-      .bind(sessionId)
-      .run();
-
-    callbackUrl.searchParams.set('error', 'access_denied');
-    callbackUrl.searchParams.set('state', session.state);
-    return { success: true, redirectUrl: callbackUrl.toString() };
-  }
-
-  // Generate auth code
-  const authCode = generateAuthCode();
-
-  await db.prepare(`
-    UPDATE cli_auth_sessions
-    SET status = 'authorized', auth_code = ?, user_id = ?
-    WHERE id = ?
-  `)
-    .bind(authCode, userId, sessionId)
-    .run();
-
-  callbackUrl.searchParams.set('code', authCode);
+  callbackUrl.searchParams.delete('error');
+  callbackUrl.searchParams.delete('code');
   callbackUrl.searchParams.set('state', session.state);
-
+  if (code) callbackUrl.searchParams.set('code', code);
+  else callbackUrl.searchParams.set('error', 'access_denied');
   return { success: true, redirectUrl: callbackUrl.toString() };
 }
 
@@ -311,11 +262,9 @@ export async function exchangeCliAuthCode(
   sessionId: string,
   codeVerifier?: string
 ): Promise<{ success: true; tokens: TokenResponse } | { success: false; error: string }> {
-  const now = Date.now();
-
   // Get session with user info and PKCE fields
   const result = await db.prepare(`
-    SELECT s.id, s.auth_code, s.user_id, s.status, s.scopes, s.expires_at,
+    SELECT s.id, s.auth_code, s.user_id, s.status, s.expires_at,
            s.code_challenge, s.code_challenge_method,
            u.name as user_name, u.email as user_email, u.image as user_image
     FROM cli_auth_sessions s
@@ -328,7 +277,6 @@ export async function exchangeCliAuthCode(
       auth_code: string | null;
       user_id: string | null;
       status: string;
-      scopes: string;
       expires_at: number;
       code_challenge: string | null;
       code_challenge_method: string | null;
@@ -341,7 +289,7 @@ export async function exchangeCliAuthCode(
     return { success: false, error: 'invalid_session' };
   }
 
-  if (result.expires_at < now) {
+  if (result.expires_at <= Date.now()) {
     return { success: false, error: 'session_expired' };
   }
 
@@ -385,47 +333,33 @@ export async function exchangeCliAuthCode(
   const refreshTokenHash = await hashToken(refreshToken);
   const accessTokenId = crypto.randomUUID();
   const refreshTokenId = crypto.randomUUID();
-  const scopes = JSON.parse(result.scopes);
+  const now = Date.now();
+  if (result.expires_at <= now) return { success: false, error: 'session_expired' };
 
-  // Create access token
-  await db.prepare(`
-    INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `)
-    .bind(
-      accessTokenId,
-      result.user_id,
-      'CLI Auth',
-      accessTokenHash,
-      accessToken.slice(0, 11),
-      JSON.stringify(scopes),
-      now + ACCESS_TOKEN_EXPIRY_MS,
-      now
-    )
-    .run();
+  // Batch all three writes. A competing exchange sees a used session and
+  // inserts nothing. A failed write rolls back the entire pair.
+  const [issued] = await db.batch([
+    db.prepare(`
+      INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
+      SELECT ?, user_id, 'CLI Auth', ?, ?, scopes, ?, ?
+      FROM cli_auth_sessions
+      WHERE id = ? AND status = 'authorized' AND auth_code = ? AND user_id = ? AND expires_at > ?
+    `).bind(
+      accessTokenId, accessTokenHash, accessToken.slice(0, 11), now + ACCESS_TOKEN_EXPIRY_MS, now,
+      sessionId, code, result.user_id, now
+    ),
+    db.prepare(`
+      INSERT INTO refresh_tokens (id, user_id, token_hash, token_prefix, access_token_id, expires_at, created_at)
+      SELECT ?, user_id, ?, ?, id, ?, ?
+      FROM api_tokens WHERE id = ?
+    `).bind(refreshTokenId, refreshTokenHash, refreshToken.slice(0, 12), now + REFRESH_TOKEN_EXPIRY_MS, now, accessTokenId),
+    db.prepare(`
+      UPDATE cli_auth_sessions SET status = 'used', auth_code = NULL
+      WHERE id = ? AND status = 'authorized' AND EXISTS (SELECT 1 FROM api_tokens WHERE id = ?)
+    `).bind(sessionId, accessTokenId),
+  ]);
 
-  // Create refresh token
-  await db.prepare(`
-    INSERT INTO refresh_tokens (id, user_id, token_hash, token_prefix, access_token_id, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `)
-    .bind(
-      refreshTokenId,
-      result.user_id,
-      refreshTokenHash,
-      refreshToken.slice(0, 12),
-      accessTokenId,
-      now + REFRESH_TOKEN_EXPIRY_MS,
-      now
-    )
-    .run();
-
-  // Mark session as used
-  await db.prepare(`
-    UPDATE cli_auth_sessions SET status = 'used' WHERE id = ?
-  `)
-    .bind(sessionId)
-    .run();
+  if (issued.meta.changes !== 1) return { success: false, error: 'code_already_used' };
 
   return {
     success: true,
