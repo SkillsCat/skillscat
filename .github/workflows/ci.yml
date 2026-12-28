@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare local Cloudflare bindings
+        working-directory: apps/web
+        run: |
+          node --input-type=module <<'JS'
+          import { randomBytes } from 'node:crypto';
+          import { globSync, readFileSync, writeFileSync } from 'node:fs';
+          for (const example of globSync('wrangler.*.toml.example')) {
+            const local = readFileSync(example, 'utf8').split('[env.production]')[0]
+              .replaceAll('<your-database-id>', '00000000-0000-4000-8000-000000000001')
+              .replaceAll('<your-kv-namespace-id>', '00000000000000000000000000000001');
+            if (/^\s*remote\s*=\s*true/m.test(local)) throw new Error(`Remote binding in ${example}`);
+            writeFileSync(example.replace(/\.example$/, ''), local, { flag: 'wx' });
+          }
+          writeFileSync('.dev.vars', `BETTER_AUTH_SECRET=${randomBytes(32).toString('hex')}\n`,
+            { flag: 'wx', mode: 0o600 });
+          JS
+
+      - name: Check types and lint
+        run: |
+          pnpm typecheck
+          pnpm lint
+
+      - name: Check Drizzle migrations against the schema
+        run: |
+          pnpm --filter @skillscat/web exec drizzle-kit check
+          pnpm db:generate
+          changes="$(git status --porcelain -- apps/web/migrations)"
+          if [ -n "$changes" ]; then
+            echo "$changes"
+            exit 1
+          fi
+
+      - name: Test Web and Workers
+        run: pnpm --filter @skillscat/web exec vitest run --maxWorkers=4
+
+      - name: Test and build CLI
+        run: |
+          pnpm --filter ./apps/cli exec vitest run --config vitest.unit.config.ts --maxWorkers=4
+          pnpm --filter ./apps/cli build
+          version="$(node -p "require('./apps/cli/package.json').version")"
+          test "$(node apps/cli/dist/index.js --version)" = "$version"
+
+      - name: Build Web, apply local D1 migrations and test CLI integration
+        run: pnpm test:cli:preview
+
+      - name: Check Worker bundles
+        working-directory: apps/web
+        run: |
+          pnpm prepare:assetsignore
+          for config in wrangler.*.toml; do
+            pnpm exec wrangler deploy --dry-run -c "$config"
+          done
