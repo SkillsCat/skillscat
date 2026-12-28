@@ -589,10 +589,14 @@
   }
 
   .edit-input:focus {
-    outline: none;
     border-color: var(--primary);
     box-shadow: 0 1px 0 0 var(--primary);
     transform: translateY(2px);
+  }
+
+  .edit-input:focus-visible, .confirm-input:focus-visible {
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
   }
 
   .edit-textarea {
@@ -663,7 +667,6 @@
   }
 
   .confirm-input:focus {
-    outline: none;
     border-color: #ef4444;
     box-shadow: 0 1px 0 0 #ef4444;
     transform: translateY(2px);

@@ -109,9 +109,20 @@
   }
 
   .tab:focus-visible {
-    outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-subtle);
+    outline: 2px solid var(--foreground);
+    outline-offset: 3px;
+  }
+
+  @media (forced-colors: active) {
+    .tab.active {
+      border-color: Highlight;
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+    }
+
+    .tab:focus-visible {
+      outline-color: CanvasText;
+    }
   }
 
   .tab.active {

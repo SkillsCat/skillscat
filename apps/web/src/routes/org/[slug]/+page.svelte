@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { dialogTrigger } from '$lib/components/ui/Modal.svelte';
   import { goto, invalidateAll, replaceState } from '$app/navigation';
   import { page } from '$app/state';
@@ -91,6 +92,7 @@
   });
   let leaveError = $state('');
   let loading = $state(false);
+  let profile = $state<HTMLDivElement>();
   let showLeaveConfirm = $state(false);
   let leaving = $state(false);
   let activeSlug = $state('');
@@ -315,11 +317,21 @@
   });
 
   async function loadOrg() {
+    if (loading) return;
+    const requestedSlug = slug;
     loading = true;
     try {
       await invalidateAll();
+    } catch {
+      // Keep the existing error and retry action if the network is still down.
     } finally {
       loading = false;
+      await tick();
+      // The old retry button was unmounted. Don't steal focus if the user
+      // moved elsewhere while the page loaded.
+      if (requestedSlug === slug && profile?.isConnected && document.activeElement === document.body) {
+        profile.querySelector<HTMLElement>(error ? '.error-actions button' : '.org-header h1')?.focus();
+      }
     }
   }
 
@@ -383,7 +395,7 @@
 {/if}
 
 {#if !accountChanged}
-<div class="org-page">
+<div class="org-page" bind:this={profile} aria-busy={loading}>
   {#if loading}
     <div class="loading-state">
       <div class="loading-spinner"></div>
@@ -421,7 +433,7 @@
         />
         <div class="header-info">
           <div class="header-title-row">
-            <h1>{org.displayName || org.name}</h1>
+            <h1 tabindex="-1">{org.displayName || org.name}</h1>
             {#if org.visibility === 'private'}
               <span class="privacy-label">{privacy.privateOrganization}</span>
             {:else if org.verified}
