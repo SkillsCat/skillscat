@@ -39,7 +39,7 @@ export async function resolveTokenBackedIdentity(
     return null;
   }
 
-  const tokenInfo = await validateApiToken(token, db);
+  const tokenInfo = await validateApiToken(token, db, { request });
   if (!tokenInfo) {
     return null;
   }

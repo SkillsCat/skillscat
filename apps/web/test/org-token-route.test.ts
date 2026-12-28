@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const createOrgApiToken = vi.fn();
+const createApiToken = vi.fn();
 
 vi.mock('$lib/server/auth/api', () => ({
-  createOrgApiToken,
+  createApiToken,
   listOrgTokens: vi.fn(),
 }));
 
@@ -33,7 +33,7 @@ describe('organization token route validation', () => {
       }),
     } as never)).rejects.toMatchObject({ status: 400 });
 
-    expect(createOrgApiToken).not.toHaveBeenCalled();
+    expect(createApiToken).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -61,6 +61,6 @@ describe('organization token route validation', () => {
       }),
     } as never)).rejects.toMatchObject({ status: 400 });
 
-    expect(createOrgApiToken).not.toHaveBeenCalled();
+    expect(createApiToken).not.toHaveBeenCalled();
   });
 });

@@ -1,0 +1,130 @@
+import type { SupportedLocale } from './config';
+import type { DeepLocalized } from './catalog';
+
+const en = {
+  visibility: 'Organization visibility',
+  privateOrganization: 'Private organization',
+  profileHint: 'Only members can view this profile and the member list.',
+  viewOrganization: 'View organization',
+  privateHint: "Only members can see the profile and member list. Skills stay private and can be shared individually.",
+  publicOrganization: 'Public organization',
+  publicHint: 'Anyone can see the profile and member list. Choose an address to use for GitHub verification.',
+  visibilityFixed: 'You cannot change this setting after creation.',
+  privateSkillsOnly: 'This organization keeps all skills private. You can grant access to this skill below.',
+  slugHint: 'Use 2–39 letters, digits, hyphens or underscores.',
+  publicChoice: "Everyone can see the profile and member list.",
+  privateChoice: "Only members can see the profile and roster. Skills stay private.",
+  addressTaken: "Choose another address. This address is already in use or reserved.",
+  nameMissing: "Enter an organization name.",
+  chooseVisibility: "Choose who can see your organization.",
+  publishFirst: "Publish a skill",
+  manageMembers: "Manage members",
+  myOrganizations: "My organizations",
+  signInAgain: "Your session has expired. Sign in again.",
+  noAccess: "Your permissions have changed. Reload this page.",
+  ownerRequired: "Only organization owners can access these settings.",
+} as const;
+
+type OrgVisibilityCopy = DeepLocalized<typeof en>;
+
+const zhCN = {
+  visibility: '组织可见性',
+  privateOrganization: '私有组织',
+  profileHint: '仅成员可以查看此组织的资料和成员名单。',
+  viewOrganization: '查看组织',
+  privateHint: "仅成员可以查看资料和成员名单。组织技能保持私有，可单独授权给他人。",
+  publicOrganization: '公开组织',
+  publicHint: '任何人都能查看组织资料和成员名单。自定义地址可用于 GitHub 验证。',
+  visibilityFixed: '创建后不能更改可见性。',
+  privateSkillsOnly: '此组织的技能需保持私有。你可以在下方为该技能单独授权。',
+  slugHint: '请输入 2–39 个英文字母、数字、连字符或下划线。',
+  publicChoice: "任何人都能查看资料和成员名单。",
+  privateChoice: "仅成员可见资料和名单，技能保持私有。",
+  addressTaken: "此地址已占用或保留，请换一个组织地址。",
+  nameMissing: "请输入组织名称。",
+  chooseVisibility: "请选择谁能查看组织。",
+  publishFirst: "发布技能",
+  manageMembers: "管理成员",
+  myOrganizations: "我的组织",
+  signInAgain: "登录已过期，请重新登录。",
+  noAccess: "你的权限已变更，请重新加载页面。",
+  ownerRequired: "仅组织所有者可以访问这些设置。",
+} satisfies OrgVisibilityCopy;
+
+const ja = {
+  visibility: '組織の公開範囲',
+  privateOrganization: '非公開組織',
+  profileHint: 'このプロフィールとメンバー一覧はメンバーだけが閲覧できます。',
+  viewOrganization: '組織を見る',
+  privateHint: "プロフィールとメンバー一覧はメンバーのみが閲覧できます。スキルは非公開のまま個別に共有できます。",
+  publicOrganization: '公開組織',
+  publicHint: 'プロフィールとメンバー一覧は誰でも閲覧できます。アドレスは GitHub 認証に使用できます。',
+  visibilityFixed: '作成後は公開範囲を変更できません。',
+  privateSkillsOnly: 'この組織のスキルは非公開です。下のフォームで個別にアクセスを許可できます。',
+  slugHint: '半角英数字、ハイフン、アンダースコアを 2〜39 文字で入力してください。',
+  publicChoice: "プロフィールとメンバー一覧を一般公開します。",
+  privateChoice: "プロフィールとメンバー一覧はメンバー限定で、スキルは非公開です。",
+  addressTaken: "このアドレスは使用中または予約済みです。別のアドレスを選んでください。",
+  nameMissing: "組織名を入力してください。",
+  chooseVisibility: "組織を閲覧できる範囲を選んでください。",
+  publishFirst: "スキルを登録",
+  manageMembers: "メンバーを管理",
+  myOrganizations: "所属する組織",
+  signInAgain: "セッションが切れました。もう一度ログインしてください。",
+  noAccess: "権限が変更されました。ページを再読み込みしてください。",
+  ownerRequired: "この設定を開けるのは組織のオーナーのみです。",
+} satisfies OrgVisibilityCopy;
+
+const ko = {
+  visibility: '조직 공개 범위',
+  privateOrganization: '비공개 조직',
+  profileHint: '구성원만 이 프로필과 구성원 목록을 볼 수 있습니다.',
+  viewOrganization: '조직 보기',
+  privateHint: "멤버만 프로필과 멤버 목록을 볼 수 있습니다. 스킬은 비공개 상태로 개별 공유할 수 있습니다.",
+  publicOrganization: '공개 조직',
+  publicHint: '누구나 프로필과 구성원 목록을 볼 수 있습니다. GitHub 인증에 사용할 주소를 선택하세요.',
+  visibilityFixed: '생성 후 공개 범위를 변경할 수 없습니다.',
+  privateSkillsOnly: '이 조직의 스킬은 비공개로 유지됩니다. 아래에서 이 스킬에 대한 액세스 권한을 부여할 수 있습니다.',
+  slugHint: '영문, 숫자, 하이픈, 밑줄을 사용하여 2~39자로 입력하세요.',
+  publicChoice: "프로필과 회원 목록을 누구나 볼 수 있습니다.",
+  privateChoice: "회원만 프로필과 회원 목록을 볼 수 있고 스킬은 비공개로 유지됩니다.",
+  addressTaken: "이미 사용 중이거나 예약된 주소입니다. 다른 주소를 입력하세요.",
+  nameMissing: "조직 이름을 입력하세요.",
+  chooseVisibility: "조직의 공개 범위를 선택하세요.",
+  publishFirst: "스킬 게시",
+  manageMembers: "회원 관리",
+  myOrganizations: "내 조직",
+  signInAgain: "세션이 만료되었습니다. 다시 로그인하세요.",
+  noAccess: "권한이 변경되었습니다. 페이지를 새로 고치세요.",
+  ownerRequired: "조직 소유자만 이 설정에 액세스할 수 있습니다.",
+} satisfies OrgVisibilityCopy;
+
+const ca = {
+  visibility: 'Visibilitat de l’organització',
+  privateOrganization: 'Organització privada',
+  profileHint: 'Només els membres poden veure aquest perfil i la llista de membres.',
+  viewOrganization: 'Mostra l’organització',
+  privateHint: "Només els membres poden veure el perfil i la llista de membres. Els skills són privats i es poden compartir individualment.",
+  publicOrganization: 'Organització pública',
+  publicHint: 'Tothom pot veure el perfil i la llista de membres. Tria una adreça per a la verificació amb GitHub.',
+  visibilityFixed: 'No es pot canviar la visibilitat un cop creada l’organització.',
+  privateSkillsOnly: 'Els skills d’aquesta organització són privats. Pots donar accés a aquest skill a continuació.',
+  slugHint: 'Escriu entre 2 i 39 lletres llatines, dígits, guionets o guions baixos.',
+  publicChoice: "Tothom pot veure el perfil i la llista de membres.",
+  privateChoice: "Només els membres veuen el perfil i la llista de membres. Els skills són privats.",
+  addressTaken: "Aquesta adreça ja està en ús o reservada. Tria’n una altra.",
+  nameMissing: "Escriu el nom de l’organització.",
+  chooseVisibility: "Tria qui pot veure l’organització.",
+  publishFirst: "Publica un skill",
+  manageMembers: "Gestiona els membres",
+  myOrganizations: "Les meves organitzacions",
+  signInAgain: "La sessió ha caducat. Torna a iniciar sessió.",
+  noAccess: "Els teus permisos han canviat. Torna a carregar la pàgina.",
+  ownerRequired: "Només els propietaris de l’organització poden accedir a aquesta configuració.",
+} satisfies OrgVisibilityCopy;
+
+const messages: Record<SupportedLocale, OrgVisibilityCopy> = { en, 'zh-CN': zhCN, ja, ko, ca };
+
+export function getOrgVisibilityCopy(locale: SupportedLocale): OrgVisibilityCopy {
+  return messages[locale];
+}

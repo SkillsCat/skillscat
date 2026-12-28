@@ -57,7 +57,7 @@ describe('resolveTokenBackedUser', () => {
       },
     }), db);
 
-    expect(validateApiToken).toHaveBeenCalledWith('sk_demo_token', db);
+    expect(validateApiToken).toHaveBeenCalledWith('sk_demo_token', db, { request: expect.any(Request) });
     expect(result).toEqual({
       id: 'user_1',
       name: 'Demo User',

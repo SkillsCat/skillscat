@@ -38,7 +38,7 @@ export const DELETE: RequestHandler = async ({ locals, platform, params }) => {
     throw error(403, 'Only the organization owner can revoke tokens');
   }
 
-  const revoked = await revokeOrgApiToken(tokenId, membership.org_id, db);
+  const revoked = await revokeOrgApiToken(tokenId, membership.org_id, session.user.id, db);
 
   if (!revoked) {
     throw error(404, 'Token not found or already revoked');

@@ -53,7 +53,7 @@ export async function getAuthContext(
   // Try Bearer token auth first
   if (authHeader?.startsWith('Bearer ') && db) {
     const token = authHeader.slice(7);
-    const tokenInfo = await validateApiToken(token, db);
+    const tokenInfo = await validateApiToken(token, db, { request });
 
     if (tokenInfo) {
       return {

@@ -23,8 +23,6 @@ export interface ValidateApiTokenOptions {
 }
 
 const TOKEN_LAST_USED_WRITE_INTERVAL_MS = 15 * 60 * 1000;
-const REQUEST_TOKEN_HANDOFF_TTL_MS = 1_000;
-const MAX_PENDING_HANDOFF_ENTRIES = 256;
 const TEXT_ENCODER = new TextEncoder();
 
 interface CachedTokenValidation {
@@ -33,23 +31,8 @@ interface CachedTokenValidation {
   lastUsedUpdated: boolean;
 }
 
+// Reuse the security check only within the same request. D1 bindings outlive requests.
 const validatedTokensByRequest = new WeakMap<Request, Map<string, CachedTokenValidation>>();
-const pendingReadOnlyHandoffByDb = new WeakMap<
-  D1Database,
-  Map<string, { expiresAt: number; entry: CachedTokenValidation }>
->();
-
-export function clearRequestApiTokenHandoff(
-  db: D1Database | undefined,
-  token?: string | null
-): void {
-  if (!db) return;
-  if (!token) {
-    pendingReadOnlyHandoffByDb.delete(db);
-    return;
-  }
-  pendingReadOnlyHandoffByDb.get(db)?.delete(token);
-}
 
 async function maybeUpdateTokenLastUsedAt(
   db: D1Database,
@@ -104,31 +87,47 @@ async function hashToken(token: string): Promise<string> {
   return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-/**
- * Create a new API token for a user
- */
-export async function createApiToken(
-  userId: string,
-  name: string,
-  scopes: string[],
-  db: D1Database,
-  expiresInDays?: number
-): Promise<{ token: string; tokenId: string }> {
+const IS_ORG_OWNER = `EXISTS (
+  SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ? AND role = 'owner'
+)`;
+
+interface IssueToken {
+  actorId: string;
+  orgId?: string;
+  name: string;
+  scopes: string[];
+  expiresInDays?: number;
+  requestId?: string;
+}
+
+export async function createApiToken(input: IssueToken, db: D1Database) {
+  const { actorId, orgId, name, scopes, expiresInDays, requestId } = input;
   const token = generateToken();
   const tokenHash = await hashToken(token);
-  const tokenPrefix = token.slice(0, 11); // 'sk_' + first 8 chars
-  const tokenId = crypto.randomUUID();
-  const now = Date.now();
-  const expiresAt = expiresInDays ? now + expiresInDays * 24 * 60 * 60 * 1000 : null;
+  const tokenPrefix = token.slice(0, 11);
+  // Retrying a lost response must never issue a second credential or replay a secret.
+  const tokenId = requestId
+    ? await hashToken(JSON.stringify(['token-request', actorId, orgId, requestId]))
+    : crypto.randomUUID();
+  const createdAt = Date.now();
+  const expiresAt = expiresInDays ? createdAt + expiresInDays * 86_400_000 : null;
+  const personal = orgId === undefined;
 
-  await db.prepare(`
-    INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  const result = await db.prepare(`
+    INSERT INTO api_tokens (id, user_id, org_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${personal ? '1' : IS_ORG_OWNER}
+    ON CONFLICT(id) DO NOTHING
   `)
-    .bind(tokenId, userId, name, tokenHash, tokenPrefix, JSON.stringify(scopes), expiresAt, now)
+    .bind(tokenId, personal ? actorId : null, orgId ?? null, name, tokenHash, tokenPrefix,
+      JSON.stringify(scopes), expiresAt, createdAt, ...(personal ? [] : [orgId, actorId]))
     .run();
 
-  return { token, tokenId };
+  if (result.meta.changes !== 1) return null;
+  return {
+    token,
+    tokenId,
+    metadata: { id: tokenId, name, tokenPrefix, scopes, expiresAt, createdAt, lastUsedAt: null },
+  };
 }
 
 /**
@@ -150,7 +149,6 @@ export async function validateApiToken(
     const requestCache = validatedTokensByRequest.get(options.request);
     const cached = requestCache?.get(token);
     if (cached) {
-      pendingReadOnlyHandoffByDb.get(db)?.delete(token);
       if (cached.info && cached.info.expiresAt !== null && cached.info.expiresAt <= now) {
         return null;
       }
@@ -158,19 +156,6 @@ export async function validateApiToken(
         await maybeUpdateTokenLastUsedAt(db, cached, now);
       }
       return cached.info;
-    }
-  } else if (updateLastUsedAt) {
-    const handoffMap = pendingReadOnlyHandoffByDb.get(db);
-    const handoff = handoffMap?.get(token);
-    if (handoff) {
-      handoffMap!.delete(token);
-      if (
-        now < handoff.expiresAt
-        && (!handoff.entry.info?.expiresAt || handoff.entry.info.expiresAt > now)
-      ) {
-        await maybeUpdateTokenLastUsedAt(db, handoff.entry, now);
-        return handoff.entry.info;
-      }
     }
   }
 
@@ -233,27 +218,6 @@ export async function validateApiToken(
       validatedTokensByRequest.set(options.request, requestCache);
     }
     requestCache.set(token, entry);
-
-    if (!updateLastUsedAt) {
-      let handoffMap = pendingReadOnlyHandoffByDb.get(db);
-      if (!handoffMap) {
-        handoffMap = new Map();
-        pendingReadOnlyHandoffByDb.set(db, handoffMap);
-      }
-      if (handoffMap.size >= MAX_PENDING_HANDOFF_ENTRIES) {
-        for (const [key, item] of handoffMap) {
-          if (now >= item.expiresAt) handoffMap.delete(key);
-        }
-        if (handoffMap.size >= MAX_PENDING_HANDOFF_ENTRIES) {
-          const oldestKey = handoffMap.keys().next().value;
-          if (oldestKey !== undefined) handoffMap.delete(oldestKey);
-        }
-      }
-      handoffMap.set(token, {
-        expiresAt: now + REQUEST_TOKEN_HANDOFF_TTL_MS,
-        entry,
-      });
-    }
   }
 
   return entry.info;
@@ -276,11 +240,10 @@ export async function revokeApiToken(
   userId: string,
   db: D1Database
 ): Promise<boolean> {
-  pendingReadOnlyHandoffByDb.delete(db);
   const result = await db.prepare(`
     UPDATE api_tokens
     SET revoked_at = ?
-    WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+    WHERE id = ? AND user_id = ? AND org_id IS NULL AND revoked_at IS NULL
   `)
     .bind(Date.now(), tokenId, userId)
     .run();
@@ -288,98 +251,26 @@ export async function revokeApiToken(
   return result.meta.changes > 0;
 }
 
-/**
- * List all tokens for a user
- */
-export async function listUserTokens(
-  userId: string,
-  db: D1Database
-): Promise<Array<{
-  id: string;
-  name: string;
-  tokenPrefix: string;
-  scopes: string[];
-  lastUsedAt: number | null;
-  expiresAt: number | null;
-  createdAt: number;
-}>> {
+export function listUserTokens(userId: string, db: D1Database) {
+  return listTokens(db, userId);
+}
+
+export function listOrgTokens(orgId: string, actorId: string, db: D1Database) {
+  return listTokens(db, actorId, orgId);
+}
+
+async function listTokens(db: D1Database, actorId: string, orgId?: string) {
+  const personal = orgId === undefined;
+  const condition = personal
+    ? 'user_id = ? AND org_id IS NULL'
+    : `org_id = ? AND user_id IS NULL AND ${IS_ORG_OWNER}`;
   const results = await db.prepare(`
     SELECT id, name, token_prefix, scopes, last_used_at, expires_at, created_at
     FROM api_tokens
-    WHERE user_id = ? AND org_id IS NULL AND revoked_at IS NULL
-    ORDER BY created_at DESC
+    WHERE ${condition} AND revoked_at IS NULL
+    ORDER BY created_at DESC, id DESC
   `)
-    .bind(userId)
-    .all<{
-      id: string;
-      name: string;
-      token_prefix: string;
-      scopes: string;
-      last_used_at: number | null;
-      expires_at: number | null;
-      created_at: number;
-    }>();
-
-  return results.results.map(row => ({
-    id: row.id,
-    name: row.name,
-    tokenPrefix: row.token_prefix,
-    scopes: parseTokenScopes(row.scopes) || [],
-    lastUsedAt: row.last_used_at,
-    expiresAt: row.expires_at,
-    createdAt: row.created_at,
-  }));
-}
-
-/**
- * Create a new API token for an organization
- */
-export async function createOrgApiToken(
-  orgId: string,
-  name: string,
-  scopes: string[],
-  db: D1Database,
-  expiresInDays?: number
-): Promise<{ token: string; tokenId: string }> {
-  const token = generateToken();
-  const tokenHash = await hashToken(token);
-  const tokenPrefix = token.slice(0, 11); // 'sk_' + first 8 chars
-  const tokenId = crypto.randomUUID();
-  const now = Date.now();
-  const expiresAt = expiresInDays ? now + expiresInDays * 24 * 60 * 60 * 1000 : null;
-
-  await db.prepare(`
-    INSERT INTO api_tokens (id, user_id, org_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
-    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)
-  `)
-    .bind(tokenId, orgId, name, tokenHash, tokenPrefix, JSON.stringify(scopes), expiresAt, now)
-    .run();
-
-  return { token, tokenId };
-}
-
-/**
- * List all tokens for an organization
- */
-export async function listOrgTokens(
-  orgId: string,
-  db: D1Database
-): Promise<Array<{
-  id: string;
-  name: string;
-  tokenPrefix: string;
-  scopes: string[];
-  lastUsedAt: number | null;
-  expiresAt: number | null;
-  createdAt: number;
-}>> {
-  const results = await db.prepare(`
-    SELECT id, name, token_prefix, scopes, last_used_at, expires_at, created_at
-    FROM api_tokens
-    WHERE org_id = ? AND revoked_at IS NULL
-    ORDER BY created_at DESC
-  `)
-    .bind(orgId)
+    .bind(...(personal ? [actorId] : [orgId, orgId, actorId]))
     .all<{
       id: string;
       name: string;
@@ -407,15 +298,15 @@ export async function listOrgTokens(
 export async function revokeOrgApiToken(
   tokenId: string,
   orgId: string,
+  actorId: string,
   db: D1Database
 ): Promise<boolean> {
-  pendingReadOnlyHandoffByDb.delete(db);
   const result = await db.prepare(`
     UPDATE api_tokens
     SET revoked_at = ?
-    WHERE id = ? AND org_id = ? AND revoked_at IS NULL
+    WHERE id = ? AND org_id = ? AND user_id IS NULL AND revoked_at IS NULL AND ${IS_ORG_OWNER}
   `)
-    .bind(Date.now(), tokenId, orgId)
+    .bind(Date.now(), tokenId, orgId, orgId, actorId)
     .run();
 
   return result.meta.changes > 0;
