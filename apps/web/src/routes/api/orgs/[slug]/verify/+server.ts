@@ -25,19 +25,21 @@ export const POST: RequestHandler = async ({ locals, platform, params }) => {
 
   // Check if user is owner
   const org = await db.prepare(`
-    SELECT o.id, o.name, o.owner_id FROM organizations o
+    SELECT o.id, o.name, o.owner_id, o.visibility FROM organizations o
       WHERE o.slug = ? COLLATE NOCASE
   `)
     .bind(slug)
-    .first<{ id: string; name: string; owner_id: string }>();
+    .first<{ id: string; name: string; owner_id: string; visibility: 'public' | 'private' }>();
 
-  if (!org) {
+  if (!org || (org.visibility === 'private' && org.owner_id !== session.user.id)) {
     throw error(404, 'Organization not found');
   }
 
   if (org.owner_id !== session.user.id) {
     throw error(403, 'Only the organization owner can verify it');
   }
+
+  if (org.visibility === 'private') throw error(403, 'Private organizations cannot connect to GitHub');
 
   // Get user's GitHub access token from Better Auth account
   const account = await db.prepare(`
@@ -99,7 +101,7 @@ export const POST: RequestHandler = async ({ locals, platform, params }) => {
         avatar_url = ?,
         verified_at = ?,
         updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
-    WHERE id = ?
+    WHERE id = ? AND visibility = 'public'
   `)
     .bind(githubOrg.id, githubOrg.avatar_url, verifiedAt, verifiedAt, verifiedAt, org.id)
     .run();

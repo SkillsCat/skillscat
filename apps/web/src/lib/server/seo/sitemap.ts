@@ -232,7 +232,7 @@ const ORG_SITEMAP_QUERY_CONFIG: EntitySitemapQueryConfig = {
   labelColumn: 'slug',
   entityMatchColumn: 'id',
   matchColumn: 'org_id',
-  baseWhere: '1 = 1',
+  baseWhere: "o.visibility = 'public'",
   indexName: 'skills_public_org_sitemap_freshness_idx',
   pathPrefix: '/org/',
   pagePriority: '0.55',
@@ -1172,7 +1172,7 @@ async function scanEntitySitemapShards(
       SELECT ${config.labelColumn} AS label, ${config.entityMatchColumn} AS entity_key,
         ${kind === 'profiles' ? 'MAX(updated_at)' : 'updated_at'} AS updated_at
       FROM ${config.table}
-      WHERE ${config.labelColumn} > ?
+      WHERE ${config.labelColumn} > ? ${kind === 'orgs' ? "AND visibility = 'public'" : ''}
       ${kind === 'profiles' ? 'GROUP BY username' : ''}
       ORDER BY ${config.labelColumn} LIMIT ?
     `).bind(cursor, SITEMAP_SCAN_BATCH_SIZE).all<{ label: string; entity_key: string; updated_at: number }>();

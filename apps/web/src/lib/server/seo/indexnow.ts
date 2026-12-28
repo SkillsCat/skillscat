@@ -344,7 +344,7 @@ export async function loadIndexNowSkillTarget(
       s.tier AS tier,
       (TRIM(COALESCE(s.readme, '')) <> '') AS hasReadme
     FROM skills s
-    LEFT JOIN organizations o ON o.id = s.org_id
+    LEFT JOIN organizations o ON o.id = s.org_id AND o.visibility = 'public'
     LEFT JOIN authors a ON a.user_id = s.owner_id
     WHERE s.id = ?
     LIMIT 1

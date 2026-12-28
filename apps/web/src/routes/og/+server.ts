@@ -154,7 +154,7 @@ async function resolveUser(slug: string, db: D1Database): Promise<OgData | null>
 
 async function resolveOrg(slug: string, db: D1Database): Promise<OgData | null> {
   const row = await db.prepare(`
-    SELECT display_name, description, avatar_url FROM organizations WHERE slug = ? LIMIT 1
+    SELECT display_name, description, avatar_url FROM organizations WHERE slug = ? AND visibility = 'public' LIMIT 1
   `).bind(slug).first<{ display_name: string | null; description: string | null; avatar_url: string | null }>();
   if (!row) return null;
   const name = row.display_name || slug;

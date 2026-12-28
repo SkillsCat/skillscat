@@ -5,12 +5,20 @@ interface OrgInviteMetadata {
   orgId: string;
   orgSlug: string;
   orgName: string;
+  orgVisibility: 'public' | 'private' | null;
   inviterId: string;
   inviterName: string;
   role: 'member';
 }
 
-function parseOrgInviteMetadata(raw: string | null): OrgInviteMetadata | null {
+interface SkillShareMetadata {
+  skillName: string;
+  sharerName: string;
+  permission: 'read' | 'write';
+  privateSkill: boolean;
+}
+
+function parseMetadata(type: string, raw: string | null): OrgInviteMetadata | SkillShareMetadata | null {
   if (!raw) return null;
 
   let parsed: unknown;
@@ -25,6 +33,13 @@ function parseOrgInviteMetadata(raw: string | null): OrgInviteMetadata | null {
   }
 
   const candidate = parsed as Record<string, unknown>;
+  if (type === 'skill_shared') {
+    const { skillName, sharerName, permission, privateSkill } = candidate;
+    if (typeof skillName !== 'string' || typeof sharerName !== 'string'
+      || (permission !== 'read' && permission !== 'write')) return null;
+    return { skillName, sharerName, permission, privateSkill: privateSkill === true };
+  }
+  if (type !== 'org_invite') return null;
   const role = candidate.role === 'admin' || candidate.role === 'member' ? 'member' : null;
 
   if (
@@ -42,6 +57,9 @@ function parseOrgInviteMetadata(raw: string | null): OrgInviteMetadata | null {
     orgId: candidate.orgId,
     orgSlug: candidate.orgSlug,
     orgName: candidate.orgName,
+    orgVisibility: candidate.orgVisibility === 'private' || candidate.orgVisibility === 'public'
+      ? candidate.orgVisibility
+      : null,
     inviterId: candidate.inviterId,
     inviterName: candidate.inviterName,
     role,
@@ -85,7 +103,7 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
       type: notification.type,
       title: notification.title,
       message: notification.message,
-      metadata: parseOrgInviteMetadata(notification.metadata),
+      metadata: parseMetadata(notification.type, notification.metadata),
       read: Boolean(notification.read),
       processed: Boolean(notification.processed),
       createdAt: notification.created_at,

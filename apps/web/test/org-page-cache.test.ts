@@ -21,7 +21,7 @@ describe('organization page cache', () => {
       prepare: vi.fn((sql: string) => ({
         bind: () => ({
           first: async () => {
-            if (sql.includes('SELECT 1') && sql.includes('FROM organizations')) {
+            if (sql.trimStart().startsWith('SELECT 1') && sql.includes('FROM organizations')) {
               return { found: 1 };
             }
             if (sql.includes('FROM organizations o')) {
@@ -187,7 +187,7 @@ describe('organization page cache', () => {
             }
             return null;
           },
-          all: async () => sql.includes('FROM skills INDEXED BY')
+          all: async () => sql.includes('FROM skills s INDEXED BY')
             ? {
                 results: [{
                   id: 'skill-new',

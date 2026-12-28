@@ -28,6 +28,27 @@ function createDb(resultsByQuery: {
 }
 
 describe('user settings server loads', () => {
+  it('keeps only display fields for skill shares and leaves old or invalid notifications unlinked', async () => {
+    const info = { skillName: 'Design checks', sharerName: 'Kai', permission: 'read' };
+    const db = createDb({
+      notifications: [
+        { ...info, privateSkill: true, skillId: 'secret-id', skillSlug: 'team/checks' },
+        info,
+        { ...info, permission: 'owner' },
+      ].map((value, i) => ({
+        id: String(i), type: 'skill_shared', title: 'Share', message: 'Shared',
+        metadata: JSON.stringify(value), read: 0, processed: 0, created_at: 1, processed_at: null,
+      })),
+    });
+    const { load } = await import('../src/routes/user/messages/+page.server');
+    const result = await load({
+      locals: { auth: async () => ({ user: { id: 'reader' } }) }, platform: { env: { DB: db } },
+    } as never);
+    expect(result?.notifications.map(row => row.metadata)).toEqual([
+      { ...info, privateSkill: true }, { ...info, privateSkill: false }, null,
+    ]);
+  });
+
   it('loads notifications on the server for the messages page', async () => {
     const db = createDb({
       notifications: [
@@ -78,6 +99,7 @@ describe('user settings server loads', () => {
             orgId: 'org-1',
             orgSlug: 'acme',
             orgName: 'Acme',
+            orgVisibility: null,
             inviterId: 'user-2',
             inviterName: 'alice',
             role: 'member',

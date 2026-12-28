@@ -43,7 +43,7 @@ export const GET: RequestHandler = async ({ params, platform, locals }) => {
         ? 'private, no-cache'
         : resolved.cacheControl,
       'CDN-Cache-Control': 'no-store',
-      Vary: 'Authorization',
+      Vary: 'Cookie, Authorization',
       'X-Cache': resolved.cacheStatus,
     },
   });

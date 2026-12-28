@@ -13,7 +13,7 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   }
 
   const results = await db.prepare(`
-    SELECT o.id, o.name, o.slug, o.display_name, o.description, o.avatar_url, o.verified_at, om.role
+    SELECT o.id, o.name, o.slug, o.display_name, o.description, o.avatar_url, o.visibility, o.verified_at, om.role
     FROM organizations o
     INNER JOIN org_members om ON o.id = om.org_id
     WHERE om.user_id = ?
@@ -25,6 +25,7 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
       name: string;
       slug: string;
       display_name: string | null;
+      visibility: 'public' | 'private';
       description: string | null;
       avatar_url: string | null;
       verified_at: number | null;
@@ -36,6 +37,7 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
       id: org.id,
       name: org.name,
       slug: org.slug,
+      visibility: org.visibility,
       displayName: org.display_name ?? org.name,
       description: org.description ?? undefined,
       avatarUrl: org.avatar_url ?? undefined,

@@ -1,14 +1,15 @@
 import type { PageServerLoad } from './$types';
 import {
+  ORG_PAGE_SKILLS_LIMIT,
   resolveOrgPagePayload,
   type OrgPageErrorKind,
   type OrgPageMember,
   type OrgPageOrg,
   type OrgPageSkill,
 } from '$lib/server/org/page';
-import { redirect } from '@sveltejs/kit';
+import { isRedirect, redirect } from '@sveltejs/kit';
 
-export const load: PageServerLoad = async ({ params, platform, setHeaders, locals }) => {
+export const load: PageServerLoad = async ({ params, platform, setHeaders, locals, url }) => {
   // The page embeds a mutable public skill list. Keep the server-side snapshot
   // cache, but never let a generic edge cache outlive a visibility mutation.
   // Note: setHeaders throws when Cache-Control is set twice, so this must be
@@ -19,12 +20,16 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
     Vary: 'Cookie',
   });
 
+  const rawPage = url.searchParams.get('page');
+  const page = rawPage && /^[1-9]\d{0,4}$/.test(rawPage) ? Number(rawPage) : 1;
   const slug = params.slug;
   if (slug && slug !== slug.toLowerCase()) {
-    throw redirect(308, `/org/${encodeURIComponent(slug.toLowerCase())}`);
+    throw redirect(308, `/org/${encodeURIComponent(slug.toLowerCase())}${page > 1 ? `?page=${page}` : ''}`);
   }
   const fallback = {
     slug,
+    page,
+    pageSize: ORG_PAGE_SKILLS_LIMIT,
     org: null as OrgPageOrg | null,
     members: [] as OrgPageMember[],
     skills: [] as OrgPageSkill[],
@@ -40,6 +45,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
       {
         db: platform?.env?.DB,
         locals,
+        skillPage: page,
         waitUntil: platform?.context?.waitUntil?.bind(platform.context),
       },
       slug
@@ -56,15 +62,22 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
     }
 
     const data = resolved.data;
+    if (page > 1 && data.org && (page - 1) * ORG_PAGE_SKILLS_LIMIT >= data.org.skillCount) {
+      // Another member may have removed the last item on this page.
+      throw redirect(302, url.pathname);
+    }
     return {
       slug,
+      page,
+      pageSize: ORG_PAGE_SKILLS_LIMIT,
       org: data.org ?? null,
       members: data.members ?? [],
       skills: data.skills ?? [],
       error: data.error ?? null,
       errorKind: data.errorKind ?? null,
     };
-  } catch {
+  } catch (err) {
+    if (isRedirect(err)) throw err;
     setHeaders({
       'X-Skillscat-Status-Override': '500',
     });

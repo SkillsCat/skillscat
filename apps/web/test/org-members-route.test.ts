@@ -73,6 +73,7 @@ function createDb() {
     );
 
     CREATE TABLE organizations (
+      visibility TEXT NOT NULL DEFAULT 'public',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,

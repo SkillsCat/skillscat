@@ -121,8 +121,10 @@ export const POST: RequestHandler = async ({ locals, platform, params }) => {
       SELECT ?, ?, ?, ?, ?
       WHERE EXISTS (
         SELECT 1 FROM notifications
-        WHERE id = ? AND user_id = ? AND processed = 0
-        LIMIT 1
+        WHERE id = ? AND user_id = ? AND processed = 0 AND type = 'org_invite'
+      ) AND EXISTS (
+        SELECT 1 FROM org_members om JOIN organizations o ON o.id = om.org_id
+        WHERE om.org_id = ? AND om.user_id = ? AND om.role = 'owner' AND o.slug = ?
       )
       ON CONFLICT(org_id, user_id) DO NOTHING
     `).bind(
@@ -132,7 +134,10 @@ export const POST: RequestHandler = async ({ locals, platform, params }) => {
       metadata.inviterId,
       now,
       id,
-      session.user.id
+      session.user.id,
+      metadata.orgId,
+      metadata.inviterId,
+      metadata.orgSlug
     ),
     db.prepare(`
       UPDATE notifications SET processed = 1, processed_at = ?, read = 1
@@ -149,6 +154,10 @@ export const POST: RequestHandler = async ({ locals, platform, params }) => {
   if (joined) {
     await touchOrganizationUpdatedAt(db, metadata.orgId, now);
     await invalidateCache(getOrgPageSnapshotCacheKey(metadata.orgSlug));
+  } else {
+    const existing = await db.prepare('SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?')
+      .bind(metadata.orgId, session.user.id).first();
+    if (!existing) throw error(410, 'This invitation is no longer valid');
   }
 
   return json({

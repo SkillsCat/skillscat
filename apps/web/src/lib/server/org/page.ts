@@ -1,13 +1,16 @@
+import { MEMBER_AUTHOR_USERNAME_SQL } from '$lib/server/org/members';
+import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
 import { getCached, invalidateCache } from '$lib/server/cache';
 import { getOrgPageSnapshotCacheKey } from '$lib/server/cache/keys';
 import { buildSeoIndexableSkillWhere } from '$lib/server/seo/indexability';
 
 const PUBLIC_ORG_PAGE_CACHE_TTL_SECONDS = 30 * 60;
-const ORG_PAGE_SKILLS_LIMIT = 20;
+export const ORG_PAGE_SKILLS_LIMIT = 20;
 
 type WaitUntilFn = (promise: Promise<unknown>) => void;
 
 export interface OrgPageOrg {
+  visibility: 'public' | 'private';
   id: string;
   name: string;
   slug: string;
@@ -64,6 +67,7 @@ export interface ResolvedOrgPagePayload {
 }
 
 interface OrgBaseRow {
+  visibility: 'public' | 'private';
   id: string;
   name: string;
   slug: string;
@@ -122,12 +126,18 @@ function buildTemporaryFailurePayload(slug: string): OrgPagePayload {
   };
 }
 
-async function fetchOrgBase(db: D1Database, slug: string): Promise<OrgBaseRow | null> {
+async function fetchOrgBase(db: D1Database, slug: string, privateMemberId?: string): Promise<OrgBaseRow | null> {
+  const access = privateMemberId
+    ? `o.visibility = 'private' AND EXISTS (
+        SELECT 1 FROM org_members m WHERE m.org_id = o.id AND m.user_id = ?
+      )`
+    : `o.visibility = 'public'`;
   return db.prepare(`
     SELECT
       o.id,
       o.name,
       o.slug,
+      o.visibility,
       o.display_name,
       o.description,
       o.avatar_url,
@@ -143,19 +153,19 @@ async function fetchOrgBase(db: D1Database, slug: string): Promise<OrgBaseRow | 
         SELECT COUNT(*)
         FROM skills s
         WHERE s.org_id = o.id
-          AND s.visibility = 'public'
+          AND ${PUBLIC_DISCOVERY_SKILL_SQL}
       ) as public_skill_count,
       (
         SELECT COUNT(*)
         FROM skills s
         WHERE s.org_id = o.id
-          AND ${buildSeoIndexableSkillWhere('s')}
+          AND ${PUBLIC_DISCOVERY_SKILL_SQL} AND ${buildSeoIndexableSkillWhere('s')}
       ) as seo_public_skill_count
     FROM organizations o
-    WHERE o.slug = ?
+    WHERE o.slug = ? AND ${access}
     LIMIT 1
   `)
-    .bind(slug)
+    .bind(slug, ...(privateMemberId ? [privateMemberId] : []))
     .first<OrgBaseRow>();
 }
 
@@ -185,8 +195,8 @@ function mapSkills(rows: SkillRow[]): OrgPageSkill[] {
   }));
 }
 
-async function fetchPublicOrgSnapshot(db: D1Database, slug: string): Promise<OrgPagePayload | null> {
-  const orgRow = await fetchOrgBase(db, slug);
+async function fetchOrgSnapshot(db: D1Database, slug: string, privateMemberId?: string, offset = 0): Promise<OrgPagePayload | null> {
+  const orgRow = await fetchOrgBase(db, slug, privateMemberId);
   if (!orgRow) {
     return null;
   }
@@ -198,16 +208,15 @@ async function fetchPublicOrgSnapshot(db: D1Database, slug: string): Promise<Org
         om.role,
         u.name,
         u.image,
-        a.username as github_username
+        ${MEMBER_AUTHOR_USERNAME_SQL} AS github_username
       FROM org_members om
       LEFT JOIN user u ON om.user_id = u.id
-      LEFT JOIN authors a ON a.user_id = u.id
       WHERE om.org_id = ?
       ORDER BY om.joined_at
     `)
       .bind(orgRow.id)
       .all<MemberRow>(),
-    db.prepare(`
+    privateMemberId || offset >= (orgRow.public_skill_count ?? 0) ? { results: [] } : db.prepare(`
       SELECT
         id,
         name,
@@ -220,13 +229,13 @@ async function fetchPublicOrgSnapshot(db: D1Database, slug: string): Promise<Org
         download_count_90d,
         access_count_30d,
         CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END as updated_at
-      FROM skills INDEXED BY skills_org_visibility_stars_created_idx
+      FROM skills s INDEXED BY skills_org_visibility_stars_created_idx
       WHERE org_id = ?
-        AND visibility = 'public'
-      ORDER BY stars DESC, created_at DESC
-      LIMIT ?
+        AND ${PUBLIC_DISCOVERY_SKILL_SQL}
+      ORDER BY stars DESC, created_at DESC, rowid DESC
+      LIMIT ? OFFSET ?
     `)
-      .bind(orgRow.id, ORG_PAGE_SKILLS_LIMIT)
+      .bind(orgRow.id, ORG_PAGE_SKILLS_LIMIT, offset)
       .all<SkillRow>(),
   ]);
 
@@ -235,6 +244,7 @@ async function fetchPublicOrgSnapshot(db: D1Database, slug: string): Promise<Org
     org: {
       id: orgRow.id,
       name: orgRow.name,
+      visibility: orgRow.visibility,
       slug: orgRow.slug,
       displayName: orgRow.display_name,
       description: orgRow.description,
@@ -258,14 +268,14 @@ async function isCachedPublicOrgSnapshotCurrent(
   db: D1Database,
   payload: OrgPagePayload
 ): Promise<boolean> {
-  if (!payload.org) return false;
+  if (!payload.org || payload.org.visibility === 'private') return false;
 
   const skillIds = payload.skills.map((skill) => skill.id);
   if (skillIds.length === 0) {
     const org = await db.prepare(`
       SELECT id, updated_at as updatedAt
       FROM organizations
-      WHERE slug = ?
+      WHERE slug = ? AND visibility = 'public'
       LIMIT 1
     `)
       .bind(payload.slug)
@@ -286,10 +296,10 @@ async function isCachedPublicOrgSnapshotCurrent(
       s.id as skillId
     FROM organizations o
     LEFT JOIN skills s INDEXED BY skills_visibility_id_idx
-      ON s.visibility = 'public'
+      ON ${PUBLIC_DISCOVERY_SKILL_SQL}
       AND s.id IN (${placeholders})
       AND s.org_id = o.id
-    WHERE o.slug = ?
+    WHERE o.slug = ? AND o.visibility = 'public'
     LIMIT ?
   `)
     .bind(...skillIds, payload.slug, skillIds.length + 1)
@@ -314,7 +324,8 @@ async function isCachedPublicOrgSnapshotCurrent(
 async function applyMemberOverlay(
   db: D1Database,
   payload: OrgPagePayload,
-  userId: string
+  userId: string,
+  offset: number
 ): Promise<OrgPagePayload> {
   if (!payload.org) {
     return payload;
@@ -357,10 +368,10 @@ async function applyMemberOverlay(
         CASE WHEN last_commit_at IS NULL THEN updated_at ELSE last_commit_at END as updated_at
       FROM skills INDEXED BY skills_org_stars_created_idx
       WHERE org_id = ? AND github_hidden_visibility IS NULL
-      ORDER BY stars DESC, created_at DESC
-      LIMIT ?
+      ORDER BY stars DESC, created_at DESC, rowid DESC
+      LIMIT ? OFFSET ?
     `)
-      .bind(payload.org.id, ORG_PAGE_SKILLS_LIMIT)
+      .bind(payload.org.id, ORG_PAGE_SKILLS_LIMIT, offset)
       .all<SkillRow>(),
   ]);
 
@@ -380,10 +391,12 @@ export async function resolveOrgPagePayload(
     db,
     locals,
     waitUntil,
+    skillPage = 1,
   }: {
     db: D1Database | undefined;
     locals: App.Locals;
     waitUntil?: WaitUntilFn;
+    skillPage?: number;
   },
   slug: string
 ): Promise<ResolvedOrgPagePayload> {
@@ -399,11 +412,15 @@ export async function resolveOrgPagePayload(
 
   try {
     const cacheKey = getOrgPageSnapshotCacheKey(normalizedSlug);
-    const cached = await getCached(
+    // Only the first, public page may populate the existing slug-keyed cache.
+    const offset = (skillPage - 1) * ORG_PAGE_SKILLS_LIMIT;
+    const cached = offset > 0 ? {
+      data: await fetchOrgSnapshot(db, normalizedSlug, undefined, offset), hit: false,
+    } : await getCached(
       cacheKey,
-      () => fetchPublicOrgSnapshot(db, normalizedSlug),
+      () => fetchOrgSnapshot(db, normalizedSlug),
       PUBLIC_ORG_PAGE_CACHE_TTL_SECONDS,
-      { waitUntil }
+      { waitUntil, shouldCache: data => data?.org?.visibility === 'public' }
     );
 
     let publicPayload = cached.data;
@@ -416,14 +433,14 @@ export async function resolveOrgPagePayload(
       const exists = await db.prepare(`
         SELECT 1
         FROM organizations
-        WHERE slug = ?
+        WHERE slug = ? AND visibility = 'public'
         LIMIT 1
       `)
         .bind(normalizedSlug)
         .first();
 
       if (exists) {
-        publicPayload = await fetchPublicOrgSnapshot(db, normalizedSlug);
+        publicPayload = await fetchOrgSnapshot(db, normalizedSlug);
         cacheHit = false;
         await invalidateCache(cacheKey);
       }
@@ -432,12 +449,24 @@ export async function resolveOrgPagePayload(
       && cached.hit
       && !await isCachedPublicOrgSnapshotCurrent(db, publicPayload)
     ) {
-      publicPayload = await fetchPublicOrgSnapshot(db, normalizedSlug);
+      publicPayload = await fetchOrgSnapshot(db, normalizedSlug);
       cacheHit = false;
       await invalidateCache(cacheKey);
     }
 
     if (!publicPayload) {
+      // Resolve a private profile only with a live membership. Never put the
+      // profile, roster, a negative result or a member overlay in shared cache.
+      const userId = (await locals.auth?.())?.user?.id;
+      if (userId) {
+        const profile = await fetchOrgSnapshot(db, normalizedSlug, userId);
+        if (profile) {
+          const member = await applyMemberOverlay(db, profile, userId, offset);
+          if (member.org?.userRole) {
+            return { data: member, cacheControl: 'private, no-store', cacheStatus: 'BYPASS', status: 200 };
+          }
+        }
+      }
       return {
         data: buildNotFoundPayload(normalizedSlug),
         cacheControl: 'no-store',
@@ -451,17 +480,17 @@ export async function resolveOrgPagePayload(
       return {
         data: publicPayload,
         cacheControl: 'private, no-cache',
-        cacheStatus: cacheHit ? 'HIT' : 'MISS',
+        cacheStatus: offset ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
         status: 200,
       };
     }
 
     try {
-      const overlayPayload = await applyMemberOverlay(db, publicPayload, session.user.id);
+      const overlayPayload = await applyMemberOverlay(db, publicPayload, session.user.id, offset);
       return {
         data: overlayPayload,
-        cacheControl: 'private, no-cache',
-        cacheStatus: overlayPayload.org?.userRole ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
+        cacheControl: overlayPayload.org?.userRole ? 'private, no-store' : 'private, no-cache',
+        cacheStatus: offset || overlayPayload.org?.userRole ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
         status: 200,
       };
     } catch (error) {
@@ -469,7 +498,7 @@ export async function resolveOrgPagePayload(
       return {
         data: publicPayload,
         cacheControl: 'private, no-cache',
-        cacheStatus: cacheHit ? 'HIT' : 'MISS',
+        cacheStatus: offset ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
         status: 200,
       };
     }

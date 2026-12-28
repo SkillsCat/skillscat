@@ -2,6 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getGitHubRateLimitKVFromEnv, getGitHubRequestAuthFromEnv } from '$lib/server/github-client/env';
 import { getUserByLogin, getViewerOrgMembership } from '$lib/server/github-client/rest';
+import { computeSha256Hex } from '$lib/server/skill/dedup';
 import { invalidateCache } from '$lib/server/cache';
 import { getOrgPageSnapshotCacheKey } from '$lib/server/cache/keys';
 
@@ -69,8 +70,19 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   }
 
   const body = rawBody as Record<string, unknown>;
+  const visibility = body.visibility === undefined ? 'public' : body.visibility;
+  if (visibility !== 'private' && visibility !== 'public') throw error(400, 'Invalid organization visibility');
+  const isPrivate = visibility === 'private';
   const requestedName = typeof body.name === 'string' ? body.name.trim() : '';
-  const requestedSlug = typeof body.slug === 'string' ? body.slug.trim() : requestedName;
+  // Private namespaces are local, opaque and independent of the display
+  // name. Never query GitHub with a private team name or reserve its handle.
+  const requestId = body.requestId ?? crypto.randomUUID();
+  if (isPrivate && (typeof requestId !== 'string' || !/^[a-f0-9-]{32,36}$/i.test(requestId))) {
+    throw error(400, 'Invalid organization request ID');
+  }
+  const requestedSlug = isPrivate
+    ? `team_${(await computeSha256Hex(`${session.user.id}:${requestId}`)).slice(0, 16)}`
+    : typeof body.slug === 'string' ? body.slug.trim() : requestedName;
   const displayName = typeof body.displayName === 'string'
     ? body.displayName.trim()
     : requestedName;
@@ -97,7 +109,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   const name = slug;
 
   // Check if slug already exists
-  const existing = await db.prepare(`
+  const existing = isPrivate ? null : await db.prepare(`
     SELECT id FROM organizations WHERE slug = ? COLLATE NOCASE
   `)
     .bind(slug)
@@ -113,7 +125,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
 
   // Existing GitHub namespaces are reserved. A matching organization can be
   // claimed only by an active GitHub admin and is verified during creation.
-  const githubToken = getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
+  const githubToken = isPrivate ? undefined : getGitHubRequestAuthFromEnv(platform?.env, { interactive: true }).token as string | undefined;
   if (githubToken) {
     const githubNamespace = await getGitHubNamespace(
       slug,
@@ -165,8 +177,8 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
       db.prepare(`
         INSERT INTO organizations (
           id, name, slug, display_name, description, avatar_url, github_org_id,
-          verified_at, owner_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          verified_at, owner_id, created_at, updated_at, visibility
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         orgId,
         name,
@@ -178,7 +190,8 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
         verifiedAt,
         session.user.id,
         now,
-        now
+        now,
+        visibility
       ),
       db.prepare(`
         INSERT INTO org_members (org_id, user_id, role, joined_at)
@@ -193,17 +206,30 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
       || message.includes('organizations_name_unique')
       || message.includes('organizations.name')
     ) {
+      // The first request may have committed before the browser lost its
+      // response. Return that same private team only to its original creator.
+      if (isPrivate) {
+        const previous = await db.prepare(`
+          SELECT o.id FROM organizations o JOIN org_members m ON m.org_id = o.id
+          WHERE o.slug = ? AND o.visibility = 'private' AND o.owner_id = ?
+            AND m.user_id = o.owner_id AND m.role = 'owner'
+            AND o.display_name = ? AND o.description IS ?
+          LIMIT 1
+        `).bind(slug, session.user.id, displayName || name, description || null).first<{ id: string }>();
+        if (previous) return json({ success: true, orgId: previous.id, slug, visibility, verified: false });
+      }
       throw error(409, 'An organization with this name already exists');
     }
     throw insertError;
   }
 
-  await invalidateCache(getOrgPageSnapshotCacheKey(slug));
+  if (!isPrivate) await invalidateCache(getOrgPageSnapshotCacheKey(slug));
 
   return json({
     success: true,
     orgId,
     slug,
+    visibility,
     verified: verifiedAt !== null,
     message: 'Organization created successfully',
   });
@@ -224,7 +250,7 @@ export const GET: RequestHandler = async ({ locals, platform }) => {
   }
 
   const results = await db.prepare(`
-    SELECT o.id, o.name, o.slug, o.display_name, o.description, o.avatar_url,
+    SELECT o.id, o.name, o.slug, o.display_name, o.description, o.avatar_url, o.visibility,
            o.verified_at, om.role, o.created_at
     FROM organizations o
     INNER JOIN org_members om ON o.id = om.org_id
@@ -237,6 +263,7 @@ export const GET: RequestHandler = async ({ locals, platform }) => {
       name: string;
       slug: string;
       display_name: string | null;
+      visibility: 'public' | 'private';
       description: string | null;
       avatar_url: string | null;
       verified_at: number | null;
@@ -250,6 +277,7 @@ export const GET: RequestHandler = async ({ locals, platform }) => {
       id: org.id,
       name: org.name,
       slug: org.slug,
+      visibility: org.visibility,
       displayName: org.display_name,
       description: org.description,
       avatarUrl: org.avatar_url,

@@ -1,5 +1,7 @@
+import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
 import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import { retireInvitations } from '$lib/server/org/invitations';
 import { invalidateCache } from '$lib/server/cache';
 import { getOrgPageSnapshotCacheKey } from '$lib/server/cache/keys';
 
@@ -24,6 +26,7 @@ async function readOrganizationUpdate(request: Request): Promise<OrganizationUpd
   }
 
   const body = rawBody as Record<string, unknown>;
+  if (Object.hasOwn(body, 'visibility')) throw error(400, 'Organization visibility is fixed at creation');
   const hasDisplayName = Object.hasOwn(body, 'displayName');
   const hasDescription = Object.hasOwn(body, 'description');
   const hasAvatarUrl = Object.hasOwn(body, 'avatarUrl');
@@ -98,7 +101,7 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
   }
 
   const org = await db.prepare(`
-    SELECT id, name, slug, display_name, description, avatar_url, github_org_id, verified_at, owner_id, created_at, updated_at
+    SELECT id, name, slug, visibility, display_name, description, avatar_url, github_org_id, verified_at, owner_id, created_at, updated_at
     FROM organizations
     WHERE slug = ? COLLATE NOCASE
   `)
@@ -107,6 +110,7 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
       id: string;
       name: string;
       slug: string;
+      visibility: 'public' | 'private';
       display_name: string | null;
       description: string | null;
       avatar_url: string | null;
@@ -120,13 +124,6 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
   if (!org) {
     throw error(404, 'Organization not found');
   }
-
-  // Get member count
-  const memberCount = await db.prepare(`
-    SELECT COUNT(*) as count FROM org_members WHERE org_id = ?
-  `)
-    .bind(org.id)
-    .first<{ count: number }>();
 
   // Check if current user is a member
   const session = await locals.auth?.();
@@ -142,10 +139,19 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
     userRole = membership?.role || null;
   }
 
+  if (org.visibility === 'private' && !userRole) throw error(404, 'Organization not found');
+
+  // Get member count
+  const memberCount = await db.prepare(`
+    SELECT COUNT(*) as count FROM org_members WHERE org_id = ?
+  `)
+    .bind(org.id)
+    .first<{ count: number }>();
+
   // Non-members should only see public skill counts
   const skillCountQuery = userRole
     ? `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_stars_created_idx WHERE org_id = ? AND github_hidden_visibility IS NULL`
-    : `SELECT COUNT(*) as count FROM skills INDEXED BY skills_org_visibility_stars_created_idx WHERE org_id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL`;
+    : `SELECT COUNT(*) as count FROM skills s INDEXED BY skills_org_visibility_stars_created_idx WHERE org_id = ? AND ${PUBLIC_DISCOVERY_SKILL_SQL}`;
   const skillCount = await db.prepare(skillCountQuery)
     .bind(org.id)
     .first<{ count: number }>();
@@ -156,6 +162,7 @@ export const GET: RequestHandler = async ({ locals, platform, params }) => {
       id: org.id,
       name: org.name,
       slug: org.slug,
+      visibility: org.visibility,
       displayName: org.display_name,
       description: org.description,
       avatarUrl: org.avatar_url,
@@ -205,13 +212,15 @@ export const PUT: RequestHandler = async ({ locals, platform, params, request })
   const update = await readOrganizationUpdate(request);
   const now = Date.now();
 
-  await db.prepare(`
+  const updated = await db.prepare(`
     UPDATE organizations
     SET display_name = CASE WHEN ? = 1 THEN ? ELSE display_name END,
         description = CASE WHEN ? = 1 THEN ? ELSE description END,
         avatar_url = CASE WHEN ? = 1 THEN ? ELSE avatar_url END,
         updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
-    WHERE slug = ? COLLATE NOCASE
+    WHERE slug = ? COLLATE NOCASE AND EXISTS (
+      SELECT 1 FROM org_members WHERE org_id = organizations.id AND user_id = ? AND role = 'owner'
+    )
   `)
     .bind(
       update.hasDisplayName ? 1 : 0,
@@ -222,9 +231,11 @@ export const PUT: RequestHandler = async ({ locals, platform, params, request })
       update.avatarUrl,
       now,
       now,
-      slug
+      slug,
+      session.user.id
     )
     .run();
+  if (!updated.meta.changes) throw error(403, 'Organization access changed');
 
   await invalidateCache(getOrgPageSnapshotCacheKey(slug));
 
@@ -255,9 +266,10 @@ export const DELETE: RequestHandler = async ({ locals, platform, params }) => {
 
   // Only owner can delete
   const org = await db.prepare(`
-    SELECT id, owner_id FROM organizations WHERE slug = ? COLLATE NOCASE
+    SELECT o.id, o.owner_id FROM organizations o JOIN org_members m ON m.org_id = o.id
+    WHERE o.slug = ? COLLATE NOCASE AND m.user_id = ? LIMIT 1
   `)
-    .bind(slug)
+    .bind(slug, session.user.id)
     .first<{ id: string; owner_id: string }>();
 
   if (!org) {
@@ -270,15 +282,15 @@ export const DELETE: RequestHandler = async ({ locals, platform, params }) => {
 
   // Keep the skill guard and delete in one statement so a concurrent publish
   // cannot leave an orphaned skill or a half-deleted organization.
-  const deleted = await db.prepare(`
-    DELETE FROM organizations
-    WHERE id = ?
-      AND NOT EXISTS (
+  const [deleted] = await db.batch([
+    db.prepare(`
+      DELETE FROM organizations
+      WHERE id = ? AND owner_id = ? AND NOT EXISTS (
         SELECT 1 FROM skills WHERE org_id = ? LIMIT 1
       )
-  `)
-    .bind(org.id, org.id)
-    .run();
+    `).bind(org.id, session.user.id, org.id),
+    retireInvitations(db, org.id),
+  ]);
 
   if (deleted.meta.changes === 0) {
     throw error(409, 'Cannot delete organization with existing skills. Remove or transfer skills first.');

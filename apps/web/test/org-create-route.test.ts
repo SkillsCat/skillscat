@@ -292,6 +292,7 @@ describe('organization update', () => {
       expect.any(Number),
       expect.any(Number),
       'acme',
+      'user_owner',
     ]);
     expect(updateBindings[6]).toBe(updateBindings[7]);
   });

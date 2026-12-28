@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/lib/server/org/page', () => ({
+  ORG_PAGE_SKILLS_LIMIT: 20,
   resolveOrgPagePayload: vi.fn(async () => ({
     status: 404,
     data: {
@@ -32,6 +33,7 @@ describe('org page load', () => {
     const { load } = await import('../src/routes/org/[slug]/+page.server');
     const data = await load({
       params: { slug: 'acme' },
+      url: new URL('https://skills.cat/org/acme'),
       platform: { env: {}, context: { waitUntil: vi.fn() } },
       setHeaders,
       locals: {},

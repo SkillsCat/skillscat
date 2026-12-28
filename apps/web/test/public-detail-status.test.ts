@@ -28,6 +28,7 @@ vi.mock('$lib/server/cache/page', () => ({
 }));
 
 vi.mock('$lib/server/org/page', () => ({
+  ORG_PAGE_SKILLS_LIMIT: 20,
   resolveOrgPagePayload,
 }));
 
@@ -242,6 +243,7 @@ describe('public detail status overrides', () => {
 
     const result = await load({
       params: { slug: 'acme' },
+      url: new URL('https://skills.cat/org/acme'),
       fetch,
       setHeaders,
       locals: { user: null },
@@ -280,6 +282,7 @@ describe('public detail status overrides', () => {
 
     const result = await load({
       params: { slug: 'missing-org' },
+      url: new URL('https://skills.cat/org/missing-org'),
       fetch,
       setHeaders,
       locals: { user: null },
@@ -342,6 +345,7 @@ describe('public detail status overrides', () => {
 
     const result = await load({
       params: { slug: 'acme' },
+      url: new URL('https://skills.cat/org/acme'),
       fetch,
       setHeaders,
       locals,
@@ -354,6 +358,7 @@ describe('public detail status overrides', () => {
         db,
         locals,
         waitUntil: expect.any(Function),
+        skillPage: 1,
       },
       'acme'
     );
@@ -377,6 +382,7 @@ describe('public detail status overrides', () => {
 
     const result = await load({
       params: { slug: 'acme' },
+      url: new URL('https://skills.cat/org/acme'),
       fetch,
       setHeaders,
       locals: { user: null },
