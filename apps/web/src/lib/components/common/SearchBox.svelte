@@ -532,7 +532,13 @@
   });
 </script>
 
-<form bind:this={searchFormEl} onsubmit={handleSubmit} onfocusout={handleFocusOut} class="search-form {className}">
+<form
+  bind:this={searchFormEl}
+  action={onSearch ? i18n.href('/search') : undefined}
+  onsubmit={handleSubmit}
+  onfocusout={handleFocusOut}
+  class="search-form {className}"
+>
   <!-- Search Input -->
   <div class="search-input-wrapper">
     <div class="search-icon">

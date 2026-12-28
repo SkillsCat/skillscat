@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { useI18n } from '$lib/i18n/runtime';
   import { onMount } from 'svelte';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import { Search01Icon } from '@hugeicons/core-free-icons';
@@ -35,6 +36,7 @@
     suggestionCategory = '',
   }: Props = $props();
 
+  const i18n = useI18n();
   let SearchBoxComponent = $state<SearchBoxComponentType | null>(null);
   let shouldAutofocusOnUpgrade = $state(false);
   let loadingPromise: Promise<void> | null = null;
@@ -151,7 +153,7 @@
     {initialSelection}
   />
 {:else}
-  <form class={`deferred-search-form ${className}`.trim()} onsubmit={handleFallbackSubmit}>
+  <form action={onSearch ? i18n.href('/search') : undefined} class={`deferred-search-form ${className}`.trim()} onsubmit={handleFallbackSubmit}>
     <div class="deferred-search-shell">
       <span class="deferred-search-icon" aria-hidden="true">
         <HugeiconsIcon icon={Search01Icon} size={18} strokeWidth={2} />
