@@ -2,16 +2,17 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { CATEGORIES } from '$lib/constants';
 import type { ApiResponse } from '$lib/types';
-import { getCached, invalidateCache } from '$lib/server/cache';
+import { getCached } from '$lib/server/cache';
 import {
   computeSearchScore,
   normalizeSearchText,
   SEARCH_SUGGESTION_MAX_PREFIX_LENGTH,
 } from '$lib/server/ranking/search-precompute';
-import { buildPrefixRange, type PrefixRange } from '$lib/server/text/prefix-range';
+import { buildPrefixRange, prefixBindings, prefixPredicate } from '$lib/server/text/prefix-range';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
-import { schedulePublicSkillVisibilityRecheck } from '$lib/server/skill/visibility';
+import { isSearchPageCurrent } from '$lib/server/registry/search-cache';
+import { SEARCHABLE_SKILL_SQL } from '$lib/server/security/discovery';
 
 const MIN_QUERY_LENGTH = 2;
 const MAX_QUERY_LENGTH = 120;
@@ -19,7 +20,7 @@ const MAX_CATEGORY_LENGTH = 64;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 20;
 const SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const SEARCH_CACHE_KEY_VERSION = 'v10';
+const SEARCH_CACHE_KEY_VERSION = 'v12';
 const TERM_CANDIDATE_LIMIT_MULTIPLIER = 4;
 const PREFIX_CANDIDATE_LIMIT_MULTIPLIER = 3;
 const CATEGORY_CANDIDATE_LIMIT_MULTIPLIER = 2;
@@ -33,9 +34,12 @@ const MAX_TEXT_FUZZY_HEAD_SCAN = 320;
 const TEXT_FUZZY_HEAD_SCAN_MULTIPLIER = 24;
 const TOKEN_SPLIT_REGEX = /[^\p{L}\p{N}]+/u;
 
-let hasSkillSearchStateTable: boolean | null = null;
-let hasSkillSearchTermsTable: boolean | null = null;
-let hasSkillSearchPrefixesTable: boolean | null = null;
+interface SearchTableSupport {
+  searchState: boolean;
+  searchTerms: boolean;
+  searchPrefixes: boolean;
+}
+const searchTables = new WeakMap<D1Database, SearchTableSupport>();
 
 interface SearchSuggestionSkill {
   id: string;
@@ -84,6 +88,7 @@ interface SearchCandidateRow {
 
 interface RankedCandidate {
   row: SearchCandidateRow;
+  exactMatch: number;
   queryRelevance: number;
   qualityScore: number;
   categoryBoost: number;
@@ -138,7 +143,8 @@ function buildSuggestionPrefixTokens(queryTokens: string[]): string[] {
   for (const token of queryTokens) {
     const normalized = normalizeText(token);
     if (!normalized) continue;
-    dedup.add(normalized.slice(0, SEARCH_SUGGESTION_MAX_PREFIX_LENGTH));
+    const prefix = normalized.slice(0, SEARCH_SUGGESTION_MAX_PREFIX_LENGTH);
+    dedup.add(/[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix);
   }
 
   return Array.from(dedup);
@@ -148,34 +154,14 @@ function getCandidateLimit(limit: number, multiplier: number): number {
   return Math.min(MAX_CANDIDATE_LIMIT, Math.max(limit, Math.ceil(limit * multiplier)));
 }
 
-function buildLowerPrefixPredicate(columnSql: string, range: PrefixRange): string {
-  const lowerExpr = `LOWER(${columnSql})`;
-  if (range.end) {
-    return `${lowerExpr} >= ? AND ${lowerExpr} < ? AND ${lowerExpr} LIKE ?`;
+// D1 accepts at most five terms per compound SELECT. Nest groups of
+// independent index seeks without dropping later query tokens.
+function unionMatches(branches: string[]): string {
+  const groups: string[] = [];
+  for (let i = 0; i < branches.length; i += 5) {
+    groups.push(`SELECT skillId, weight FROM (${branches.slice(i, i + 5).join(' UNION ALL ')})`);
   }
-  return `${lowerExpr} >= ? AND ${lowerExpr} LIKE ?`;
-}
-
-function buildLowerPrefixParams(range: PrefixRange): string[] {
-  const likePattern = `${range.start}%`;
-  if (range.end) {
-    return [range.start, range.end, likePattern];
-  }
-  return [range.start, likePattern];
-}
-
-function buildPrefixRangePredicate(columnSql: string, range: PrefixRange): string {
-  if (range.end) {
-    return `${columnSql} >= ? AND ${columnSql} < ?`;
-  }
-  return `${columnSql} >= ?`;
-}
-
-function buildPrefixRangeParams(range: PrefixRange): string[] {
-  if (range.end) {
-    return [range.start, range.end];
-  }
-  return [range.start];
+  return groups.join(' UNION ALL ');
 }
 
 function buildExclusionClause(ids: string[], column: string): { sql: string; params: string[] } {
@@ -340,6 +326,9 @@ function rankCandidates(
     if (!existing || finalScore > existing.finalScore) {
       merged.set(row.id, {
         row,
+        // Keep a known slug or name above popular partial matches even when
+        // this skill has no precomputed score, terms or prefixes yet.
+        exactMatch: normalizeText(row.slug) === query ? 2 : normalizeText(row.name) === query ? 1 : 0,
         queryRelevance,
         qualityScore,
         categoryBoost,
@@ -358,6 +347,7 @@ function rankCandidates(
 
   return Array.from(merged.values())
     .sort((a, b) => {
+      if (b.exactMatch !== a.exactMatch) return b.exactMatch - a.exactMatch;
       if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
       if (b.queryRelevance !== a.queryRelevance) return b.queryRelevance - a.queryRelevance;
       if (b.termBoost !== a.termBoost) return b.termBoost - a.termBoost;
@@ -432,6 +422,7 @@ async function fetchTermCandidates(
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND ${SEARCHABLE_SKILL_SQL}
     ORDER BY
       matched.matchedTermCount DESC,
       matched.matchedTermWeight DESC,
@@ -453,19 +444,19 @@ async function fetchTermCandidates(
   }
 
   const exclusion = buildExclusionClause(Array.from(merged.keys()), 's.id');
-  const prefixUnionSql = tokenRanges
+  const prefixUnionSql = unionMatches(tokenRanges
     .map((range) => `
       SELECT
         st.skill_id as skillId,
         st.weight as weight
       FROM skill_search_terms st INDEXED BY skill_search_terms_term_weight_idx
       ${categoryJoinSql}
-      WHERE ${buildPrefixRangePredicate('st.term', range)}
+      WHERE ${prefixPredicate('st.term', range)}
     `)
-    .join('\n      UNION ALL\n');
+  );
   const prefixParams = tokenRanges.flatMap((range) => [
     ...categoryParams,
-    ...buildPrefixRangeParams(range),
+    ...prefixBindings(range),
   ]);
 
   const prefixRows = await db.prepare(`
@@ -503,6 +494,7 @@ async function fetchTermCandidates(
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND ${SEARCHABLE_SKILL_SQL}
       ${exclusion.sql}
     ORDER BY
       matched.matchedTermCount DESC,
@@ -549,7 +541,7 @@ async function fetchPrefixCandidates(
     : '';
   const categoryParams = category ? [category] : [];
 
-  const perPrefixSql = prefixTokens
+  const perPrefixSql = unionMatches(prefixTokens
     .map(() => `
       SELECT skillId, weight FROM (
         SELECT
@@ -562,7 +554,7 @@ async function fetchPrefixCandidates(
         LIMIT ?
       )
     `)
-    .join('\n      UNION ALL\n');
+  );
   const perPrefixParams = prefixTokens.flatMap((prefix) => [
     ...categoryParams,
     prefix,
@@ -605,6 +597,7 @@ async function fetchPrefixCandidates(
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND ${SEARCHABLE_SKILL_SQL}
     ORDER BY
       matched.matchedTermCount DESC,
       matched.matchedPrefixTotalWeight DESC,
@@ -627,145 +620,21 @@ async function fetchTextCandidates(
   excludedIds: string[],
   category: string
 ): Promise<SearchCandidateRow[]> {
-  const prefixRange = buildPrefixRange(query);
-
-  const prefixLimit = getCandidateLimit(limit, PREFIX_CANDIDATE_LIMIT_MULTIPLIER);
-  const fuzzyLimit = limit;
-  const prefixPerColumnLimit = Math.max(limit, Math.ceil(prefixLimit / 2));
-
+  const prefixRows = await fetchTextPrefixCandidates(db, query, limit, useSearchState, excludedIds, category);
   const searchStateJoinSql = useSearchState ? 'LEFT JOIN skill_search_state ss ON ss.skill_id = s.id' : '';
   const searchScoreSelectSql = useSearchState ? 'ss.score as precomputedScore' : 'NULL as precomputedScore';
-  const searchScoreOrderSql = useSearchState ? 'COALESCE(ss.score, 0) DESC,' : '';
-  const prefixExclusion = buildExclusionClause(excludedIds, 's.id');
   const categorySql = category
-    ? `
-          AND EXISTS (
-            SELECT 1
-            FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
-            WHERE sc.category_slug = ?
-              AND sc.skill_id = s.id
-          )
-    `
+    ? `AND EXISTS (SELECT 1 FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
+        WHERE sc.category_slug = ? AND sc.skill_id = s.id)`
     : '';
   const categoryParams = category ? [category] : [];
-  const prefixParams = buildLowerPrefixParams(prefixRange);
-  const exactQuery = query;
-  const prefixLike = `${query}%`;
-
-  const prefixRows = await db.prepare(`
-    WITH prefix_ids AS (
-      SELECT id FROM (
-        SELECT id
-        FROM skills s INDEXED BY skills_visibility_lower_name_idx
-        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.name', prefixRange)}
-          ${categorySql}
-        LIMIT ?
-      )
-      UNION ALL
-      SELECT id FROM (
-        SELECT id
-        FROM skills s INDEXED BY skills_visibility_lower_slug_idx
-        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.slug', prefixRange)}
-          ${categorySql}
-        LIMIT ?
-      )
-      UNION ALL
-      SELECT id FROM (
-        SELECT id
-        FROM skills s INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.repo_owner', prefixRange)}
-          ${categorySql}
-        LIMIT ?
-      )
-      UNION ALL
-      SELECT id FROM (
-        SELECT id
-        FROM skills s INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.repo_name', prefixRange)}
-          ${categorySql}
-        LIMIT ?
-      )
-    ),
-    dedup_ids AS (
-      SELECT id
-      FROM prefix_ids
-      GROUP BY id
-      LIMIT ?
-    )
-    SELECT
-      s.id,
-      s.name,
-      s.slug,
-      s.repo_owner as repoOwner,
-      s.repo_name as repoName,
-      s.stars,
-      a.avatar_url as authorAvatar,
-      ${searchScoreSelectSql},
-      s.trending_score as trendingScore,
-      s.download_count_30d as downloadCount30d,
-      s.download_count_90d as downloadCount90d,
-      s.access_count_30d as accessCount30d,
-      s.last_commit_at as lastCommitAt,
-      s.updated_at as updatedAt,
-      s.tier
-    FROM dedup_ids d
-    CROSS JOIN skills s
-    LEFT JOIN authors a ON s.repo_owner = a.username
-    ${searchStateJoinSql}
-    WHERE s.id = d.id
-      ${prefixExclusion.sql}
-    ORDER BY
-      CASE
-        WHEN LOWER(s.name) = ? THEN 0
-        WHEN LOWER(s.slug) = ? THEN 1
-        WHEN LOWER(s.repo_owner) = ? THEN 2
-        WHEN LOWER(s.repo_name) = ? THEN 3
-        WHEN LOWER(s.name) LIKE ? THEN 4
-        WHEN LOWER(s.slug) LIKE ? THEN 5
-        WHEN LOWER(s.repo_owner) LIKE ? THEN 6
-        WHEN LOWER(s.repo_name) LIKE ? THEN 7
-        ELSE 8
-      END ASC,
-      ${searchScoreOrderSql}
-      s.trending_score DESC
-    LIMIT ?
-  `).bind(
-    ...prefixParams,
-    ...categoryParams,
-    prefixPerColumnLimit,
-    ...prefixParams,
-    ...categoryParams,
-    prefixPerColumnLimit,
-    ...prefixParams,
-    ...categoryParams,
-    prefixPerColumnLimit,
-    ...prefixParams,
-    ...categoryParams,
-    prefixPerColumnLimit,
-    prefixLimit,
-    ...prefixExclusion.params,
-    exactQuery,
-    exactQuery,
-    exactQuery,
-    exactQuery,
-    prefixLike,
-    prefixLike,
-    prefixLike,
-    prefixLike,
-    prefixLimit
-  ).all<SearchCandidateRow>();
-
   const merged = new Map<string, SearchCandidateRow>();
-  for (const row of prefixRows.results || []) {
+  for (const row of prefixRows) {
     merged.set(row.id, row);
   }
 
   const fuzzyBudget = Math.min(
-    Math.max(0, fuzzyLimit - merged.size),
+    Math.max(0, limit - merged.size),
     Math.max(6, Math.ceil(limit / 2))
   );
   if (fuzzyBudget <= 0) {
@@ -804,6 +673,7 @@ async function fetchTextCandidates(
     ${searchStateJoinSql}
     WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
       ${categorySql}
+      AND ${SEARCHABLE_SKILL_SQL}
       ${fuzzyExclusion.sql}
     ORDER BY
       s.trending_score DESC
@@ -852,9 +722,8 @@ async function fetchTextPrefixCandidates(
     `
     : '';
   const categoryParams = category ? [category] : [];
-  const prefixParams = buildLowerPrefixParams(prefixRange);
+  const prefixParams = prefixBindings(prefixRange);
   const exactQuery = query;
-  const prefixLike = `${query}%`;
 
   const prefixRows = await db.prepare(`
     WITH prefix_ids AS (
@@ -862,7 +731,7 @@ async function fetchTextPrefixCandidates(
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_name_idx
         WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.name', prefixRange)}
+          AND ${prefixPredicate('LOWER(s.name)', prefixRange)}
           ${categorySql}
         LIMIT ?
       )
@@ -871,7 +740,7 @@ async function fetchTextPrefixCandidates(
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_slug_idx
         WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.slug', prefixRange)}
+          AND ${prefixPredicate('LOWER(s.slug)', prefixRange)}
           ${categorySql}
         LIMIT ?
       )
@@ -880,7 +749,7 @@ async function fetchTextPrefixCandidates(
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_owner_idx
         WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.repo_owner', prefixRange)}
+          AND ${prefixPredicate('LOWER(s.repo_owner)', prefixRange)}
           ${categorySql}
         LIMIT ?
       )
@@ -889,7 +758,7 @@ async function fetchTextPrefixCandidates(
         SELECT id
         FROM skills s INDEXED BY skills_visibility_lower_repo_name_idx
         WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
-          AND ${buildLowerPrefixPredicate('s.repo_name', prefixRange)}
+          AND ${prefixPredicate('LOWER(s.repo_name)', prefixRange)}
           ${categorySql}
         LIMIT ?
       )
@@ -898,7 +767,6 @@ async function fetchTextPrefixCandidates(
       SELECT id
       FROM prefix_ids
       GROUP BY id
-      LIMIT ?
     )
     SELECT
       s.id,
@@ -922,17 +790,18 @@ async function fetchTextPrefixCandidates(
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.id = d.id
+      AND ${SEARCHABLE_SKILL_SQL}
       ${prefixExclusion.sql}
     ORDER BY
       CASE
-        WHEN LOWER(s.name) = ? THEN 0
-        WHEN LOWER(s.slug) = ? THEN 1
+        WHEN LOWER(s.slug) = ? THEN 0
+        WHEN LOWER(s.name) = ? THEN 1
         WHEN LOWER(s.repo_owner) = ? THEN 2
         WHEN LOWER(s.repo_name) = ? THEN 3
-        WHEN LOWER(s.name) LIKE ? THEN 4
-        WHEN LOWER(s.slug) LIKE ? THEN 5
-        WHEN LOWER(s.repo_owner) LIKE ? THEN 6
-        WHEN LOWER(s.repo_name) LIKE ? THEN 7
+        WHEN instr(LOWER(s.name), ?) = 1 THEN 4
+        WHEN instr(LOWER(s.slug), ?) = 1 THEN 5
+        WHEN instr(LOWER(s.repo_owner), ?) = 1 THEN 6
+        WHEN instr(LOWER(s.repo_name), ?) = 1 THEN 7
         ELSE 8
       END ASC,
       ${searchScoreOrderSql}
@@ -951,16 +820,15 @@ async function fetchTextPrefixCandidates(
     ...prefixParams,
     ...categoryParams,
     prefixPerColumnLimit,
-    prefixLimit,
     ...prefixExclusion.params,
     exactQuery,
     exactQuery,
     exactQuery,
     exactQuery,
-    prefixLike,
-    prefixLike,
-    prefixLike,
-    prefixLike,
+    exactQuery,
+    exactQuery,
+    exactQuery,
+    exactQuery,
     prefixLimit
   ).all<SearchCandidateRow>();
 
@@ -1015,6 +883,7 @@ async function fetchCategoryCandidates(
     LEFT JOIN authors a ON s.repo_owner = a.username
     ${searchStateJoinSql}
     WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND ${SEARCHABLE_SKILL_SQL}
       ${exclusion.sql}
     ORDER BY
       matched.matchedCategoryCount DESC,
@@ -1033,43 +902,24 @@ async function fetchCategoryCandidates(
   return result.results || [];
 }
 
-async function resolveSearchTableSupport(
-  db: D1Database
-): Promise<{ searchState: boolean; searchTerms: boolean; searchPrefixes: boolean }> {
-  if (
-    hasSkillSearchStateTable !== null
-    && hasSkillSearchTermsTable !== null
-    && hasSkillSearchPrefixesTable !== null
-  ) {
-    return {
-      searchState: hasSkillSearchStateTable,
-      searchTerms: hasSkillSearchTermsTable,
-      searchPrefixes: hasSkillSearchPrefixesTable,
-    };
-  }
+async function resolveSearchTableSupport(db: D1Database): Promise<SearchTableSupport> {
+  const cached = searchTables.get(db);
+  if (cached) return cached;
 
-  try {
-    const result = await db.prepare(`
-      SELECT name
-      FROM sqlite_master
-      WHERE type = 'table' AND name IN ('skill_search_state', 'skill_search_terms', 'skill_search_prefixes')
-    `).all<{ name: string }>();
+  const result = await db.prepare(`
+    SELECT name
+    FROM sqlite_master
+    WHERE type = 'table' AND name IN ('skill_search_state', 'skill_search_terms', 'skill_search_prefixes')
+  `).all<{ name: string }>();
 
-    const names = new Set((result.results || []).map((row) => row.name));
-    hasSkillSearchStateTable = names.has('skill_search_state');
-    hasSkillSearchTermsTable = names.has('skill_search_terms');
-    hasSkillSearchPrefixesTable = names.has('skill_search_prefixes');
-  } catch {
-    hasSkillSearchStateTable = false;
-    hasSkillSearchTermsTable = false;
-    hasSkillSearchPrefixesTable = false;
-  }
-
-  return {
-    searchState: Boolean(hasSkillSearchStateTable),
-    searchTerms: Boolean(hasSkillSearchTermsTable),
-    searchPrefixes: Boolean(hasSkillSearchPrefixesTable),
+  const names = new Set((result.results || []).map((row) => row.name));
+  const support = {
+    searchState: names.has('skill_search_state'),
+    searchTerms: names.has('skill_search_terms'),
+    searchPrefixes: names.has('skill_search_prefixes'),
   };
+  if (support.searchState && support.searchTerms && support.searchPrefixes) searchTables.set(db, support);
+  return support;
 }
 
 async function fetchSuggestions(
@@ -1081,7 +931,6 @@ async function fetchSuggestions(
   const tableSupport = await resolveSearchTableSupport(db);
   const queryTokens = splitQueryTokens(query);
   const prefixTokens = buildSuggestionPrefixTokens(queryTokens);
-  const hasLongPrefixToken = queryTokens.some((token) => token.length > SEARCH_SUGGESTION_MAX_PREFIX_LENGTH);
 
   const matchedCategories = category ? [] : matchCategories(query);
   const matchedCategorySlugs = matchedCategories.map((item) => item.slug);
@@ -1113,7 +962,9 @@ async function fetchSuggestions(
     }
   }
 
-  if (usedPrefixIndex && hasLongPrefixToken) {
+  // A populated prefix is not proof of completeness. Always supplement it
+  // with bounded seeks so a newly published exact match can still win.
+  if (usedPrefixIndex && textCandidates.size > 0) {
     const precisionRows = await fetchTextPrefixCandidates(
       db,
       query,
@@ -1130,12 +981,7 @@ async function fetchSuggestions(
     }
   }
 
-  const shouldUseTextFallback = (
-    textCandidates.size < limit
-    && (!usedPrefixIndex || textCandidates.size === 0)
-    && (!tableSupport.searchTerms || !category || textCandidates.size === 0)
-  );
-  if (textCandidates.size < limit && shouldUseTextFallback) {
+  if (textCandidates.size === 0 || (!usedPrefixIndex && !category && textCandidates.size < limit)) {
     const fallbackRows = await fetchTextCandidates(
       db,
       query,
@@ -1173,7 +1019,7 @@ async function fetchSuggestions(
 
 export const GET: RequestHandler = async ({ url, platform, request }) => {
   try {
-    const query = normalizeText((url.searchParams.get('q') || '').slice(0, MAX_QUERY_LENGTH));
+    const query = normalizeText((url.searchParams.get('q') || '').slice(0, MAX_QUERY_LENGTH).toWellFormed());
     const category = normalizeCategory(url.searchParams.get('category'));
     const limit = parseLimit(url.searchParams.get('pageSize') ?? url.searchParams.get('limit'));
     const cacheLimit = normalizeSearchCacheLimit(limit);
@@ -1191,62 +1037,22 @@ export const GET: RequestHandler = async ({ url, platform, request }) => {
     }
 
     const db = platform?.env?.DB;
-    let licenseRevision: number | undefined;
-    if (db) {
-      try {
-        licenseRevision = await getLicenseDiscoveryRevision(db, request);
-      } catch {
-        licenseRevision = undefined;
-      }
+    if (!db) {
+      return json({ success: false, error: 'Search unavailable' }, {
+        status: 503, headers: { 'Cache-Control': 'no-store', 'X-Cache': 'BYPASS' }
+      });
     }
+    const licenseRevision = await getLicenseDiscoveryRevision(db, request);
     const revision = await getRegistrySearchCacheRevision(waitUntil);
-    const cacheKey = `api:search:${SEARCH_CACHE_KEY_VERSION}:${revision}:${query}:${category || '_'}:${cacheLimit}`;
-    const cached = await getCached(
-      cacheKey,
-      async () => {
-        if (!db) {
-          return { skills: [], categories: [], total: 0 } satisfies SearchSuggestionsResult;
-        }
-
-        try {
-          return await fetchSuggestions(db, query, cacheLimit, category);
-        } catch {
-          return { skills: [], categories: [], total: 0 } satisfies SearchSuggestionsResult;
-        }
-      },
-      SEARCH_CACHE_TTL_SECONDS,
-      { waitUntil, revision: licenseRevision }
-    );
-    let data = cached.data;
-    let cacheStatus: 'HIT' | 'MISS' = cached.hit ? 'HIT' : 'MISS';
-    if (cached.hit && cached.data.skills.length > 0 && db) {
-      if (waitUntil) {
-        schedulePublicSkillVisibilityRecheck({
-          db,
-          skills: cached.data.skills,
-          cacheKeys: [cacheKey],
-          entries: [{
-            ids: cached.data.skills.map((skill) => skill.id),
-            invalidate: () => invalidateCache(cacheKey),
-          }],
-          waitUntil,
-        });
-      } else {
-        const ids = cached.data.skills.map((skill) => skill.id);
-        const placeholders = ids.map(() => '?').join(',');
-        const current = await db.prepare(`
-            SELECT id
-            FROM skills INDEXED BY skills_visibility_id_idx
-            WHERE id IN (${placeholders}) AND visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
-          `).bind(...ids).all<{ id: string }>();
-        const currentIds = new Set((current.results || []).map((row) => row.id));
-        if (currentIds.size !== ids.length) {
-          data = await fetchSuggestions(db, query, cacheLimit, category);
-          await invalidateCache(cacheKey);
-          cacheStatus = 'MISS';
-        }
-      }
-    }
+    const cacheKey = `api:search:${SEARCH_CACHE_KEY_VERSION}:${revision}:${encodeURIComponent(query)}:${category || '_'}:${cacheLimit}`;
+    const load = () => fetchSuggestions(db, query, cacheLimit, category);
+    // Propagate failures so a temporary D1 error cannot poison the cache.
+    const cached = await getCached(cacheKey, load, SEARCH_CACHE_TTL_SECONDS, {
+      waitUntil, revision: licenseRevision, allowLegacyFallback: false,
+    });
+    const stale = cached.hit && !await isSearchPageCurrent(db, cacheKey, cached.data.skills, waitUntil);
+    const data = stale ? await load() : cached.data;
+    const cacheStatus = cached.hit && !stale ? 'HIT' : 'MISS';
     const skills = data.skills.slice(0, limit);
 
     return json({
@@ -1271,6 +1077,6 @@ export const GET: RequestHandler = async ({ url, platform, request }) => {
     return json({
       success: false,
       error: 'Search failed'
-    } satisfies ApiResponse<never>, { status: 500 });
+    } satisfies ApiResponse<never>, { status: 500, headers: { 'Cache-Control': 'no-store', 'X-Cache': 'BYPASS' } });
   }
 };

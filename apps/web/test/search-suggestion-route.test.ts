@@ -1,3 +1,4 @@
+import { BLOCKED_SECURITY_SQL } from '../src/lib/server/security/discovery';
 import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -50,6 +51,11 @@ function createSearchSuggestionDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
 
   sqlite.exec(`
+    CREATE TABLE skill_security_state (
+      skill_id TEXT PRIMARY KEY NOT NULL, current_risk_level TEXT, report_risk_level TEXT, vt_last_stats TEXT
+    );
+    CREATE INDEX skill_security_state_blocked_idx ON skill_security_state(skill_id) WHERE ${BLOCKED_SECURITY_SQL};
+    CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
     CREATE TABLE skills (
       license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
@@ -66,6 +72,7 @@ function createSearchSuggestionDb(): DatabaseSync {
       last_commit_at INTEGER,
       updated_at INTEGER,
       tier TEXT,
+      github_hidden_visibility TEXT,
       visibility TEXT NOT NULL
     );
     CREATE INDEX skills_visibility_id_idx ON skills (visibility, id);

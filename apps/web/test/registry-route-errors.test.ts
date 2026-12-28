@@ -33,6 +33,24 @@ describe('registry route error handling', () => {
     await expect(response.json()).resolves.toEqual({ error: "Scope 'read' required" });
   });
 
+  it('reports missing search storage as an uncached outage across registry and tool endpoints', async () => {
+    const { GET } = await import('../src/routes/registry/search/+server');
+    const { POST } = await import('../src/routes/api/tools/search-skills/+server');
+    const { GET: tool } = await import('../src/routes/registry/search/tool/+server');
+    for (const [handler, endpoint, init] of [
+      [GET, '/registry/search?q=demo', {}],
+      [tool, '/registry/search/tool?private_only=true', {}],
+      [POST, '/api/tools/search-skills', { method: 'POST', body: '{"query":"demo"}' }],
+    ] as const) {
+      const url = new URL(endpoint, 'https://skills.cat');
+      const response = await handler({ url, request: new Request(url, init), locals: {} } as never);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(response.headers.get('x-cache')).toBe('BYPASS');
+      expect(await response.text()).toContain('temporarily unavailable');
+    }
+  });
+
   it('preserves 403 for registry search scope failures', async () => {
     vi.doMock('../src/lib/server/registry/search', () => ({
       parseRegistrySearchInput: () => ({

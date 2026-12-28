@@ -81,7 +81,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'search_skills',
     title: 'Search Skills',
-    description: 'Search public SkillsCat skills by natural language query and optional category filters.',
+    description: 'Search SkillsCat by query and category. Set privateOnly to find only private skills accessible with the current read credentials.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -89,7 +89,8 @@ const MCP_TOOLS: McpToolDefinition[] = [
         category: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 100 },
         offset: { type: 'integer', minimum: 0 },
-        includePrivate: { type: 'boolean' },
+        includePrivate: { type: 'boolean', description: 'Include accessible private and unlisted skills with public results.' },
+        privateOnly: { type: 'boolean', description: 'Require read access and return private skills only.' },
       },
       additionalProperties: false,
     },

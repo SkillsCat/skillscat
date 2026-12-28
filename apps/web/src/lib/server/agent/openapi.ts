@@ -65,6 +65,15 @@ function jsonRequestBody(description: string) {
   };
 }
 
+const searchParameters = [
+  queryParameter('q', 'Search query'),
+  queryParameter('category', 'Category slug'),
+  queryParameter('limit', 'Maximum number of results, from 1 to 100'),
+  queryParameter('offset', 'Result offset'),
+  queryParameter('include_private', 'Set to true to include accessible private and unlisted skills'),
+  queryParameter('private_only', 'Set to true for private results only. Requires read access.'),
+];
+
 const API_DEFINITIONS: Record<PublicApiKey, ApiDefinition> = {
   registry: {
     title: 'SkillsCat Registry API',
@@ -74,12 +83,7 @@ const API_DEFINITIONS: Record<PublicApiKey, ApiDefinition> = {
         get: {
           operationId: 'searchRegistry',
           summary: 'Search published skills',
-          parameters: [
-            queryParameter('q', 'Search query'),
-            queryParameter('category', 'Category slug'),
-            queryParameter('limit', 'Maximum number of results'),
-            queryParameter('offset', 'Result offset'),
-          ],
+          parameters: searchParameters,
           responses: standardJsonResponses,
         },
       },
@@ -87,7 +91,7 @@ const API_DEFINITIONS: Record<PublicApiKey, ApiDefinition> = {
         get: {
           operationId: 'searchRegistryTool',
           summary: 'Search published skills with the tool response contract',
-          parameters: [queryParameter('q', 'Search query')],
+          parameters: searchParameters,
           responses: standardJsonResponses,
         },
       },
@@ -125,13 +129,13 @@ const API_DEFINITIONS: Record<PublicApiKey, ApiDefinition> = {
         get: {
           operationId: 'searchSkillsTool',
           summary: 'Search published skills',
-          parameters: [queryParameter('q', 'Search query')],
+          parameters: searchParameters,
           responses: standardJsonResponses,
         },
         post: {
           operationId: 'searchSkillsToolPost',
           summary: 'Search published skills with a JSON request',
-          requestBody: jsonRequestBody('Search parameters'),
+          requestBody: jsonRequestBody('Optional query, category, limit, offset, includePrivate and privateOnly. Private-only search requires read access.'),
           responses: standardJsonResponses,
         },
       },

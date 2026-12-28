@@ -42,6 +42,7 @@ export const GET: RequestHandler = async ({ url, platform, request, locals }) =>
     pageSize: url.searchParams.get('pageSize'),
     offset: url.searchParams.get('offset'),
     include_private: url.searchParams.get('include_private'),
+    private_only: url.searchParams.get('private_only'),
   });
 
   try {

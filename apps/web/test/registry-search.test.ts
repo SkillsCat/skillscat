@@ -1,3 +1,4 @@
+import { BLOCKED_SECURITY_SQL } from '../src/lib/server/security/discovery';
 import { DatabaseSync } from 'node:sqlite';
 
 import { describe, expect, it } from 'vitest';
@@ -52,6 +53,10 @@ function createRegistrySearchDb(): DatabaseSync {
 
   sqlite.exec(`
     CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+    CREATE TABLE skill_security_state (
+      skill_id TEXT PRIMARY KEY NOT NULL, current_risk_level TEXT, report_risk_level TEXT, vt_last_stats TEXT
+    );
+    CREATE INDEX skill_security_state_blocked_idx ON skill_security_state(skill_id) WHERE ${BLOCKED_SECURITY_SQL};
     CREATE TABLE skills (
       license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
@@ -71,6 +76,8 @@ function createRegistrySearchDb(): DatabaseSync {
       github_hidden_visibility TEXT
     );
 
+    CREATE INDEX skills_catalog_public_rank_idx ON skills(trending_score DESC, id, license_status, visibility)
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable');
     CREATE TABLE authors (
       username TEXT PRIMARY KEY NOT NULL,
       avatar_url TEXT
@@ -84,16 +91,19 @@ function createRegistrySearchDb(): DatabaseSync {
 
     CREATE TABLE org_members (
       org_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member',
       user_id TEXT NOT NULL
     );
 
     CREATE TABLE user (
       id TEXT PRIMARY KEY NOT NULL,
+      email_verified INTEGER NOT NULL DEFAULT 1,
       email TEXT NOT NULL
     );
 
     CREATE TABLE skill_permissions (
       skill_id TEXT NOT NULL,
+      permission TEXT NOT NULL DEFAULT 'read',
       grantee_type TEXT NOT NULL,
       grantee_id TEXT NOT NULL,
       expires_at INTEGER
@@ -234,7 +244,7 @@ describe('resolveRegistrySearch', () => {
     const candidateQuery = db.queries.find((sql) => sql.includes('WITH raw_candidates AS'));
     // D1 allows five compound SELECT terms, including the search-term branch.
     expect(candidateQuery).toBeDefined();
-    expect((candidateQuery!.match(/UNION ALL/g) ?? []).length).toBeLessThanOrEqual(4);
+    expect((candidateQuery!.match(/UNION(?: ALL)?/g) ?? []).length).toBeLessThanOrEqual(4);
   });
 
   it('derives an exact total for a non-empty final page without an extra count query', async () => {

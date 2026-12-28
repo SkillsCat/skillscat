@@ -36,7 +36,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_name_idx
-        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
           AND LOWER(name) >= ?
           ${prefixRange.end ? 'AND LOWER(name) < ?' : ''}
           AND LOWER(name) LIKE ?
@@ -46,7 +46,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_slug_idx
-        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
           AND LOWER(slug) >= ?
           ${prefixRange.end ? 'AND LOWER(slug) < ?' : ''}
           AND LOWER(slug) LIKE ?
@@ -56,7 +56,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_owner_idx
-        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
           AND LOWER(repo_owner) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_owner) < ?' : ''}
           AND LOWER(repo_owner) LIKE ?
@@ -66,7 +66,7 @@ export async function searchSkills(
       SELECT id FROM (
         SELECT id
         FROM skills INDEXED BY skills_visibility_lower_repo_name_idx
-        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
+        WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
           AND LOWER(repo_name) >= ?
           ${prefixRange.end ? 'AND LOWER(repo_name) < ?' : ''}
           AND LOWER(repo_name) LIKE ?
@@ -166,7 +166,7 @@ export async function searchSkills(
         a.avatar_url as authorAvatar
       FROM skills s INDEXED BY skills_catalog_public_rank_idx
       LEFT JOIN authors a ON s.repo_owner = a.username
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
         ${exclusionSql}
       ORDER BY s.trending_score DESC
       LIMIT ?
@@ -227,7 +227,7 @@ export async function searchSkills(
           a.avatar_url as authorAvatar
         FROM skills s INDEXED BY skills_catalog_public_rank_idx
         LEFT JOIN authors a ON s.repo_owner = a.username
-        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+        WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
           AND (
             LOWER(s.name) LIKE ?
             OR LOWER(s.slug) LIKE ?

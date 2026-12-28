@@ -128,7 +128,9 @@ export async function loadSkillSecurityGateMap(
     }
     securityStateTableSupport.set(dbKey, true);
     return { supported: true, map };
-  } catch {
+  } catch (error) {
+    // A transient D1 failure must not disable the gate for the isolate.
+    if (!/no such table.*skill_security_state/i.test(String(error))) throw error;
     securityStateTableSupport.set(dbKey, false);
     return { supported: false, map };
   }

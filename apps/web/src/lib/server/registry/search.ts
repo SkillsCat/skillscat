@@ -1,16 +1,19 @@
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getCached, invalidateCache } from '$lib/server/cache';
+import { error } from '@sveltejs/kit';
+import { buildPrivateSkillGrants, PRIVATE_SKILL_MATCH } from '$lib/server/auth/private-skills';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { normalizeSearchText } from '$lib/server/ranking/search-precompute';
-import { buildPrefixRange, type PrefixRange } from '$lib/server/text/prefix-range';
+import { buildPrefixRange, prefixBindings, prefixPredicate } from '$lib/server/text/prefix-range';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
-import { schedulePublicSkillVisibilityRecheck } from '$lib/server/skill/visibility';
-import { filterUnblockedSkills } from '$lib/server/security/gate';
+import { SEARCHABLE_SKILL_SQL } from '$lib/server/security/discovery';
+import { isSearchPageCurrent } from './search-cache';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const REGISTRY_SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const REGISTRY_SEARCH_CACHE_VERSION = 'v3';
+const REGISTRY_SEARCH_CACHE_VERSION = 'v5';
+const PUBLIC_TOTAL_TTL_SECONDS = 60;
 const MAX_SHARED_CACHE_OFFSET = 80;
 const MAX_QUERY_LENGTH = 120;
 const MAX_CATEGORY_LENGTH = 64;
@@ -46,6 +49,7 @@ export interface RegistrySearchInput {
   limit: number;
   offset: number;
   includePrivate: boolean;
+  privateOnly?: boolean;
 }
 
 export interface ResolvedRegistrySearch {
@@ -77,7 +81,7 @@ function normalizeRegistrySearchCacheLimit(limit: number): number {
 
 function parseNonNegativeInt(raw: unknown, fallback: number): number {
   const parsed = Number.parseInt(String(raw ?? fallback), 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
     return fallback;
   }
   return parsed;
@@ -88,7 +92,7 @@ function normalizeQuery(value: unknown): string {
 }
 
 function normalizeSearchQuery(value: string): string {
-  return normalizeSearchText(value).slice(0, MAX_QUERY_LENGTH);
+  return normalizeSearchText(value).slice(0, MAX_QUERY_LENGTH).toWellFormed();
 }
 
 function splitQueryTokens(query: string): string[] {
@@ -128,42 +132,12 @@ function parseBoolean(value: unknown): boolean {
   return normalized === 'true' || normalized === '1' || normalized === 'yes';
 }
 
-function buildLowerPrefixPredicate(columnSql: string, range: PrefixRange): string {
-  const lowerExpr = `LOWER(${columnSql})`;
-  if (range.end) {
-    return `${lowerExpr} >= ? AND ${lowerExpr} < ? AND ${lowerExpr} LIKE ?`;
-  }
-  return `${lowerExpr} >= ? AND ${lowerExpr} LIKE ?`;
-}
-
-function buildLowerPrefixParams(range: PrefixRange): string[] {
-  const likePattern = `${range.start}%`;
-  if (range.end) {
-    return [range.start, range.end, likePattern];
-  }
-  return [range.start, likePattern];
-}
-
-function buildPrefixRangePredicate(columnSql: string, range: PrefixRange): string {
-  if (range.end) {
-    return `${columnSql} >= ? AND ${columnSql} < ?`;
-  }
-  return `${columnSql} >= ?`;
-}
-
-function buildPrefixRangeParams(range: PrefixRange): string[] {
-  if (range.end) {
-    return [range.start, range.end];
-  }
-  return [range.start];
-}
-
 function deriveExactTotalFromLoadedPage(input: RegistrySearchInput, loadedIds: string[]): number | null {
   if (input.offset === 0) {
     return loadedIds.length <= input.limit ? loadedIds.length : null;
   }
 
-  if (loadedIds.length > 0 && loadedIds.length < input.limit) {
+  if (loadedIds.length > 0 && loadedIds.length <= input.limit) {
     return input.offset + loadedIds.length;
   }
 
@@ -177,20 +151,11 @@ async function hasSearchTermsTable(db: D1Database): Promise<boolean> {
     return cached;
   }
 
-  let supported = false;
-  try {
-    const result = await db.prepare(`
-      SELECT 1
-      FROM sqlite_master
-      WHERE type = 'table' AND name = 'skill_search_terms'
-      LIMIT 1
-    `).first<{ 1: number }>();
-    supported = Boolean(result);
-  } catch {
-    supported = false;
-  }
-
-  searchTermsTableSupport.set(cacheKey, supported);
+  const result = await db.prepare(`
+    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_search_terms' LIMIT 1
+  `).first();
+  const supported = Boolean(result);
+  if (supported) searchTermsTableSupport.set(cacheKey, true);
   return supported;
 }
 
@@ -203,6 +168,8 @@ export function parseRegistrySearchInput(input: {
   offset?: unknown;
   include_private?: unknown;
   includePrivate?: unknown;
+  private_only?: unknown;
+  privateOnly?: unknown;
 }): RegistrySearchInput {
   return {
     query: normalizeQuery(input.q ?? input.query ?? ''),
@@ -210,6 +177,7 @@ export function parseRegistrySearchInput(input: {
     limit: parseClampedInt(input.pageSize ?? input.limit, DEFAULT_LIMIT, 1, MAX_LIMIT),
     offset: parseNonNegativeInt(input.offset, 0),
     includePrivate: parseBoolean(input.include_private ?? input.includePrivate),
+    ...(parseBoolean(input.private_only ?? input.privateOnly) ? { privateOnly: true } : {}),
   };
 }
 
@@ -232,18 +200,15 @@ export async function resolveRegistrySearch(
   },
   input: RegistrySearchInput
 ): Promise<ResolvedRegistrySearch> {
-  if (!db) {
-    return {
-      data: { skills: [], total: 0 },
-      cacheControl: 'no-store',
-      cacheStatus: 'BYPASS',
-    };
-  }
+  // A missing catalogue is an outage. Empty success would tell users and
+  // downstream tools that a valid search matched nothing.
+  if (!db) throw error(503, 'Search temporarily unavailable');
 
+  input = { ...input, query: normalizeQuery(input.query).toWellFormed(), category: normalizeCategory(input.category) };
   let canIncludePrivate = false;
   let access: RegistrySearchAccess = { userId: null, orgId: null, now: Date.now() };
 
-  if (input.includePrivate) {
+  if (input.includePrivate || input.privateOnly) {
     const auth = await getAuthContext(request, locals, db);
     if (auth.userId || auth.orgId) {
       requireScope(auth, 'read');
@@ -252,260 +217,183 @@ export async function resolveRegistrySearch(
     }
   }
 
+  if (input.privateOnly && !canIncludePrivate) throw error(401, 'Sign in to search private skills');
   const canCache = !canIncludePrivate;
   const cacheLimit = normalizeRegistrySearchCacheLimit(input.limit);
   const canUseSharedCache = canCache && input.offset <= MAX_SHARED_CACHE_OFFSET;
 
   if (canUseSharedCache) {
     const revision = await getRegistrySearchCacheRevision(waitUntil);
-    const cacheKey = `search:${REGISTRY_SEARCH_CACHE_VERSION}:${revision}:${input.query}:${input.category}:${cacheLimit}:${input.offset}`;
+    const cacheKey = `search:${REGISTRY_SEARCH_CACHE_VERSION}:${revision}:${encodeURIComponent(input.query)}:${input.category}:${cacheLimit}:${input.offset}`;
+    const load = (refresh = false) => fetchSearchResults(db, { ...input, limit: cacheLimit }, access, {
+      request, waitUntil, revision, refresh,
+    });
     const cached = await getCached(
       cacheKey,
-      async () => fetchSearchResults(db, { ...input, limit: cacheLimit }, { userId: null, orgId: null, now: Date.now() }),
+      load,
       REGISTRY_SEARCH_CACHE_TTL_SECONDS,
-      { waitUntil, revision: await getLicenseDiscoveryRevision(db, request) }
+      { waitUntil, allowLegacyFallback: false, revision: await getLicenseDiscoveryRevision(db, request) }
     );
-    const data = cached.data;
-    const cacheStatus: ResolvedRegistrySearch['cacheStatus'] = cached.hit ? 'HIT' : 'MISS';
-
-    // Serve the cached payload immediately and re-confirm visibility off the
-    // critical path. A stale entry is invalidated so the next request reloads.
-    if (cached.hit && data.skills.length > 0) {
-      schedulePublicSkillVisibilityRecheck({
-        db,
-        waitUntil,
-        entries: [{
-          ids: data.skills.map((skill) => skill.id),
-          invalidate: () => invalidateCache(cacheKey),
-        }],
-      });
-    }
-
-    const skills = data.skills.slice(0, input.limit);
-
+    const stale = cached.hit && !await isSearchPageCurrent(db, cacheKey, cached.data.skills, waitUntil);
+    const data = stale ? await load(true) : cached.data;
     return {
-      data: {
-        ...data,
-        skills,
-      },
-      // The Worker Cache API owns shared caching. Generic edge caches cannot
-      // follow the mutation revision or the async visibility recheck.
+      data: { ...data, skills: data.skills.slice(0, input.limit) },
       cacheControl: 'private, no-cache',
-      cacheStatus,
+      cacheStatus: cached.hit && !stale ? 'HIT' : 'MISS',
     };
   }
 
   return {
-    data: await fetchSearchResults(db, input, access),
-    cacheControl: 'private, no-cache',
+    data: await fetchSearchResults(db, input, access, { request, waitUntil }),
+    cacheControl: canIncludePrivate ? 'no-store' : 'private, no-cache',
     cacheStatus: 'BYPASS',
   };
 }
 
-function buildVisibilityFilter(
-  access: RegistrySearchAccess,
-  tableAlias: string
-): { sql: string; params: Array<string | number> } {
-  if (!access.userId && !access.orgId) {
-    return {
-      sql: `${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status NOT IN ('restricted', 'unavailable')`,
-      params: []
-    };
-  }
+const PUBLIC_FILTER = "s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')";
 
-  const params: Array<string | number> = [];
-  const privatePredicates: string[] = [`${tableAlias}.visibility = 'public' AND ${tableAlias}.license_status NOT IN ('restricted', 'unavailable')`];
+type BindValue = string | number;
 
-  if (access.userId) {
-    privatePredicates.push(`(${tableAlias}.owner_id = ? AND ${tableAlias}.org_id IS NULL)`);
-    params.push(access.userId);
-    privatePredicates.push(`
-      ${tableAlias}.org_id IN (
-        SELECT org_id
-        FROM org_members
-        WHERE user_id = ?
-      )
-    `);
-    params.push(access.userId);
-    privatePredicates.push(`
-      ${tableAlias}.id IN (
-        SELECT skill_id
-        FROM skill_permissions
-        WHERE (
-          (grantee_type = 'user' AND grantee_id = ?)
-          OR (
-            grantee_type = 'email'
-            AND LOWER(grantee_id) = (
-              SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
-            )
-          )
-        )
-        AND (expires_at IS NULL OR expires_at > ?)
-      )
-    `);
-    params.push(access.userId, access.userId, access.now);
-  }
+interface SearchCacheContext {
+  request: Request;
+  waitUntil?: (promise: Promise<unknown>) => void;
+  revision?: string;
+  refresh?: boolean;
+}
 
-  if (access.orgId) {
-    privatePredicates.push(`${tableAlias}.org_id = ?`);
-    params.push(access.orgId);
-  }
-
-  return {
-    sql: `(${tableAlias}.github_hidden_visibility IS NULL AND (${privatePredicates.join('\n      OR ')}))`,
-    params,
+// Only the public catalogue total can be reused across users and offsets.
+// Never cache a grant, the caller's count or the combined feed here.
+async function countPublicFeed(db: D1Database, context: SearchCacheContext): Promise<number> {
+  const count = async () => {
+    const row = await db.prepare(`SELECT COUNT(*) as total FROM skills s INDEXED BY skills_catalog_public_rank_idx
+      WHERE ${PUBLIC_FILTER} AND ${SEARCHABLE_SKILL_SQL}`).first<{ total: number }>();
+    return row?.total ?? 0;
   };
+  const revision = context.revision ?? await getRegistrySearchCacheRevision(context.waitUntil);
+  const key = `registry:public-search-count:v1:${revision}`;
+  if (context.refresh) {
+    // The cached feed lost a visible item. Discard its count for other
+    // offsets and signed-in callers before caching a fresh total.
+    await invalidateCache(key);
+  }
+  const cached = await getCached(key, count, PUBLIC_TOTAL_TTL_SECONDS, {
+    allowLegacyFallback: false,
+    waitUntil: context.waitUntil,
+    revision: await getLicenseDiscoveryRevision(db, context.request),
+  });
+  return cached.data;
 }
 
 async function fetchSearchResults(
   db: D1Database,
   input: RegistrySearchInput,
-  access: RegistrySearchAccess
+  access: RegistrySearchAccess,
+  context: SearchCacheContext
 ): Promise<RegistrySearchResult> {
-  const normalizedQuery = normalizeSearchQuery(input.query);
-  const searchTermsEnabled = normalizedQuery
-    ? await hasSearchTermsTable(db)
-    : false;
-
-  if (normalizedQuery && searchTermsEnabled) {
-    try {
-      return await fetchSearchTermResults(db, input, access);
-    } catch (error) {
-      if (!isSearchTermQueryTooComplexError(error)) {
-        throw error;
-      }
-
-      console.warn('Falling back to simple registry search:', error);
-    }
-  }
-
-  return fetchSimpleSearchResults(db, input, access);
-}
-
-function isSearchTermQueryTooComplexError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes('too many terms in compound SELECT');
-}
-
-async function fetchSearchTermResults(
-  db: D1Database,
-  input: RegistrySearchInput,
-  access: RegistrySearchAccess
-): Promise<RegistrySearchResult> {
-  const visibilityFilter = buildVisibilityFilter(access, 's');
-  const queryLimit = input.offset === 0 ? input.limit + 1 : input.limit;
-  const normalizedQuery = normalizeSearchQuery(input.query);
-  const queryTokens = splitQueryTokens(normalizedQuery);
-  const prefixRange = buildPrefixRange(normalizedQuery);
-  const prefixParams = buildLowerPrefixParams(prefixRange);
-  const tokenPlaceholders = queryTokens.map(() => '?').join(',');
-  const tokenRanges = queryTokens.map((token) => buildPrefixRange(token));
-  const rawCandidateBranches: string[] = [];
-  const rawCandidateParams: Array<string | number> = [];
-  const skillPrefixPredicates = [
-    'name',
-    'slug',
-    'repo_owner',
-    'repo_name',
-  ].map((columnName) => buildLowerPrefixPredicate(`s.${columnName}`, prefixRange));
-
-  if (!access.userId && !access.orgId) {
-    // Each branch can seek its own (visibility, LOWER(column)) index. A single
-    // OR across four columns makes SQLite walk the public registry on a miss.
-    for (const predicate of skillPrefixPredicates) {
-      rawCandidateBranches.push(`
-        SELECT s.id as skill_id FROM skills s
-        WHERE ${visibilityFilter.sql} AND ${predicate}
-      `);
-      rawCandidateParams.push(...prefixParams);
-    }
-  } else {
-    rawCandidateBranches.push(`
-      SELECT s.id as skill_id FROM skills s
-      WHERE ${visibilityFilter.sql} AND (${skillPrefixPredicates.join(' OR ')})
-    `);
-    rawCandidateParams.push(...visibilityFilter.params, ...skillPrefixPredicates.flatMap(() => prefixParams));
-  }
-
-  if (queryTokens.length > 0) {
-    const termPredicates = [
-      `st.term IN (${tokenPlaceholders})`,
-      ...tokenRanges.map((range) => buildPrefixRangePredicate('st.term', range)),
-    ];
-    rawCandidateBranches.push(`
-      SELECT st.skill_id
-      FROM skill_search_terms st INDEXED BY skill_search_terms_term_idx
-      WHERE (${termPredicates.join('\n        OR ')})
-    `);
-    rawCandidateParams.push(
-      ...queryTokens,
-      ...tokenRanges.flatMap((range) => buildPrefixRangeParams(range))
-    );
-  }
-
-  const rawCandidatesSql = rawCandidateBranches.join('\n    UNION ALL\n');
-  const categoryJoinSql = input.category
-    ? `
-      INNER JOIN skill_categories sc INDEXED BY skill_categories_category_skill_idx
-        ON sc.skill_id = s.id
-       AND sc.category_slug = ?
-    `
+  const query = normalizeSearchQuery(input.query);
+  const grants = buildPrivateSkillGrants(access, access.now, !input.privateOnly);
+  const privateIds = grants
+    ? `private_ids AS (SELECT DISTINCT skill_id FROM (${grants.sql}))`
     : '';
-  const categoryParams = input.category ? [input.category] : [];
+  const privateFilter = grants && `(${grants.visible} AND s.id IN (SELECT skill_id FROM private_ids))`;
+  const visibility = privateFilter
+    ? input.privateOnly ? privateFilter : `(${PUBLIC_FILTER} OR ${privateFilter})`
+    : PUBLIC_FILTER;
+  const ctes = privateIds ? [privateIds] : [];
+  let sourceSql = 'skills s';
+  let whereSql = visibility;
+  const params: BindValue[] = [...(grants?.params ?? [])];
 
-  const pageIdsResult = await db.prepare(`
-    WITH raw_candidates AS (
-      ${rawCandidatesSql}
-    ),
-    candidate_ids AS (
-      SELECT skill_id
-      FROM raw_candidates
-      GROUP BY skill_id
-    )
-    SELECT s.id
-    FROM candidate_ids c
-    CROSS JOIN skills s ON s.id = c.skill_id
-    ${categoryJoinSql}
-    WHERE ${visibilityFilter.sql}
-    ORDER BY s.trending_score DESC
+  if (input.privateOnly && grants) {
+    sourceSql = 'private_ids p CROSS JOIN skills s ON s.id = p.skill_id';
+    whereSql = grants.visible;
+  }
+
+  if (query && !input.privateOnly) {
+    // Each public branch seeks its own prefix index. Keep raw_candidates
+    // within D1's five compound SELECT terms, even for authenticated users.
+    const range = buildPrefixRange(query);
+    const branches = ['name', 'slug', 'repo_owner', 'repo_name'].map(column => {
+      params.push(...prefixBindings(range));
+      return `SELECT s.id AS skill_id FROM skills s
+        WHERE ${PUBLIC_FILTER} AND ${prefixPredicate(`LOWER(s.${column})`, range)}`;
+    });
+    const tokens = splitQueryTokens(query);
+    if (tokens.length && await hasSearchTermsTable(db)) {
+      const ranges = tokens.map(buildPrefixRange);
+      branches.push(`SELECT st.skill_id FROM skill_search_terms st INDEXED BY skill_search_terms_term_idx
+        WHERE ${ranges.map(r => prefixPredicate('st.term', r)).join(' OR ')}`);
+      params.push(...ranges.flatMap(prefixBindings));
+    }
+    ctes.push(`raw_candidates AS (${branches.join(' UNION ')}), candidate_ids AS (
+      SELECT skill_id FROM raw_candidates
+      ${grants ? `UNION SELECT s.id FROM private_ids p CROSS JOIN skills s ON s.id = p.skill_id
+        WHERE ${grants.visible} AND ${PRIVATE_SKILL_MATCH}` : ''}
+    )`);
+    if (grants) params.push(query, query, query);
+    sourceSql = 'candidate_ids c CROSS JOIN skills s ON s.id = c.skill_id';
+  }
+
+  if (input.category) {
+    sourceSql += ` JOIN skill_categories sc INDEXED BY skill_categories_category_skill_idx
+      ON sc.skill_id = s.id AND sc.category_slug = ?`;
+    params.push(input.category);
+  }
+  // Private-only text belongs to WHERE, after the optional category JOIN.
+  // The mixed search above binds its text inside the earlier candidate CTE.
+  if (input.privateOnly && grants && query) {
+    whereSql += ` AND ${PRIVATE_SKILL_MATCH}`;
+    params.push(query, query, query);
+  }
+  const candidateSql = ctes.length ? `WITH ${ctes.join(', ')}` : '';
+  const from = `FROM ${sourceSql} WHERE ${whereSql} AND ${SEARCHABLE_SKILL_SQL}`;
+  const order = query
+    ? `CASE WHEN LOWER(s.slug) = ? THEN 0 WHEN LOWER(s.name) = ? THEN 1
+        WHEN instr(LOWER(s.name), ?) = 1 OR instr(LOWER(s.slug), ?) = 1 THEN 2 ELSE 3 END,`
+    : '';
+  // A mixed visibility OR forces a full catalogue sort. UNION ALL lets
+  // SQLite merge the ordered public index with the caller's smaller grant set.
+  // Filtered searches already visit the matching rows to rank them. Count
+  // them in that pass, with a separate count only for an out-of-range offset.
+  const mixedFeed = !query && !input.category && !input.privateOnly && grants;
+  const includeTotal = Boolean(query || input.category || input.privateOnly);
+  const select = mixedFeed
+    ? `SELECT s.id, s.trending_score FROM skills s INDEXED BY skills_catalog_public_rank_idx
+       WHERE ${PUBLIC_FILTER} AND ${SEARCHABLE_SKILL_SQL}
+       UNION ALL
+       SELECT s.id, s.trending_score FROM private_ids p CROSS JOIN skills s ON s.id = p.skill_id
+       WHERE ${mixedFeed.visible} AND ${SEARCHABLE_SKILL_SQL}`
+    : `SELECT s.id${includeTotal ? ', COUNT(*) OVER () AS total' : ''} ${from}`;
+  const page = await db.prepare(`
+    ${candidateSql} ${select}
+    ORDER BY ${order} s.trending_score DESC, s.id
     LIMIT ? OFFSET ?
-  `)
-    .bind(...rawCandidateParams, ...categoryParams, ...visibilityFilter.params, queryLimit, input.offset)
-    .all<{ id: string }>();
-
-  const rawPageIds = (pageIdsResult.results || []).map((row) => row.id);
-  const hasMoreOnFirstPage = input.offset === 0 && rawPageIds.length > input.limit;
-  const pageIds = hasMoreOnFirstPage ? rawPageIds.slice(0, input.limit) : rawPageIds;
-
-  let total = deriveExactTotalFromLoadedPage(input, rawPageIds);
-  if (total === null) {
-    const countResult = await db.prepare(`
-      WITH raw_candidates AS (
-        ${rawCandidatesSql}
-      ),
-      candidate_ids AS (
-        SELECT skill_id
-        FROM raw_candidates
-        GROUP BY skill_id
-      )
-      SELECT COUNT(*) as total
-      FROM candidate_ids c
-      CROSS JOIN skills s ON s.id = c.skill_id
-      ${categoryJoinSql}
-      WHERE ${visibilityFilter.sql}
-    `)
-      .bind(...rawCandidateParams, ...categoryParams, ...visibilityFilter.params)
-      .first<{ total: number }>();
-    total = countResult?.total || 0;
+  `).bind(...params, ...(query ? [query, query, query, query] : []),
+    includeTotal ? input.limit : input.limit + 1, input.offset).all<{ id: string; total?: number }>();
+  const ids = page.results.map(row => row.id);
+  let total = page.results[0]?.total ?? deriveExactTotalFromLoadedPage(input, ids);
+  if (total === null && !includeTotal) {
+    const [publicTotal, accessible] = await Promise.all([
+      countPublicFeed(db, context),
+      mixedFeed ? db.prepare(`${candidateSql} SELECT COUNT(*) as total
+        FROM private_ids p CROSS JOIN skills s ON s.id = p.skill_id
+        WHERE ${mixedFeed.visible} AND ${SEARCHABLE_SKILL_SQL}`).bind(...params).first<{ total: number }>() : null,
+    ]);
+    total = publicTotal + (accessible?.total ?? 0);
+    // A short-lived public count can lag a newly published page.
+    if (ids.length) total = Math.max(total, input.offset + ids.length);
+  } else if (total === null) {
+    const count = await db.prepare(`${candidateSql} SELECT COUNT(*) as total ${from}`)
+      .bind(...params).first<{ total: number }>();
+    total = count?.total ?? 0;
   }
 
-  if (pageIds.length === 0) {
-    return { skills: [], total };
-  }
-
-  const idPlaceholders = pageIds.map(() => '?').join(',');
-
+  const pageIds = ids.slice(0, input.limit);
+  if (!pageIds.length) return { skills: [], total };
+  // Recheck access on hydration in case membership or a share was revoked.
+  const currentGrants = grants && buildPrivateSkillGrants(access, Date.now(), !input.privateOnly);
   const skillRows = await db.prepare(`
+    ${privateIds ? `WITH ${privateIds}` : ''}
     SELECT
       s.id,
       s.name,
@@ -518,11 +406,11 @@ async function fetchSearchTermResults(
       COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
       s.visibility,
       a.avatar_url as authorAvatar
-    FROM skills s
+    FROM json_each(?) ids CROSS JOIN skills s ON s.id = ids.value
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.id IN (SELECT value FROM json_each(?)) AND ${visibilityFilter.sql}
+    WHERE ${visibility} AND ${SEARCHABLE_SKILL_SQL}
   `)
-    .bind(JSON.stringify(pageIds), ...visibilityFilter.params)
+    .bind(...(currentGrants?.params ?? []), JSON.stringify(pageIds))
     .all<{
       id: string;
       name: string;
@@ -546,9 +434,9 @@ async function fetchSearchTermResults(
     const categoriesResult = await db.prepare(`
       SELECT skill_id, category_slug
       FROM skill_categories
-      WHERE skill_id IN (${idPlaceholders})
+      WHERE skill_id IN (SELECT value FROM json_each(?))
     `)
-      .bind(...pageIds)
+      .bind(JSON.stringify(pageIds))
       .all<{ skill_id: string; category_slug: string }>();
 
     for (const row of categoriesResult.results || []) {
@@ -583,157 +471,5 @@ async function fetchSearchTermResults(
       authorAvatar: row.authorAvatar || undefined,
     }));
 
-  const safeSkills = await filterUnblockedSkills(db, skills);
-  return { skills: safeSkills, total };
-}
-
-async function fetchSimpleSearchResults(
-  db: D1Database,
-  input: RegistrySearchInput,
-  access: RegistrySearchAccess
-): Promise<RegistrySearchResult> {
-  const visibilityFilter = buildVisibilityFilter(access, 's');
-  const queryLimit = input.offset === 0 ? input.limit + 1 : input.limit;
-  const queryLike = `%${input.query}%`;
-  const queryFilterSql = input.query ? 'AND (s.name LIKE ? OR s.description LIKE ?)' : '';
-  const queryFilterParams: string[] = input.query ? [queryLike, queryLike] : [];
-
-  const pageIdsResult = input.category
-    ? await db.prepare(`
-      SELECT s.id
-      FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
-      JOIN skills s ON s.id = sc.skill_id
-      WHERE sc.category_slug = ?
-        AND ${visibilityFilter.sql}
-        ${queryFilterSql}
-      ORDER BY s.trending_score DESC
-      LIMIT ? OFFSET ?
-    `)
-      .bind(input.category, ...visibilityFilter.params, ...queryFilterParams, queryLimit, input.offset)
-      .all<{ id: string }>()
-    : await db.prepare(`
-      SELECT s.id
-      FROM skills s
-      WHERE ${visibilityFilter.sql}
-        ${queryFilterSql}
-      ORDER BY s.trending_score DESC
-      LIMIT ? OFFSET ?
-    `)
-      .bind(...visibilityFilter.params, ...queryFilterParams, queryLimit, input.offset)
-      .all<{ id: string }>();
-
-  const rawPageIds = (pageIdsResult.results || []).map((row) => row.id);
-  const hasMoreOnFirstPage = input.offset === 0 && rawPageIds.length > input.limit;
-  const pageIds = hasMoreOnFirstPage ? rawPageIds.slice(0, input.limit) : rawPageIds;
-
-  let total = deriveExactTotalFromLoadedPage(input, rawPageIds);
-  if (total === null) {
-    const countResult = input.category
-      ? await db.prepare(`
-        SELECT COUNT(*) as total
-        FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
-        JOIN skills s ON s.id = sc.skill_id
-        WHERE sc.category_slug = ?
-          AND ${visibilityFilter.sql}
-          ${queryFilterSql}
-      `)
-        .bind(input.category, ...visibilityFilter.params, ...queryFilterParams)
-        .first<{ total: number }>()
-      : await db.prepare(`
-        SELECT COUNT(*) as total
-        FROM skills s
-        WHERE ${visibilityFilter.sql}
-          ${queryFilterSql}
-      `)
-        .bind(...visibilityFilter.params, ...queryFilterParams)
-        .first<{ total: number }>();
-    total = countResult?.total || 0;
-  }
-
-  if (pageIds.length === 0) {
-    return { skills: [], total };
-  }
-
-  const idPlaceholders = pageIds.map(() => '?').join(',');
-
-  const skillRows = await db.prepare(`
-    SELECT
-      s.id,
-      s.name,
-      s.slug,
-      s.description,
-      s.repo_owner as owner,
-      s.repo_name as repo,
-      s.github_url as githubUrl,
-      s.stars,
-      COALESCE(s.last_commit_at, s.updated_at) as updatedAt,
-      s.visibility,
-      a.avatar_url as authorAvatar
-    FROM skills s
-    LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.id IN (SELECT value FROM json_each(?)) AND ${visibilityFilter.sql}
-  `)
-    .bind(JSON.stringify(pageIds), ...visibilityFilter.params)
-    .all<{
-      id: string;
-      name: string;
-      slug: string;
-      description: string | null;
-      owner: string;
-      repo: string;
-      githubUrl: string | null;
-      stars: number;
-      updatedAt: number;
-      visibility: string;
-      authorAvatar: string | null;
-    }>();
-
-  const categoryMap = new Map<string, string[]>();
-  if (input.category) {
-    for (const id of pageIds) {
-      categoryMap.set(id, [input.category]);
-    }
-  } else {
-    const categoriesResult = await db.prepare(`
-      SELECT skill_id, category_slug
-      FROM skill_categories
-      WHERE skill_id IN (${idPlaceholders})
-    `)
-      .bind(...pageIds)
-      .all<{ skill_id: string; category_slug: string }>();
-
-    for (const row of categoriesResult.results || []) {
-      const existing = categoryMap.get(row.skill_id);
-      if (existing) {
-        existing.push(row.category_slug);
-        continue;
-      }
-      categoryMap.set(row.skill_id, [row.category_slug]);
-    }
-  }
-
-  const skillMap = new Map(
-    (skillRows.results || []).map((row) => [row.id, row] as const)
-  );
-
-  const skills: RegistrySkillItem[] = pageIds
-    .map((id) => skillMap.get(id))
-    .filter((row): row is NonNullable<typeof row> => Boolean(row))
-    .map((row) => ({
-      id: row.id,
-      name: row.name,
-      description: row.description || '',
-      owner: row.owner || '',
-      repo: row.repo || '',
-      stars: row.stars || 0,
-      updatedAt: row.updatedAt,
-      categories: categoryMap.get(row.id) || [],
-      platform: detectRegistrySkillPlatform(row.githubUrl),
-      visibility: (row.visibility || 'public') as 'public' | 'private' | 'unlisted',
-      slug: row.slug,
-      authorAvatar: row.authorAvatar || undefined,
-    }));
-
-  const safeSkills = await filterUnblockedSkills(db, skills);
-  return { skills: safeSkills, total };
+  return { skills, total: Math.max(0, total - (pageIds.length - skills.length)) };
 }
