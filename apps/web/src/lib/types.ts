@@ -55,6 +55,13 @@ export interface SkillCardData {
   classificationMethod?: 'ai' | 'keyword' | 'direct' | null;
 }
 
+export interface FavoriteSkillCardData extends Omit<SkillCardData, 'repoOwner' | 'repoName'> {
+  repoOwner: string | null;
+  repoName: string | null;
+  visibility: 'public' | 'unlisted' | 'private';
+  favoritedAt: number;
+}
+
 export type SkillLicenseStatus = 'redistributable' | 'restricted' | 'unavailable' | 'unknown' | 'pending';
 
 export interface SkillDetail extends SkillCardData {

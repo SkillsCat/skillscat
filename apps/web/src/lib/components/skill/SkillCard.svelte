@@ -4,6 +4,7 @@
   import { getLocalizedCategoryBySlug } from '$lib/i18n/categories';
   import { useI18n } from '$lib/i18n/runtime';
   import Avatar from '$lib/components/common/Avatar.svelte';
+  import VisibilityBadge from '$lib/components/ui/VisibilityBadge.svelte';
   import { buildSkillPath } from '$lib/skill-path';
   import { cleanSkillCardDescription } from '$lib/text/skill-card-description';
   import { isElementTextTruncated } from './text-truncation';
@@ -19,6 +20,7 @@
       stars: number;
       updatedAt: number;
       authorAvatar?: string | null;
+      visibility?: 'public' | 'unlisted' | 'private';
       categories?: string[];
     };
     hideAvatar?: boolean;
@@ -127,11 +129,14 @@
           </span>
         {/if}
 
-        <!-- Stars -->
-        <span class="meta-badge meta-badge-stars">
-          <HugeiconsIcon icon={StarIcon} size={14} strokeWidth={2} />
-          {formatNumber(skill.stars)}
-        </span>
+        {#if skill.visibility === 'private' || skill.visibility === 'unlisted'}
+          <VisibilityBadge visibility={skill.visibility} />
+        {:else}
+          <span class="meta-badge meta-badge-stars">
+            <HugeiconsIcon icon={StarIcon} size={14} strokeWidth={2} />
+            {formatNumber(skill.stars)}
+          </span>
+        {/if}
 
         <!-- Updated -->
         <span class="meta-badge meta-badge-time">

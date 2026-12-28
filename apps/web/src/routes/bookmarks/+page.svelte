@@ -8,11 +8,11 @@
   import { getSettingsCopy } from '$lib/i18n/settings';
   import { SecurityLockIcon, Search01Icon, Bookmark02Icon } from '@hugeicons/core-free-icons';
   import { matchesSkillCardDescription } from '$lib/text/skill-card-description';
-  import type { SkillCardData } from '$lib/types';
+  import type { FavoriteSkillCardData } from '$lib/types';
 
   interface Props {
     data: {
-      favorites: SkillCardData[];
+      favorites: FavoriteSkillCardData[];
       isAuthenticated: boolean;
     };
   }

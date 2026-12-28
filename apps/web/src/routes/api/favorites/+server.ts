@@ -1,21 +1,9 @@
 import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
+import type { FavoriteSkillCardData } from '$lib/types';
 
-interface FavoriteSkillRow {
-  id: string;
-  name: string;
-  slug: string;
-  description: string | null;
-  repoOwner: string | null;
-  repoName: string | null;
-  stars: number;
-  forks: number;
-  trendingScore: number;
-  updatedAt: number;
-  authorAvatar: string | null;
-  favoritedAt: number;
-}
+type FavoriteSkillRow = Omit<FavoriteSkillCardData, 'categories'>;
 
 interface SkillCategoryRow {
   skill_id: string;
@@ -78,6 +66,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
         s.id,
         s.name,
         s.slug,
+        s.visibility,
         s.description,
         s.repo_owner as repoOwner,
         s.repo_name as repoName,

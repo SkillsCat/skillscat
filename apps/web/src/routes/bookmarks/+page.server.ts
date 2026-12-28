@@ -1,5 +1,5 @@
 import type { PageServerLoad } from './$types';
-import type { SkillCardData } from '$lib/types';
+import type { FavoriteSkillCardData } from '$lib/types';
 
 export const load: PageServerLoad = async ({ locals, platform, fetch }) => {
   // Check if user is authenticated
@@ -8,7 +8,7 @@ export const load: PageServerLoad = async ({ locals, platform, fetch }) => {
 
   if (!isAuthenticated) {
     return {
-      favorites: [] as SkillCardData[],
+      favorites: [] as FavoriteSkillCardData[],
       isAuthenticated: false,
     };
   }
@@ -18,12 +18,12 @@ export const load: PageServerLoad = async ({ locals, platform, fetch }) => {
     const response = await fetch('/api/favorites');
     if (!response.ok) {
       return {
-        favorites: [] as SkillCardData[],
+        favorites: [] as FavoriteSkillCardData[],
         isAuthenticated: true,
       };
     }
 
-    const data = await response.json() as { favorites: SkillCardData[] };
+    const data = await response.json() as { favorites: FavoriteSkillCardData[] };
     return {
       favorites: data.favorites,
       isAuthenticated: true,
@@ -31,7 +31,7 @@ export const load: PageServerLoad = async ({ locals, platform, fetch }) => {
   } catch (error) {
     console.error('Error fetching favorites:', error);
     return {
-      favorites: [] as SkillCardData[],
+      favorites: [] as FavoriteSkillCardData[],
       isAuthenticated: true,
     };
   }

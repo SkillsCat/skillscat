@@ -220,6 +220,29 @@ describe('private organizations', () => {
     } finally { sqlite.close(); }
   });
 
+  it('shows the current audience for each bookmark after its visibility changes', async () => {
+    const { sqlite, team, event } = scenario();
+    try {
+      await team();
+      sqlite.exec(`
+        INSERT INTO skills(id,name,slug,owner_id,visibility,source_type)
+          VALUES ('personal','Personal','test/personal','owner','unlisted','upload');
+        INSERT INTO favorites(user_id,skill_id,created_at)
+          VALUES ('owner','upload',2),('owner','personal',1);
+      `);
+      const list = async () => (await getFavorites(event('', 'owner'))).json();
+      expect(await list()).toMatchObject({ favorites: [
+        { id: 'upload', visibility: 'private', repoOwner: null },
+        { id: 'personal', visibility: 'unlisted', repoOwner: null },
+      ] });
+      sqlite.exec("UPDATE skills SET visibility = 'public' WHERE id = 'personal'");
+      expect(await list()).toMatchObject({ favorites: [
+        { id: 'upload', visibility: 'private' },
+        { id: 'personal', visibility: 'public' },
+      ] });
+    } finally { sqlite.close(); }
+  });
+
   it('keeps GitHub avatars off private bookmarks even for a matching repository owner', async () => {
     const { sqlite, team, event, network } = scenario();
     try {
