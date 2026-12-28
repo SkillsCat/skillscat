@@ -9,6 +9,7 @@ import {
   isOpenRouterFreePauseError,
   OpenRouterApiError,
   pauseOpenRouterFreeModels,
+  readOpenRouterChat,
 } from '../workers/shared/ai/openrouter';
 import securityAnalysisWorker, {
   buildAssessmentPrompt,
@@ -58,6 +59,19 @@ describe('security analysis worker helpers', () => {
       R2: {} as never,
       OPENROUTER_API_KEY: 'or-key',
     })).toEqual([]);
+  });
+
+  it('reads chat text parts but never interprets incomplete error frames as assessments', async () => {
+    const message = { content: [{ type: 'text', text: ' first' }, { text: ' second ' }] };
+    const usage = { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 };
+    await expect(readOpenRouterChat(Response.json({ choices: [{ message }], usage }), 'fixture'))
+      .resolves.toEqual({ content: 'first second', usage });
+    await expect(readOpenRouterChat(Response.json({ choices: [{ message, finish_reason: 'error' }] }), 'fixture'))
+      .rejects.toThrow('OpenRouter generation failed');
+    await expect(readOpenRouterChat(new Response('fixture-not-json'), 'fixture'))
+      .rejects.toThrow(/^OpenRouter returned invalid JSON$/);
+    expect(parseAiAssessment('{fixture-not-json}')).toBeNull();
+    expect(parseAiAssessment('{"dimensions":{}}')).toBeNull();
   });
 
   it('keeps OpenRouter status and message details in one bounded log value', () => {

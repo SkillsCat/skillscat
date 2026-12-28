@@ -1,7 +1,6 @@
 import type {
   ExecutionContext,
   MessageBatch,
-  OpenRouterResponse,
   ScheduledController,
   SecurityAnalysisEnv,
   SecurityAnalysisMessage,
@@ -24,7 +23,7 @@ import {
   isOpenRouterFreePauseError,
   normalizeOpenRouterModelId,
   OpenRouterApiError,
-  parseOpenRouterRetryAfterMs,
+  readOpenRouterChat,
   pauseOpenRouterFreeModels,
   resolveOpenRouterFreeModelCandidates,
 } from './shared/ai/openrouter';
@@ -396,7 +395,7 @@ export function parseAiAssessment(content: string): AiAssessmentResult | null {
   const candidate = extractJsonObjectCandidate(content);
   if (!candidate) return null;
 
-  const parsed = JSON.parse(sanitizeJsonCandidate(candidate)) as {
+  let parsed: {
     summary?: unknown;
     dimensions?: Array<{
       dimension?: unknown;
@@ -412,7 +411,14 @@ export function parseAiAssessment(content: string): AiAssessmentResult | null {
     }>;
   };
 
-  const dimensions = (parsed.dimensions || [])
+  try {
+    parsed = JSON.parse(sanitizeJsonCandidate(candidate));
+  } catch {
+    return null;
+  }
+  if (!parsed || !Array.isArray(parsed.dimensions) || (parsed.findings && !Array.isArray(parsed.findings))) return null;
+
+  const dimensions = parsed.dimensions
     .filter((entry): entry is NonNullable<typeof parsed.dimensions>[number] => Boolean(entry))
     .map((entry) => ({
       dimension: String(entry.dimension || ''),
@@ -481,66 +487,14 @@ async function callOpenRouter(
     }),
   });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new OpenRouterApiError({
-      model,
-      status: response.status,
-      retryAfterMs: parseOpenRouterRetryAfterMs(response.headers),
-      message: `OpenRouter API error: ${response.status} - ${errorText}`,
-    });
-  }
-
-  const payload = await response.json() as OpenRouterResponse;
-  const content = extractOpenRouterTextContent(payload);
-  if (!content) {
-    throw new Error('OpenRouter returned no content');
-  }
-
+  const { content, usage } = await readOpenRouterChat(response, model);
   return {
     content,
-    promptTokens: payload.usage?.prompt_tokens || 0,
-    completionTokens: payload.usage?.completion_tokens || 0,
-    totalTokens: payload.usage?.total_tokens || 0,
-    costUsd: typeof payload.usage?.cost === 'number' ? roundUsd(payload.usage.cost) : null,
+    promptTokens: usage?.prompt_tokens || 0,
+    completionTokens: usage?.completion_tokens || 0,
+    totalTokens: usage?.total_tokens || 0,
+    costUsd: typeof usage?.cost === 'number' ? roundUsd(usage.cost) : null,
   };
-}
-
-function extractOpenRouterTextContent(payload: OpenRouterResponse): string | null {
-  const rawContent = (payload as unknown as {
-    choices?: Array<{
-      message?: {
-        content?: unknown;
-      };
-    }>;
-  }).choices?.[0]?.message?.content;
-
-  if (typeof rawContent === 'string') {
-    const trimmed = rawContent.trim();
-    return trimmed || null;
-  }
-
-  if (!Array.isArray(rawContent)) {
-    return null;
-  }
-
-  const text = rawContent
-    .map((part) => {
-      if (typeof part === 'string') {
-        return part;
-      }
-
-      if (!part || typeof part !== 'object') {
-        return '';
-      }
-
-      const textPart = (part as { text?: unknown }).text;
-      return typeof textPart === 'string' ? textPart : '';
-    })
-    .join('')
-    .trim();
-
-  return text || null;
 }
 
 function extractSkillReferencedPaths(skillMdContent: string): Set<string> {

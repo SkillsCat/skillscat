@@ -1,3 +1,5 @@
+import type { OpenRouterResponse } from '../types';
+
 const OPENROUTER_FREE_PAUSE_KEY = 'openrouter:free:paused_until';
 const DEFAULT_OPENROUTER_FREE_PAUSE_MS = 15 * 60 * 1000;
 const MAX_OPENROUTER_ERROR_LOG_CHARS = 1_000;
@@ -87,6 +89,68 @@ export class OpenRouterApiError extends Error {
     this.model = params.model;
     this.retryAfterMs = params.retryAfterMs ?? null;
   }
+}
+
+// A provider error may arrive after the HTTP headers (even with status 200).
+// Keep only the numeric code and retry guidance. Error bodies can echo inputs.
+export async function readOpenRouterChat(response: Response, model: string) {
+  const apiError = (status: number) => new OpenRouterApiError({
+    model,
+    status,
+    retryAfterMs: parseOpenRouterRetryAfterMs(response.headers),
+    message: `OpenRouter API error: ${status}`,
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw apiError(response.status);
+  }
+
+  const payload = await response.json().catch(() => {
+    throw new Error('OpenRouter returned invalid JSON');
+  }) as (OpenRouterResponse & { error?: { code?: number } }) | null;
+  if (payload?.error) {
+    const code = payload.error.code;
+    if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code <= 599) throw apiError(code);
+    throw new Error('OpenRouter reported a generation error');
+  }
+  if (!Array.isArray(payload?.choices) || !payload.choices.length) {
+    throw new Error('OpenRouter returned no choices');
+  }
+  if (payload.choices[0]?.finish_reason === 'error') throw new Error('OpenRouter generation failed');
+  const content = extractOpenRouterTextContent(payload);
+  if (!content) throw new Error('OpenRouter returned no content');
+  return { content, usage: payload.usage };
+}
+
+function extractOpenRouterTextContent(payload: OpenRouterResponse): string | null {
+  const rawContent: unknown = payload.choices?.[0]?.message?.content;
+
+  if (typeof rawContent === 'string') {
+    const trimmed = rawContent.trim();
+    return trimmed || null;
+  }
+
+  if (!Array.isArray(rawContent)) {
+    return null;
+  }
+
+  const text = rawContent
+    .map((part) => {
+      if (typeof part === 'string') {
+        return part;
+      }
+
+      if (!part || typeof part !== 'object') {
+        return '';
+      }
+
+      const textPart = (part as { text?: unknown }).text;
+      return typeof textPart === 'string' ? textPart : '';
+    })
+    .join('')
+    .trim();
+
+  return text || null;
 }
 
 export function formatOpenRouterErrorForLog(error: unknown): string {

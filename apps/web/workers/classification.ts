@@ -16,7 +16,6 @@ import type {
   ClassificationEnv,
   ClassificationMessage,
   ClassificationResult,
-  OpenRouterResponse,
   ClassificationMethod,
   SkillTier,
 } from './shared/types';
@@ -44,8 +43,7 @@ import {
   isOpenRouterFreeModel,
   isOpenRouterFreePauseError,
   normalizeOpenRouterModelId,
-  OpenRouterApiError,
-  parseOpenRouterRetryAfterMs,
+  readOpenRouterChat,
   pauseOpenRouterFreeModels,
   resolveOpenRouterFreeModelCandidates,
 } from './shared/ai/openrouter';
@@ -364,24 +362,7 @@ async function callOpenRouterText(
     }),
   });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new OpenRouterApiError({
-      model,
-      status: response.status,
-      retryAfterMs: parseOpenRouterRetryAfterMs(response.headers),
-      message: `OpenRouter API error: ${response.status} - ${error}`,
-    });
-  }
-
-  const data = await response.json() as unknown as OpenRouterResponse;
-  const content = data.choices?.[0]?.message?.content;
-
-  if (!content) {
-    throw new Error('No content in OpenRouter response');
-  }
-
-  return content;
+  return (await readOpenRouterChat(response, model)).content;
 }
 
 /**
@@ -726,32 +707,7 @@ async function callOpenRouter(
     }),
   });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new OpenRouterApiError({
-      model,
-      status: response.status,
-      retryAfterMs: parseOpenRouterRetryAfterMs(response.headers),
-      message: `OpenRouter API error: ${response.status} - ${error}`,
-    });
-  }
-
-  const data = await response.json() as Record<string, unknown>;
-
-  // Log full response for debugging if structure is unexpected
-  if (!data.choices || !Array.isArray(data.choices) || data.choices.length === 0) {
-    console.error(`[OpenRouter] Unexpected response structure:`, JSON.stringify(data));
-    throw new Error(`OpenRouter returned unexpected response: ${JSON.stringify(data).slice(0, 500)}`);
-  }
-
-  const typedData = data as unknown as OpenRouterResponse;
-  const content = typedData.choices[0]?.message?.content;
-
-  if (!content) {
-    console.error(`[OpenRouter] No content in response:`, JSON.stringify(data));
-    throw new Error('No content in OpenRouter response');
-  }
-
+  const { content } = await readOpenRouterChat(response, model);
   return parseClassificationResult(content);
 }
 
@@ -761,7 +717,12 @@ function parseClassificationResult(content: string): ExtendedClassificationResul
     throw new Error('No JSON found in response');
   }
 
-  const result = JSON.parse(jsonMatch[0]);
+  let result: Partial<ExtendedClassificationResult>;
+  try {
+    result = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new Error('OpenRouter returned invalid classification JSON');
+  }
   const categories = canonicalizeCategorySlugs(result.categories || []).slice(0, 3);
 
   // Ensure at least one category

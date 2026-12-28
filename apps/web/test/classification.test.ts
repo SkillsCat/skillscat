@@ -44,6 +44,39 @@ import {
 } from '../workers/shared/classification/deterministic';
 
 describe('classification model helpers', () => {
+  it('honors a rate limit reported inside an HTTP 200 response without forwarding provider text to logs', async () => {
+    const { kv, values } = createMemoryKv();
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ error: { code: 429, message: 'fixture-echoed-source' } }, { headers: { 'Retry-After': '120' } }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter/free', OPENROUTER_API_KEY: 'fixture' } as never);
+      expect(Number(values.get('openrouter:free:paused_until'))).toBeGreaterThan(Date.now());
+      expect(request).toHaveBeenCalledTimes(2); // free, then the existing paid fallback
+      expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain('fixture-echoed-source');
+    } finally {
+      request.mockRestore();
+      errors.mockRestore();
+    }
+  });
+
+  it('never logs HTTP response bodies or invalid model output during classification retries', async () => {
+    const { kv } = createMemoryKv();
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('fixture-echoed-source', { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ choices: [], echo: 'fixture-echoed-source' }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{fixture-echoed-source}' } }] }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter/free', OPENROUTER_API_KEY: 'fixture' } as never);
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain('fixture-echoed-source');
+    } finally {
+      request.mockRestore();
+      errors.mockRestore();
+    }
+  });
+
   it('keeps explicitly configured model candidates ordered and deduplicated', () => {
     expect(getFreeModelCandidates({
       DB: {} as never,
