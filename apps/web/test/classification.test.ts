@@ -1083,6 +1083,14 @@ describe('classification queue preloading', () => {
           if (sql.includes('FROM skills') && sql.includes('WHERE id IN')) {
             throw new Error('preload failed');
           }
+          if (sql.includes('FROM skills') && sql.includes('WHERE id = ?')) {
+            return {
+              bind: () => ({ first: async () => ({
+                slug: 'owner/skill-fallback', source_type: 'github', repo_owner: 'owner', repo_name: 'repo',
+                skill_path: null, readme: null, tier: 'cold',
+              }) }),
+            };
+          }
 
           if (sql === 'SELECT category_slug FROM skill_categories WHERE skill_id = ?') {
             return {
@@ -1234,17 +1242,18 @@ describe('validated bilingual introduction generation', () => {
     } finally { fetch.mockRestore(); sqlite.close(); }
   });
 
-  it('reuses preloaded candidate and localization state during summary backfill without per-row SELECTs', async () => {
+  it('reuses preloaded summaries and rechecks only the public revision immediately before inference', async () => {
     const { env, sqlite, queries } = setup();
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ en, 'zh-CN': zh }) } }] })));
     try {
       queries.length = 0;
       const result = await runSummaryBackfill(env);
       expect(result.generated).toBe(1);
-      // Only the single materialized candidate batch SELECT should read from skills/skill_localizations.
+      // One indexed privacy check for the single candidate about to be sent to the provider.
       const selectQueries = queries.filter(({ sql }) => sql.trim().toUpperCase().startsWith('SELECT') || sql.trim().toUpperCase().startsWith('WITH'));
-      expect(selectQueries).toHaveLength(1);
+      expect(selectQueries).toHaveLength(2);
       expect(selectQueries[0]?.sql).toContain('WITH candidates AS MATERIALIZED');
+      expect(selectQueries[1]?.sql).toContain("id = ? AND visibility = 'public'");
     } finally { fetch.mockRestore(); sqlite.close(); }
   });
 });

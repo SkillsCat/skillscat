@@ -1,3 +1,4 @@
+import { readSkillObject } from '../../src/lib/server/skill/r2-object';
 import { assessSkillQuality, QUALITY_MAX_CONTENT_CHARS, qualityFilePaths } from '../../src/lib/server/skill/quality';
 import { buildGithubSkillR2Keys, buildUploadSkillR2Key } from '../../src/lib/skill-path';
 
@@ -26,7 +27,7 @@ export async function backfillSkillQuality(env: { DB: D1Database; R2: R2Bucket }
           ? [buildUploadSkillR2Key(row.slug, 'SKILL.md')]
           : buildGithubSkillR2Keys(row.repo_owner, row.repo_name, row.skill_path, 'SKILL.md');
         for (const key of keys.filter(Boolean).slice(0, 2)) {
-          const object = await env.R2.get(key);
+          const object = await readSkillObject(env.R2, key, row.source_type, row.id);
           if (!object) continue;
           // Bound bytes before decoding, including bundles with huge markdown.
           if (object.size > QUALITY_MAX_CONTENT_CHARS) {

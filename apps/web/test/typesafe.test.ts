@@ -397,7 +397,7 @@ describe('Jev security routing', () => {
     const retry = vi.fn();
     try {
       sqlite.prepare(`INSERT INTO skills (id, name, slug, readme, source_type, tier, visibility, file_structure, indexed_at, created_at)
-        VALUES ('jev-test', 'Audit', 'owner/audit', ?, 'upload', 'hot', 'private', ?, ?, ?)`)
+        VALUES ('jev-test', 'Audit', 'owner/audit', ?, 'upload', 'hot', 'public', ?, ?, ?)`)
         .run(files[0].content!, JSON.stringify({ files: files.map(({ path, size, type }) => ({ path, size, type })) }), Date.now(), Date.now());
       const workerEnv: SecurityAnalysisEnv = {
         ...context.env, DB: db, OPENROUTER_API_KEY: 'or-key',
@@ -426,7 +426,7 @@ describe('Jev security routing', () => {
     const retry = vi.fn();
     try {
       sqlite.prepare(`INSERT INTO skills (id, name, slug, readme, source_type, tier, visibility, file_structure, indexed_at, created_at)
-        VALUES ('jev-defer', 'Audit', 'owner/audit', ?, 'upload', 'hot', 'private', ?, ?, ?)`)
+        VALUES ('jev-defer', 'Audit', 'owner/audit', ?, 'upload', 'hot', 'public', ?, ?, ?)`)
         .run(files[0].content!, JSON.stringify({ files: files.map(({ path, size, type }) => ({ path, size, type })) }), Date.now(), Date.now());
       await securityWorker.queue({ messages: [{ id: 'defer', body: { skillId: 'jev-defer', requestedTier: 'free', trigger: 'indexing' }, ack, retry }] } as never, {
         ...context.env, DB: db, OPENROUTER_API_KEY: provider === 'openrouter' ? 'or-key' : undefined,

@@ -7,6 +7,13 @@ Workers 的 `fetch` 调用，不需要 Node SDK。接入遵循
 [Score](https://docs.typesafe.ai/primitives/score.md) 和
 [guardrails cookbook](https://docs.typesafe.ai/cookbooks/llm_guardrails.md)。
 
+## 非公开内容
+
+分类和安全分析在调用外部模型前复核技能的公开状态。私有、未列出或上游已隐藏的技能保留本地处理。
+VirusTotal 在领取任务、查询文件摘要和上传前复核公开状态，过滤上游隐藏项。摘要查询与上传只处理当前版本，按技能 ID 做点查。
+队列中已有的任务不能作为对外发送内容的授权。修改这部分逻辑后，运行 `apps/web/test/nonpublic-workers.test.ts`，
+在隔离环境内核对可见性变化期间没有把非公开内容发送给第三方。
+
 ## 配置
 
 | 配置 | 用途 |

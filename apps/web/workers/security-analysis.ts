@@ -1512,13 +1512,16 @@ async function processSecurityMessage(
   preloadedSkillState: Awaited<ReturnType<typeof loadSecuritySkill>> | undefined = undefined
 ): Promise<void> {
   const now = Date.now();
-  const forceRefresh = message.forceRefresh === true;
   const { skill, state } = preloadedSkillState ?? await loadSecuritySkill(env.DB, message.skillId);
   if (!skill) {
     log.warn(`Security analysis skipped, skill not found: ${message.skillId}`);
     return;
   }
 
+  // A private heuristic scan must not suppress a newly public skill's first external review.
+  const forceRefresh = message.forceRefresh === true || (skill.visibility === 'public'
+    && state?.dirty === 1 && state.vt_eligibility === 'unknown' && state.vt_status === 'pending'
+    && Boolean(state.current_free_scan_id || state.current_premium_scan_id));
   const directoryFiles = getSkillDirectoryFiles(skill);
   const contentFingerprint = state?.content_fingerprint
     || (directoryFiles.length > 0 ? await buildSecurityContentFingerprint(directoryFiles) : null);
@@ -1534,14 +1537,14 @@ async function processSecurityMessage(
   }
 
   const reportSummary = await refreshSkillSecurityReportSummary(env.DB, skill.id, now);
-  const premiumRequested = message.requestedTier === 'premium'
+  const premiumRequested = skill.visibility === 'public' && (message.requestedTier === 'premium'
     || (message.trigger === 'trending_head')
     || reportSummary.shouldRequestPremium
     || (
       state?.premium_due_reason !== null
       && state?.premium_requested_fingerprint === contentFingerprint
       && state?.premium_last_analyzed_fingerprint !== contentFingerprint
-    );
+    ));
 
   const requestedTier: SecurityAnalysisTier = premiumRequested ? 'premium' : 'free';
   const premiumDueReasonFromMessage = reportSummary.shouldRequestPremium
@@ -1686,14 +1689,20 @@ async function processSecurityMessage(
     (env.OPENROUTER_API_KEY && (env.SECURITY_DECISION_MODEL?.trim() || env.SECURITY_DECISION_MODELS?.trim()))
     || env.TYPESAFE_API_KEY?.trim()
   );
-  const aiEligible = !heuristic.pureText
+  // Check after R2 reads, including for queue messages with preloaded public metadata.
+  const stillPublic = skill.visibility === 'public' && Boolean(await env.DB.prepare(`
+    SELECT 1 FROM skills s JOIN skill_security_state ss ON ss.skill_id = s.id
+    WHERE s.id = ? AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+      AND ss.content_fingerprint = ? LIMIT 1
+  `).bind(skill.id, contentFingerprint).first());
+  const aiEligible = stillPublic && (!heuristic.pureText
     || heuristic.hasBundledDependencies
     || requestedTier === 'premium'
     || heuristic.maxScore >= heuristicThreshold
     || skill.tier === 'hot'
     || skill.tier === 'warm'
     || reportSummary.openSecurityReportCount > 0
-    || hasDecisionScreener;
+    || hasDecisionScreener);
 
   const aiFiles = aiEligible ? selectFilesForAi(securityFiles, heuristic.fileScores, env) : [];
   let aiResult: AiAssessmentResult | null = null;
@@ -1766,7 +1775,7 @@ async function processSecurityMessage(
   // the R2 reads performed by this analysis.
   const bundleSize = directoryFiles.reduce((sum, file) => sum + Math.max(0, file.size || 0), 0);
   const vtDecision = computeVirusTotalDecision({
-    visibility: skill.visibility,
+    visibility: stillPublic ? 'public' : 'private',
     pureText: heuristic.pureText,
     totalScore,
     reportRiskLevel: reportSummary.reportRiskLevel,

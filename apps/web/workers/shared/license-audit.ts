@@ -1,3 +1,4 @@
+import { readSkillObject } from '../../src/lib/server/skill/r2-object';
 import { observeRepositoryAvailability } from './repository-removal';
 import { licenseChangeStatements } from '../../src/lib/server/cache/license-discovery';
 import { buildUploadSkillR2Key, buildUploadSkillR2Prefix } from '../../src/lib/skill-path';
@@ -58,14 +59,16 @@ async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessme
   for (const file of files) {
     const path = file.key.slice(prefix.length);
     if (file.size > LICENSE_TEXT_LIMIT) return unknownLicense(path);
-    const object = await r2.get(file.key);
+    const object = await readSkillObject(r2, file.key, 'upload', row.id);
     if (!object) return unknownLicense(path);
     notices.push(assessLicenseFile(await object.text(), path));
   }
   let markdown = row.readme;
   if (!markdown) {
     const listedSkillMd = listed.objects.find(file => file.key.slice(prefix.length).toLowerCase() === 'skill.md');
-    const object = await r2.get(listedSkillMd?.key ?? buildUploadSkillR2Key(row.slug, 'SKILL.md'), { range: { offset: 0, length: LICENSE_TEXT_LIMIT } });
+    const object = await readSkillObject(r2, listedSkillMd?.key ?? buildUploadSkillR2Key(row.slug, 'SKILL.md'), 'upload', row.id, {
+      range: { offset: 0, length: LICENSE_TEXT_LIMIT }
+    });
     markdown = object ? await object.text() : null;
   }
   if (!markdown && row.tier === 'archived' && row.updated_at && row.content_hash) {

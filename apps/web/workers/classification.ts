@@ -1,3 +1,4 @@
+import { readSkillObject } from '../src/lib/server/skill/r2-object';
 import { sanitizeSummary, parseLocalizedSummaries, SUMMARY_GENERATION_VERSION, type SummaryLocale } from '../src/lib/seo/summary';
 import { persistSkillLocalizations, recordLocalizationFailure } from '../src/lib/server/seo/localizations';
 /**
@@ -207,11 +208,6 @@ export async function loadSkillMdForClassification(
   skillMdPath: string,
   preloadedSkill: ClassificationSkillStorageLocation | null | undefined = undefined
 ): Promise<string | null> {
-  const directObject = await env.R2.get(skillMdPath);
-  if (directObject) {
-    return directObject.text();
-  }
-
   const skill = preloadedSkill !== undefined
     ? preloadedSkill
     : await env.DB.prepare(`
@@ -235,8 +231,13 @@ export async function loadSkillMdForClassification(
         : []
     );
 
-  for (const candidateKey of candidateKeys) {
-    const object = await env.R2.get(candidateKey);
+  // Queue messages can outlive a rename or source change. Only trust a
+  // suggested key that still belongs to the current D1 location.
+  const legacyRoot = skill.source_type === 'github' && !skill.skill_path && skill.repo_owner && skill.repo_name
+    && skillMdPath === `skills/github/${skill.repo_owner}/${skill.repo_name}/SKILL.md`;
+  const keys = candidateKeys.includes(skillMdPath) || legacyRoot ? new Set([skillMdPath, ...candidateKeys]) : candidateKeys;
+  for (const candidateKey of keys) {
+    const object = await readSkillObject(env.R2, candidateKey, skill.source_type, skillId);
     if (object) {
       return object.text();
     }
@@ -457,7 +458,7 @@ export async function ensureSkillSummary(
       }
       : await env.DB.prepare(`SELECT description,
           COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
-          FROM skills WHERE id = ? LIMIT 1`)
+          FROM skills WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL LIMIT 1`)
           .bind(params.skillId).first<{ description: string | null; sourceHash: string }>();
     if (!row || (params.sourceHash && params.sourceHash !== row.sourceHash)) return null;
 
@@ -491,7 +492,15 @@ export async function ensureSkillSummary(
     if (!summaries.en && !summaries['zh-CN'] && params.allowGeneration !== false) {
       const content = params.skillMdContent ?? (params.skillMdPath
         ? await loadSkillMdForClassification(env, params.skillId, params.skillMdPath, params.preloadedSkill) : null);
-      if (content) summaries = await generateFreeLocalizedSummaries(content, row.description, env);
+      if (content) {
+        // The batch may have waited on R2 or previous generations. Verify the exact public revision before sending text.
+        const current = await env.DB.prepare(`SELECT 1 FROM skills
+          WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
+            AND COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) = ? LIMIT 1`)
+          .bind(params.skillId, row.sourceHash).first();
+        if (!current) return null;
+        summaries = await generateFreeLocalizedSummaries(content, row.description, env);
+      }
     }
     if (!summaries.en && !summaries['zh-CN']) {
       if (params.allowGeneration !== false) await recordLocalizationFailure(env.DB, params.skillId, row.sourceHash);
@@ -534,10 +543,8 @@ interface SummaryBackfillCandidateRow extends ClassificationSkillStorageLocation
 }
 
 /**
- * Primary R2 key for the candidate's SKILL.md. Always truthy: a wrong key is
- * fine because `loadSkillMdForClassification` only consults the
- * location-derived candidate keys and the D1 readme fallback after the direct
- * key misses — but it never runs at all when given a falsy path.
+ * Always provide a hint so the loader can try the D1 readme fallback
+ * even if the skill has no usable R2 location.
  */
 function buildSummaryBackfillSkillMdPath(skill: ClassificationSkillStorageLocation): string {
   if (skill.source_type === 'upload') {
@@ -963,10 +970,10 @@ async function processMessage(
   env: ClassificationEnv,
   preloadedSkill: ClassificationSkillStorageLocation | null | undefined = undefined
 ): Promise<{ method: ClassificationMethod; affectedCategorySlugs: string[] } | null> {
-  const { skillId, skillSlug, repoOwner, repoName, skillMdPath, stars = 0, tags = [], frontmatterCategories, isReclassification } = message;
+  const { skillId, skillSlug, skillMdPath, stars = 0, tags = [], frontmatterCategories, isReclassification } = message;
   const knownSlug = skillSlug || preloadedSkill?.slug || null;
 
-  log.log(`Processing skill: ${skillId} (${repoOwner}/${repoName})${isReclassification ? ' [RECLASSIFICATION]' : ''}`, JSON.stringify(message));
+  log.log(`Processing skill: ${skillId}${isReclassification ? ' [RECLASSIFICATION]' : ''}`);
   if (tags.length > 0) {
     log.log(`Tags from frontmatter: ${tags.join(', ')}`);
   }
@@ -997,14 +1004,7 @@ async function processMessage(
 
   // Determine classification method based on hot-worthiness.
   const resolvedTier = normalizeSkillTier(message.tier) ?? normalizeSkillTier(preloadedSkill?.tier);
-  const method = determineClassificationMethod(stars, resolvedTier);
-  log.log(`Method for ${skillId}: ${method} (stars: ${stars}, tier: ${resolvedTier ?? 'unknown'}${isReclassification ? ', reclassification' : ''})`);
-
-  // Capture the source version before starting AI inference when summary extraction may run.
-  const generationSource = method === 'ai'
-    ? await env.DB.prepare('SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills WHERE id = ?')
-      .bind(skillId).first<{ sourceHash: string }>()
-    : null;
+  const requestedMethod = determineClassificationMethod(stars, resolvedTier);
   // Get SKILL.md content
   log.log(`Fetching SKILL.md from R2: ${skillMdPath}`);
   const skillMdContent = await loadSkillMdForClassification(env, skillId, skillMdPath, preloadedSkill);
@@ -1014,6 +1014,13 @@ async function processMessage(
   }
   log.log(`SKILL.md content length: ${skillMdContent.length} chars`);
 
+  // A queued or preloaded skill may have become private while waiting on R2.
+  const generationSource = requestedMethod === 'ai'
+    ? await env.DB.prepare(`SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills
+        WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL LIMIT 1`)
+      .bind(skillId).first<{ sourceHash: string }>()
+    : null;
+  const method = requestedMethod === 'ai' && !generationSource ? 'keyword' : requestedMethod;
   let result: ExtendedClassificationResult;
 
   if (method === 'ai') {

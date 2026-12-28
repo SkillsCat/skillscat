@@ -1,3 +1,4 @@
+import { readSkillObject } from '../src/lib/server/skill/r2-object';
 import { buildProcessedCandidateKey } from './shared/indexing-candidate';
 import { fetchRawGitHubText } from '../src/lib/server/github-client/raw-file';
 import { getRepositoryExclusion, reopenPublicRepository, markRepositoryUnavailable, confirmMissingIndexedRepository } from './shared/repository-removal';
@@ -71,6 +72,7 @@ import {
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
 } from '../src/lib/server/cache/keys';
 import { syncCategoryPublicStats } from '../src/lib/server/db/business/stats';
+import { markSearchDirty } from '../src/lib/server/ranking/search-precompute';
 import { markRecommendDirty } from '../src/lib/server/ranking/recommend-precompute';
 import { deleteSkillArtifactsAndInvalidateCaches } from '../src/lib/server/skill/delete';
 import { getSkillDetailCacheKeys } from '../src/lib/server/skill/detail';
@@ -78,8 +80,6 @@ import {
   compareCanonicalSkillCandidates,
   computeBundleHashes,
   computeSkillMdHashes,
-  convertPrivateSkillToPublicGithub,
-  findSkillsByExactHashGroup,
   storeSkillHashes,
   type CanonicalSkillCandidate,
 } from '../src/lib/server/skill/dedup';
@@ -118,7 +118,7 @@ import {
   getOrBuildRepositoryTreeIndex,
   type RepositoryTreeIndex,
 } from './shared/github-license';
-import { GITHUB_LICENSE_GRANT_SQL, isDiscoverableLicenseStatus, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
+import { GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, type LicenseAssessment } from '../src/lib/server/skill/license';
 import {
   assessSkillQuality,
   QUALITY_MAX_CONTENT_CHARS,
@@ -189,35 +189,13 @@ export function getUserSubmissionContext(message: IndexingMessage): UserSubmissi
 export async function recordPersistedUserSubmission(
   db: IndexingEnv['DB'],
   message: IndexingMessage,
-  skillId: string,
-  options: { allowPreviouslyCreatedSkill?: boolean } = {}
+  skillId: string
 ): Promise<void> {
   const submission = getUserSubmissionContext(message);
   if (!submission) return;
 
   // indexed_at stores skills.created_at (the time the skill was first
   // persisted), not the time this submission row was written.
-  if (options.allowPreviouslyCreatedSkill) {
-    // Private→public curation conversion reuses a skill row created before
-    // this submission, so the created_at guard would never match.
-    await db.prepare(`
-      INSERT OR IGNORE INTO skill_submissions (user_id, skill_id, submitted_at, indexed_at)
-      SELECT ?, s.id, ?, s.created_at
-      FROM skills s
-      WHERE s.id = ?
-        AND EXISTS (SELECT 1 FROM user WHERE id = ?)
-      LIMIT 1
-    `)
-      .bind(
-        submission.userId,
-        submission.submittedAt,
-        skillId,
-        submission.userId
-      )
-      .run();
-    return;
-  }
-
   await db.prepare(`
     INSERT OR IGNORE INTO skill_submissions (user_id, skill_id, submitted_at, indexed_at)
     SELECT ?, s.id, ?, s.created_at
@@ -1037,88 +1015,6 @@ export function resolveSkillMetadata(
   }
 
   return { name, description };
-}
-
-/**
- * Curation Conversion: Check if there's a private skill with an identical bundle
- * If found, convert it to public and return the existing skill ID
- * This prevents duplicate skills when curating content that users have already published privately
- */
-async function checkAndConvertPrivateSkill(
-  fullHash: string,
-  exactBundleFingerprint: string,
-  repo: GitHubRepo,
-  skillMetadata: ResolvedSkillMetadata,
-  persistenceMetadata: SkillPersistenceMetadata,
-  commitSha: string,
-  fileStructure: FileStructure,
-  skillPath: string | null,
-  env: IndexingEnv,
-  license: LicenseAssessment
-): Promise<{ converted: boolean; skillId?: string; slug?: string }> {
-  const [existingPrivate] = await findSkillsByExactHashGroup(env.DB, fullHash, exactBundleFingerprint, {
-    visibility: 'private',
-    sourceType: 'upload',
-    limit: 1,
-  });
-
-  if (!existingPrivate) {
-    return { converted: false };
-  }
-
-  const now = Date.now();
-
-  const converted = await convertPrivateSkillToPublicGithub(env.DB, {
-    skillId: existingPrivate.id,
-    githubOwnerId: repo.owner.id,
-    name: skillMetadata.name,
-    description: skillMetadata.description,
-    repoOwner: repo.owner.login,
-    repoName: repo.name,
-    skillPath,
-    githubUrl: repo.html_url,
-    stars: repo.stargazers_count,
-    forks: repo.forks_count,
-    contentHash: persistenceMetadata.contentHash,
-    commitSha,
-    fileStructure: JSON.stringify(fileStructure),
-    lastCommitAt: persistenceMetadata.lastCommitAt,
-    skillMdFirstCommitAt: persistenceMetadata.skillMdFirstCommitAt,
-    repoCreatedAt: persistenceMetadata.repoCreatedAt,
-    indexedAt: now, license,
-    updatedAt: persistenceMetadata.lastCommitAt ?? now,
-  });
-
-  if (!converted) return { converted: false };
-
-  log.log(`Converted private skill to public: ${existingPrivate.slug} (${existingPrivate.id})`);
-
-  // Send notification to the owner if there is one
-  if (existingPrivate.ownerId) {
-    const notificationId = generateId();
-    await env.DB.prepare(`
-      INSERT INTO notifications (id, user_id, type, title, message, metadata, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `)
-      .bind(
-        notificationId,
-        existingPrivate.ownerId,
-        'skill_curated',
-        'Your skill has been curated!',
-        `Your skill "${existingPrivate.slug}" has been converted to public as part of the SkillsCat curation process. Your skill is now discoverable by everyone in the registry.`,
-        JSON.stringify({ skillId: existingPrivate.id, skillSlug: existingPrivate.slug }),
-        now
-      )
-      .run();
-
-    log.log(`Sent curation notification to user ${existingPrivate.ownerId} for skill ${existingPrivate.slug}`);
-  }
-
-  return {
-    converted: true,
-    skillId: existingPrivate.id,
-    slug: existingPrivate.slug
-  };
 }
 
 // ============================================
@@ -2453,7 +2349,8 @@ async function fetchDirectoryFiles(
   publicReader?: PublicGitHubRepositoryReader,
   commitSha?: string,
   prefetchedSkillMd?: { path: string; content: string } | null,
-  treeIndex?: RepositoryTreeIndex
+  treeIndex?: RepositoryTreeIndex,
+  previousSkillId?: string
 ): Promise<{ files: DirectoryFile[]; textContents: Map<string, string> }> {
   const files: DirectoryFile[] = [];
   const textContents = new Map<string, string>();
@@ -2501,8 +2398,12 @@ async function fetchDirectoryFiles(
     // are not stored in Cache API. Reuse R2 before issuing a raw file request.
     if (isText && fileSha && previousSha === fileSha) {
       for (const candidateKey of buildGithubSkillR2Keys(owner, name, skillPath, relativePath)) {
-        const cachedObject = await env.R2.get(candidateKey);
+        const cachedObject = await readSkillObject(env.R2, candidateKey, 'github', previousSkillId);
         if (!cachedObject) continue;
+        if (cachedObject.customMetadata?.blobSha && cachedObject.customMetadata.blobSha !== fileSha) {
+          await cachedObject.body?.cancel().catch(() => {});
+          continue;
+        }
         textContents.set(relativePath, await cachedObject.text());
         reusedFromR2++;
         break;
@@ -3056,7 +2957,7 @@ async function updateSkill(
   const serializedFileStructure = JSON.stringify(fileStructure);
 
   const updateGuard = {
-    sql: `github_hidden_visibility IS NULL
+    sql: `source_type = 'github' AND github_hidden_visibility IS NULL
       AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
       AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})`,
     values: [repository, license.status, repository, commitSha],
@@ -3526,6 +3427,8 @@ async function processMessage(
       skillPath || null,
       env
     );
+    // OpenClaw uploads can occupy the same repository/path uniqueness key.
+    if (existingSkill?.sourceType === 'upload') return;
     const storedCommitSha = getStoredSourceCommitSha(existingSource) || existingSkill?.commitSha || null;
     const shouldFetchContent = forceReindex
       || !storedCommitSha
@@ -3719,7 +3622,8 @@ async function processMessage(
         publicReader,
         latestCommit.sha,
         prefetchedSkillMd,
-        repositoryTreeIndex
+        repositoryTreeIndex,
+        existingSkill?.id
       );
       directoryFiles = result.files;
       textContents = result.textContents;
@@ -4019,89 +3923,68 @@ async function processMessage(
       skillSlug = existingSkill.slug;
       log.log(`Updated canonical skill: ${skillId}`);
     } else {
-      const curationResult = isDiscoverableLicenseStatus(license.status) ? await checkAndConvertPrivateSkill(
-        fullHash,
-        exactBundleFingerprint,
-        repo,
-        skillMetadata,
-        persistenceMetadata,
-        latestCommit.sha,
-        fileStructure,
-        skillPath || null,
-        env, license
-      ) : { converted: false };
-
-      if (curationResult.converted && curationResult.skillId) {
-        skillId = curationResult.skillId;
-        skillSlug = curationResult.slug || null;
-        log.log(`Curation: Converted private skill to public canonical skill: ${skillSlug || skillId}`);
-        batchContext.pendingDiscoveryInvalidation = true;
-        // The converted skill predates this submission, so attribute it with
-        // the created_at guard relaxed.
-        await recordPersistedUserSubmission(env.DB, message, curationResult.skillId, {
-          allowPreviouslyCreatedSkill: true,
-        });
-      } else {
-        const authorId = await upsertAuthor(repo, env);
-        log.log(`Author upserted: ${authorId}`);
-        let createResult;
-        try {
-          createResult = await createSkill(
-            repo,
-            skillMetadata,
-            env,
-            persistenceMetadata,
-            latestCommit.sha,
-            fileStructure,
-            skillPath,
-            frontmatter, license
-          );
-        } catch (err) {
-          if (err instanceof Error && err.message === 'Repository excluded from indexing') {
-            const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
-            if (excluded) {
-              log.log(`Skipping excluded skill creation: ${canonicalRepoOwner}/${canonicalRepoName}`);
-              return;
-            }
+      // A matching GitHub bundle is a separate source. Never convert a private
+      // upload or reuse its grants, even when both have the same author.
+      const authorId = await upsertAuthor(repo, env);
+      log.log(`Author upserted: ${authorId}`);
+      let createResult;
+      try {
+        createResult = await createSkill(
+          repo,
+          skillMetadata,
+          env,
+          persistenceMetadata,
+          latestCommit.sha,
+          fileStructure,
+          skillPath,
+          frontmatter, license
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message === 'Repository excluded from indexing') {
+          const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+          if (excluded) {
+            log.log(`Skipping excluded skill creation: ${canonicalRepoOwner}/${canonicalRepoName}`);
+            return;
           }
-          throw err;
         }
-        skillId = createResult.id;
-        skillSlug = createResult.slug;
-
-        if (createResult.existingSnapshot) {
-          resolvedExistingTier = createResult.existingSnapshot.tier ?? null;
-          const createMergedPersistenceMetadata = mergeSkillPersistenceMetadata(
-            createResult.existingSnapshot,
-            persistenceMetadata
-          );
-          const updatedId = await updateSkill(
-            createResult.id,
-            skillMetadata,
-            createMergedPersistenceMetadata,
-            latestCommit.sha,
-            fileStructure,
-            env, license, repoKey
-          );
-          if (!updatedId) {
-            const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
-            if (excluded) {
-              log.log(`Skipping excluded raced skill update: ${canonicalRepoOwner}/${canonicalRepoName}`);
-              return;
-            }
-            throw new Error(`Deferred raced skill update for ${canonicalRepoOwner}/${canonicalRepoName} after concurrent license or visibility change`);
-          }
-          skillId = updatedId;
-          skillSlug = createResult.existingSnapshot.slug;
-        } else {
-          isBrandNewSkillRow = true;
-          const source = message.discoverySource ?? 'user-submit';
-          batchContext.newSkillsBySource.set(source, (batchContext.newSkillsBySource.get(source) ?? 0) + 1);
-          batchContext.pendingDiscoveryInvalidation = true;
-        }
-
-        log.log(`Created canonical skill: ${skillId}`);
+        throw err;
       }
+      skillId = createResult.id;
+      skillSlug = createResult.slug;
+
+      if (createResult.existingSnapshot) {
+        if (createResult.existingSnapshot.sourceType === 'upload') return;
+        resolvedExistingTier = createResult.existingSnapshot.tier ?? null;
+        const createMergedPersistenceMetadata = mergeSkillPersistenceMetadata(
+          createResult.existingSnapshot,
+          persistenceMetadata
+        );
+        const updatedId = await updateSkill(
+          createResult.id,
+          skillMetadata,
+          createMergedPersistenceMetadata,
+          latestCommit.sha,
+          fileStructure,
+          env, license, repoKey
+        );
+        if (!updatedId) {
+          const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
+          if (excluded) {
+            log.log(`Skipping excluded raced skill update: ${canonicalRepoOwner}/${canonicalRepoName}`);
+            return;
+          }
+          throw new Error(`Deferred raced skill update for ${canonicalRepoOwner}/${canonicalRepoName} after concurrent license or visibility change`);
+        }
+        skillId = updatedId;
+        skillSlug = createResult.existingSnapshot.slug;
+      } else {
+        isBrandNewSkillRow = true;
+        const source = message.discoverySource ?? 'user-submit';
+        batchContext.newSkillsBySource.set(source, (batchContext.newSkillsBySource.get(source) ?? 0) + 1);
+        batchContext.pendingDiscoveryInvalidation = true;
+      }
+
+      log.log(`Created canonical skill: ${skillId}`);
     }
 
     if (!skillId) {
@@ -4298,6 +4181,9 @@ async function processMessage(
 
     // Step 10: Only enqueue to classification worker when AI inference is required
     if (!deterministicClassification) {
+      // Make text discoverable even if AI classification is delayed or unavailable.
+      // Saving categories will mark the document again if it has since been indexed.
+      await markSearchDirty(env.DB, skillId);
       const normalizedExistingTier = normalizeSkillTier(resolvedExistingTier);
       const classificationMessage: ClassificationMessage & {
         tags?: string[];

@@ -1,3 +1,5 @@
+import type { FileNode } from '../../../src/lib/types';
+import { readSkillObject } from '../../../src/lib/server/skill/r2-object';
 import type { D1Database } from '@cloudflare/workers-types';
 import {
   buildGithubSkillR2Keys,
@@ -59,6 +61,7 @@ export interface SecurityFileRecord {
 
 interface FileStructurePayload {
   files?: DirectoryFile[];
+  fileTree?: FileNode[];
 }
 
 export interface LoadedSecuritySkillState {
@@ -75,7 +78,18 @@ export function parseDirectoryFiles(fileStructure: string | null): DirectoryFile
   if (!fileStructure) return [];
   try {
     const parsed = JSON.parse(fileStructure) as FileStructurePayload;
-    return Array.isArray(parsed.files) ? parsed.files : [];
+    if (Array.isArray(parsed.files) && parsed.files.length) return parsed.files;
+    const pending = Array.isArray(parsed.fileTree) ? [...parsed.fileTree] : [];
+    const files: DirectoryFile[] = [];
+    while (pending.length) {
+      const item = pending.pop()!;
+      if (item.type === 'file' && item.path) {
+        files.push({ path: item.path, size: item.size ?? 0, type: 'text', sha: '' });
+      } else if (Array.isArray(item.children)) {
+        pending.push(...item.children);
+      }
+    }
+    return files.reverse();
   } catch {
     return [];
   }
@@ -275,7 +289,7 @@ export async function loadSkillTextFilesFromR2(
     const chunkLoaded = await Promise.all(chunk.map(async (file): Promise<SecurityFileRecord | null> => {
       let object: R2ObjectBody | null = null;
       for (const key of getSkillR2Keys(skill, file.path)) {
-        object = await env.R2.get(key);
+        object = await readSkillObject(env.R2, key, skill.source_type, skill.id);
         if (object) break;
       }
       if (!object) return null;
@@ -293,7 +307,7 @@ export async function loadSkillTextFilesFromR2(
   }
 
   if (loaded.length === 0 && skill.source_type === 'upload') {
-    const object = await env.R2.get(buildUploadSkillR2Key(skill.slug, 'SKILL.md'));
+    const object = await readSkillObject(env.R2, buildUploadSkillR2Key(skill.slug, 'SKILL.md'), 'upload', skill.id);
     if (object) {
       const content = await object.text();
       loaded.push({

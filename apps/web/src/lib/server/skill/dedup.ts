@@ -1,6 +1,3 @@
-import { GITHUB_INDEX_VISIBILITY_SQL, githubVisibilityBindings } from './github-index-policy';
-import { GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, type LicenseAssessment } from './license';
-import { CURRENT_REPO_METRICS_CTE } from './repo-metrics';
 export interface SkillMdHashes {
   fullHash: string;
   normalizedHash: string;
@@ -32,28 +29,6 @@ export interface CanonicalSkillCandidate {
   repoCreatedAt: number | null;
   createdAt: number;
   indexedAt: number | null;
-}
-
-export interface PrivateSkillGithubConversionInput {
-  githubOwnerId: number;
-  license?: LicenseAssessment;
-  skillId: string;
-  name: string;
-  description: string | null;
-  repoOwner: string;
-  repoName: string;
-  skillPath: string | null;
-  githubUrl: string;
-  stars: number;
-  forks: number;
-  contentHash: string;
-  commitSha: string | null;
-  fileStructure: string | null;
-  lastCommitAt: number | null;
-  skillMdFirstCommitAt: number | null;
-  repoCreatedAt: number | null;
-  indexedAt: number;
-  updatedAt?: number;
 }
 
 export interface HashGroupSkillMatch extends CanonicalSkillCandidate {
@@ -222,81 +197,6 @@ export async function storeSkillHashes(
   if (statements.length > 0) {
     await db.batch(statements);
   }
-}
-
-export async function convertPrivateSkillToPublicGithub(
-  db: D1Database,
-  input: PrivateSkillGithubConversionInput
-): Promise<boolean> {
-  const normalizedSkillPath = input.skillPath || '';
-  const updatedAt = input.updatedAt ?? input.indexedAt;
-  const normalizedDescription = input.description ?? null;
-  const normalizedCommitSha = input.commitSha ?? null;
-  const normalizedFileStructure = input.fileStructure ?? null;
-
-  const result = await db.prepare(`
-    WITH ${CURRENT_REPO_METRICS_CTE}
-    UPDATE skills
-    SET
-      name = ?,
-      description = ?,
-      first_published_at = COALESCE(first_published_at, ?),
-      visibility = 'public',
-      source_type = 'github', github_owner_id = ?,
-      license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = ?,
-      license_checked_head = ?, license_checked_commit = ?,
-      repo_owner = ?,
-      repo_name = ?,
-      skill_path = ?,
-      github_url = ?,
-      stars = COALESCE((SELECT stars FROM repo_metrics), ?),
-      forks = COALESCE((SELECT forks FROM repo_metrics), ?),
-      content_hash = ?,
-      commit_sha = ?,
-      file_structure = ?,
-      readme = NULL,
-      last_commit_at = ?,
-      skill_md_first_commit_at = ?,
-      repo_created_at = ?,
-      indexed_at = ?,
-      updated_at = ?
-    WHERE id = ? AND source_type = 'upload' AND visibility = 'private'
-      AND ((org_id IS NULL AND owner_id IN (SELECT user_id FROM account WHERE provider_id = 'github' AND account_id = ?))
-        OR org_id IN (SELECT id FROM organizations WHERE github_org_id = ? AND verified_at IS NOT NULL))
-      AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
-      AND ${GITHUB_INDEX_VISIBILITY_SQL} = 'public'
-      AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})
-  `)
-    .bind(
-      input.repoOwner, input.repoName,
-      input.name,
-      normalizedDescription,
-      input.indexedAt, input.githubOwnerId,
-      input.license?.status ?? 'pending', input.license?.label ?? null, input.license?.source ?? null,
-      input.license ? input.indexedAt : null, input.license ? nextLicenseCheck(input.license, 'github', input.indexedAt) : 0,
-      input.license ? normalizedCommitSha : null, input.license ? normalizedCommitSha : null,
-      input.repoOwner,
-      input.repoName,
-      normalizedSkillPath,
-      input.githubUrl,
-      input.stars,
-      input.forks,
-      input.contentHash,
-      normalizedCommitSha,
-      normalizedFileStructure,
-      input.lastCommitAt,
-      input.skillMdFirstCommitAt,
-      input.repoCreatedAt,
-      input.indexedAt,
-      updatedAt,
-      input.skillId, String(input.githubOwnerId), input.githubOwnerId,
-      `${input.repoOwner}/${input.repoName}`.toLowerCase(),
-      ...githubVisibilityBindings(input.githubOwnerId, input.repoOwner, input.repoName, normalizedSkillPath),
-      input.license?.status ?? 'pending',
-      (input.repoOwner + '/' + input.repoName).toLowerCase(), normalizedCommitSha,
-    )
-    .run();
-  return result.meta.changes > 0;
 }
 
 async function upsertSkillHash(

@@ -1,0 +1,125 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
+import classification, { ensureSkillSummary } from '../workers/classification';
+import security from '../workers/security-analysis';
+import virusTotal, { loadPendingSkills, tryClaimVirusTotalWork } from '../workers/virustotal';
+
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+function setup(visibility: 'private' | 'unlisted' | 'public', hideDuringRead = false) {
+  const { sqlite, db } = createMigratedDb();
+  const { kv } = createMemoryKv();
+  const content = 'Notes for reviewing a project.';
+  sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,visibility,content_hash,readme,file_structure,tier)
+    VALUES('one','One','team/one','upload',?,'rev1',?,?,'hot')`)
+    .run(visibility, content, JSON.stringify({ files: [{ path: 'SKILL.md', size: content.length, type: 'text' }] }));
+  const request = vi.fn(async () => { throw new Error('External requests are disabled in this test'); });
+  vi.stubGlobal('fetch', request);
+  const get = vi.fn(async () => {
+    if (hideDuringRead) sqlite.exec("UPDATE skills SET visibility='private' WHERE id='one'");
+    return { text: async () => content, arrayBuffer: async () => new TextEncoder().encode(content).buffer };
+  });
+  const message = {
+    id: 'fixture', ack: vi.fn(), retry: vi.fn(),
+    body: { skillId: 'one', skillSlug: 'team/one', requestedTier: 'premium', trigger: 'trending_head',
+      skillMdPath: 'team/one/SKILL.md', stars: 10000, tier: 'hot', tags: [], isReclassification: true },
+  };
+  const env = {
+    DB: db, R2: { get }, KV: kv, OPENROUTER_API_KEY: 'fixture', TYPESAFE_API_KEY: 'fixture',
+    AI_MODEL: 'openrouter/free', SECURITY_DECISION_MODEL: 'fixture', INDEXNOW_ENABLED: '0',
+  };
+  return { sqlite, db, request, get, message, batch: { messages: [message] } as never, env: env as never };
+}
+
+describe('non-public content stays local in background workers', () => {
+  it.each(['private', 'unlisted', 'public'] as const)('keeps the heuristic scan when a %s item is non-public by the end of the read', async (visibility) => {
+    const { sqlite, get, request, env, batch, message } = setup(visibility, visibility === 'public');
+    try {
+      await security.queue(batch, env, {} as never);
+      expect(get).toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(message.retry).not.toHaveBeenCalled();
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare('SELECT provider, status, rounds FROM skill_security_scans WHERE skill_id = ?').get('one'))
+        .toMatchObject({ provider: 'heuristic', status: 'completed', rounds: 0 });
+      expect(sqlite.prepare('SELECT vt_eligibility, dirty FROM skill_security_state WHERE skill_id = ?').get('one'))
+        .toMatchObject({ vt_eligibility: 'skipped_visibility', dirty: 0 });
+    } finally { sqlite.close(); }
+  });
+
+  it.each(['private', 'unlisted', 'public'] as const)('keeps keyword classification active without sending %s content after a visibility change', async (visibility) => {
+    const { sqlite, request, get, env, batch, message } = setup(visibility, visibility === 'public');
+    try {
+      await classification.queue(batch, env, {} as never);
+      expect(get).toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(message.retry).not.toHaveBeenCalled();
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBe('keyword');
+      expect(sqlite.prepare("SELECT skill_id FROM skill_search_state WHERE skill_id='one'").get()).toBeUndefined();
+    } finally { sqlite.close(); }
+  });
+
+  it('rechecks a preloaded summary candidate after reading the file and before sending it', async () => {
+    const { sqlite, env, get, request } = setup('public', true);
+    try {
+      const result = await ensureSkillSummary(env, {
+        skillId: 'one', skillMdPath: 'team/one/SKILL.md', preloadedSummaryState: {
+          sourceHash: 'rev1', description: 'Writing', localizations: [],
+        },
+      });
+      expect(get).toHaveBeenCalled();
+      expect(result).toBeNull();
+      expect(request).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
+  it('retires stale VirusTotal candidates when upstream content has been hidden', async () => {
+    const { sqlite, db } = setup('public');
+    try {
+      sqlite.exec(`UPDATE skills SET github_hidden_visibility='public' WHERE id='one';
+        INSERT INTO skill_security_state(skill_id,vt_eligibility,vt_status)
+        VALUES('one','eligible','pending_lookup')`);
+      expect(await tryClaimVirusTotalWork(db, { skillId: 'one', status: 'pending_lookup' })).toBe(false);
+      expect(await loadPendingSkills(db, Date.now())).toEqual([]);
+      expect(sqlite.prepare("SELECT vt_eligibility FROM skill_security_state WHERE skill_id='one'").get())
+        .toMatchObject({ vt_eligibility: 'skipped_visibility' });
+    } finally { sqlite.close(); }
+  });
+
+  it.each([
+    { stage: 'read', expected: [] },
+    { stage: 'lookup', expected: ['GET'] },
+    { stage: 'revision change', expected: ['GET'] },
+    { stage: 'unchanged public skill', expected: ['GET', 'POST'] },
+  ])('limits VirusTotal requests to current public content ($stage)', async ({ stage, expected }) => {
+    const { sqlite, env, get } = setup('public', stage === 'read');
+    try {
+      sqlite.exec(`INSERT INTO skill_security_state(skill_id,vt_eligibility,vt_status)
+        VALUES('one','eligible','pending_lookup')`);
+      const request = vi.fn(async (_url: string, options?: RequestInit) => {
+        if (options?.method === 'POST') return Response.json({ data: { id: 'scan' } });
+        if (stage === 'lookup') sqlite.exec("UPDATE skills SET visibility='private' WHERE id='one'");
+        if (stage === 'revision change') sqlite.exec("UPDATE skills SET updated_at=updated_at+1 WHERE id='one'");
+        return new Response(null, { status: 404 });
+      });
+      vi.stubGlobal('fetch', request);
+      await virusTotal.scheduled({} as never, { ...env, VIRUSTOTAL_API_KEY: 'fixture' } as never, {} as never);
+      expect(get).toHaveBeenCalled();
+      expect(request.mock.calls.map(([, options]) => options?.method || 'GET'))
+        .toEqual(expected);
+    } finally { sqlite.close(); }
+  });
+
+  it('does not claim stale VirusTotal work after the skill is hidden', async () => {
+    const { sqlite, db } = setup('private');
+    try {
+      sqlite.exec(`INSERT INTO skill_security_state(skill_id,vt_eligibility,vt_status)
+        VALUES('one','eligible','pending_upload')`);
+      const params = { skillId: 'one', status: 'pending_upload' };
+      expect(await tryClaimVirusTotalWork(db, params)).toBe(false);
+      sqlite.exec("UPDATE skills SET visibility='public' WHERE id='one'");
+      expect(await tryClaimVirusTotalWork(db, params)).toBe(true);
+    } finally { sqlite.close(); }
+  });
+});

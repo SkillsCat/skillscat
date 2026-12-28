@@ -1,3 +1,4 @@
+import { readSkillObject } from '../../../src/lib/server/skill/r2-object';
 import { fetchRawGitHubBytes } from '../../../src/lib/server/github-client/raw-file';
 import { crc32 } from '../../../src/lib/zip/crc32';
 import type { BaseEnv } from '../types';
@@ -24,7 +25,7 @@ export async function buildSkillBundleFiles(
     if (file.type === 'text') {
       let object: R2ObjectBody | null = null;
       for (const key of getSkillR2Keys(skill, file.path)) {
-        object = await env.R2.get(key);
+        object = await readSkillObject(env.R2, key, skill.source_type, skill.id);
         if (object) break;
       }
       if (object) {

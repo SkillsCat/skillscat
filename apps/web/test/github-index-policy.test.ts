@@ -10,7 +10,6 @@ import { GET as download } from '../src/routes/api/skills/[slug]/download/+serve
 import { PUT as changeVisibility } from '../src/routes/api/skills/[id]/visibility/+server';
 import { loadUserSkillsPage } from '../src/lib/server/user-skill-list';
 import { createSkill } from '../workers/indexing';
-import { convertPrivateSkillToPublicGithub } from '../src/lib/server/skill/dedup';
 import { reconcileRepositoryVisibility, removeUnavailableSkills } from '../workers/shared/trending/repo-visibility';
 import { checkPublicRepository } from '../workers/shared/github-availability';
 import { confirmMissingIndexedRepository, getRepositoryExclusion, markRepositoryUnavailable, reopenPublicRepository } from '../workers/shared/repository-removal';
@@ -128,12 +127,10 @@ describe('GitHub account control of automatically indexed skills', () => {
       await setVisibility(db, 'alice', 'legacy-org', 'private');
 
       sqlite.exec("INSERT INTO skills(id,name,slug,source_type,visibility,owner_id) VALUES ('uploaded','U','alice/u','upload','private','alice')");
-      const conversion = { skillId:'uploaded', githubOwnerId:42, name:'U', description:null, repoOwner:'Alice', repoName:'Kit',
-        skillPath:'copy', githubUrl:'https://github.com/Alice/Kit', stars:0, forks:0, contentHash:'h', commitSha:sha, fileStructure:null,
-        lastCommitAt:null, skillMdFirstCommitAt:null, repoCreatedAt, indexedAt:Date.now() };
       await githubManagementActions.indexDefault(formEvent(db, 'alice', { visibility: 'private' }));
-      expect(await convertPrivateSkillToPublicGithub(db, conversion)).toBe(false);
-      expect(await convertPrivateSkillToPublicGithub(db, { ...conversion, githubOwnerId:65, repoOwner:'Member' })).toBe(false);
+      const independent = await index(db, 'copy');
+      expect(independent.id).not.toBe('uploaded');
+      expect(sqlite.prepare('SELECT visibility FROM skills WHERE id=?').get(independent.id)).toEqual({ visibility: 'private' });
       expect(sqlite.prepare("SELECT source_type,visibility FROM skills WHERE id='uploaded'").get()).toEqual({source_type:'upload',visibility:'private'});
     } finally { sqlite.close(); }
   });

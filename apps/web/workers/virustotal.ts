@@ -378,7 +378,7 @@ export async function loadPendingSkills(
   const candidateIds = JSON.stringify(window.map((row) => row.skill_id));
   const publicSkills = await db.prepare(`
     SELECT id, stars FROM skills INDEXED BY skills_visibility_id_idx
-    WHERE visibility = 'public' AND id IN (SELECT value FROM json_each(?))
+    WHERE visibility = 'public' AND github_hidden_visibility IS NULL AND id IN (SELECT value FROM json_each(?))
   `).bind(candidateIds).all<{ id: string; stars: number | null }>();
   const stars = new Map(publicSkills.results.map((row) => [row.id, row.stars ?? -Infinity]));
   const hiddenIds = window.filter((row) => !stars.has(row.skill_id)).map((row) => row.skill_id);
@@ -392,7 +392,7 @@ export async function loadPendingSkills(
       WHERE skill_id IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (
           SELECT 1 FROM skills INDEXED BY skills_visibility_id_idx
-          WHERE visibility = 'public' AND id = skill_security_state.skill_id
+          WHERE visibility = 'public' AND github_hidden_visibility IS NULL AND id = skill_security_state.skill_id
         )
     `).bind(now, JSON.stringify(hiddenIds)).run();
   }
@@ -433,7 +433,7 @@ export async function loadPendingSkills(
     CROSS JOIN skill_security_state ss ON ss.skill_id = s.id
     WHERE ss.vt_eligibility = 'eligible'
       AND ss.vt_status IN ('pending_lookup', 'pending_upload', 'pending_analysis_poll')
-      AND s.visibility = 'public'
+      AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
       AND s.id IN (SELECT value FROM json_each(?))
       AND (ss.vt_next_attempt_at IS NULL OR ss.vt_next_attempt_at <= ?)
   `)
@@ -461,6 +461,10 @@ export async function tryClaimVirusTotalWork(
         updated_at = ?
     WHERE skill_id = ?
       AND vt_eligibility = 'eligible'
+      AND EXISTS (
+        SELECT 1 FROM skills WHERE id = skill_security_state.skill_id
+          AND visibility = 'public' AND github_hidden_visibility IS NULL
+      )
       AND vt_status = ?
       AND (vt_next_attempt_at IS NULL OR vt_next_attempt_at <= ?)
   `)
@@ -539,6 +543,17 @@ function extractAnalysisStatus(payload: unknown): { status: string | null; sha25
     status: data.data?.attributes?.status || null,
     sha256: data.data?.meta?.file_info?.sha256 || data.meta?.file_info?.sha256 || null,
   };
+}
+
+// A lease only prevents duplicate work. Reading R2 or waiting on a previous
+// request can outlive the public revision that was selected for scanning.
+async function isCurrentVirusTotalCandidate(db: D1Database, row: PendingVirusTotalRow): Promise<boolean> {
+  const current = await db.prepare(`
+    SELECT 1 FROM skills s JOIN skill_security_state ss ON ss.skill_id = s.id
+    WHERE s.id = ? AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+      AND s.updated_at = ? AND ss.vt_eligibility = 'eligible' AND ss.vt_status = ? LIMIT 1
+  `).bind(row.skill_id, row.updated_at, row.vt_status).first();
+  return Boolean(current);
 }
 
 async function processPendingSkill(
@@ -665,6 +680,7 @@ async function processPendingSkill(
     return;
   }
 
+  if (!await isCurrentVirusTotalCandidate(env.DB, row)) return;
   if (!await tryConsumeBudget(env, 1)) {
     return;
   }
@@ -737,6 +753,7 @@ async function processPendingSkill(
     bundleSize = bundleBytes.byteLength;
   }
 
+  if (!await isCurrentVirusTotalCandidate(env.DB, row)) return;
   if (!await tryConsumeBudget(env, 1)) {
     await updateVirusTotalState(env.DB, {
       skillId: row.skill_id,

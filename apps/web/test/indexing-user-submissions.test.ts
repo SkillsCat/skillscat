@@ -270,7 +270,7 @@ describe('indexing user submission attribution', () => {
     }]);
   });
 
-  it('records curation-converted private skills created before the submission', async () => {
+  it('does not credit an existing skill created before the submission', async () => {
     const sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`
       PRAGMA foreign_keys = ON;
@@ -293,33 +293,15 @@ describe('indexing user submission attribution', () => {
       );
       INSERT INTO user (id) VALUES ('user-1');
       INSERT INTO skills (id, repo_owner, repo_name, skill_path, created_at) VALUES
-        ('skill-converted', 'owner', 'repo', '', 900);
+        ('skill-existing', 'owner', 'repo', '', 900);
     `);
 
     const db = new SqliteD1Database(sqlite);
     const message = createMessage();
 
-    // The default guard refuses skills that predate the submission...
-    await recordPersistedUserSubmission(db as never, message, 'skill-converted');
+    await recordPersistedUserSubmission(db as never, message, 'skill-existing');
     expect(sqlite.prepare(`SELECT COUNT(*) AS count FROM skill_submissions`).get())
       .toEqual({ count: 0 });
-
-    // ...while the conversion path relaxes it exactly once, idempotently.
-    await recordPersistedUserSubmission(db as never, message, 'skill-converted', {
-      allowPreviouslyCreatedSkill: true,
-    });
-    await recordPersistedUserSubmission(db as never, message, 'skill-converted', {
-      allowPreviouslyCreatedSkill: true,
-    });
-
-    expect(sqlite.prepare(`
-      SELECT user_id, skill_id, submitted_at, indexed_at
-      FROM skill_submissions
-    `).all()).toEqual([{
-      user_id: 'user-1',
-      skill_id: 'skill-converted',
-      submitted_at: 1_000,
-      indexed_at: 900,
-    }]);
+    sqlite.close();
   });
 });

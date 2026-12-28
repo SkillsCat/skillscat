@@ -1,3 +1,4 @@
+import { createSkill } from '../workers/indexing';
 import { createMigratedDb } from './helpers/migrated-db';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
@@ -9,7 +10,6 @@ import {
   computeExactBundleFingerprint,
   computeSkillMdHashes,
   computeStandaloneSkillBundleHashes,
-  convertPrivateSkillToPublicGithub,
   findSkillsByExactHashGroup,
   findSkillsByHashGroup,
   storeSkillHashes,
@@ -356,7 +356,7 @@ describe('skill dedup helpers', () => {
     expect(canonical?.id).toBe('original');
   });
 
-  it('converts a private upload into a GitHub-backed public skill during curation', async () => {
+  it('preserves private uploads, their grants and their slugs when the same owner publishes an identical GitHub skill', async () => {
     const { sqlite, db } = createMigratedDb();
     sqlite.exec(`INSERT INTO user(id,name,email,email_verified,created_at,updated_at) VALUES ('user_1','Alice','alice@example.test',1,0,0);
       INSERT INTO account(id,user_id,provider_id,account_id,created_at,updated_at) VALUES ('a','user_1','github','42',0,0)`);
@@ -379,53 +379,26 @@ describe('skill dedup helpers', () => {
     // The indexer fetched 42 stars before a newer repository refresh completed.
     sqlite.exec(`INSERT INTO skills(id, name, slug, source_type, visibility, repo_owner, repo_name, skill_path, stars, forks, created_at, indexed_at)
       VALUES ('sibling', 'sibling', 'upstream/sibling', 'github', 'public', 'UPSTREAM', 'TOOLBOX', 'sibling', 38, 5, 1710000000000, 1710000000000)`);
-    await convertPrivateSkillToPublicGithub(db, {
-      skillId: 'private-upload', githubOwnerId: 42, commitSha: null, fileStructure: null,
-      name: 'Original Skill',
-      description: 'Synced from GitHub',
-      repoOwner: 'upstream',
-      repoName: 'toolbox',
-      skillPath: '.claude',
-      githubUrl: 'https://github.com/upstream/toolbox',
-      stars: 42,
-      forks: 7,
-      contentHash: 'content-hash',
-      lastCommitAt: 1711000000000,
-      skillMdFirstCommitAt: 1710500000000,
-      repoCreatedAt: 1710000000000,
-      indexedAt: 1712000000000,
-      updatedAt: 1712000000000,
-    });
-
-    expect(sqlite.prepare(`
-      SELECT
-        name,
-        description,
-        repo_owner,
-        repo_name,
-        skill_path,
-        github_url,
-        source_type,
-      visibility,
-      stars,
-      forks,
-      content_hash,
-      readme
-      FROM skills
-      WHERE id = 'private-upload'
-    `).get()).toEqual({
-      name: 'Original Skill',
-      description: 'Synced from GitHub',
-      repo_owner: 'upstream',
-      repo_name: 'toolbox',
-      skill_path: '.claude',
-      github_url: 'https://github.com/upstream/toolbox',
-      source_type: 'github',
-      visibility: 'public',
-      stars: 38,
-      forks: 5,
-      content_hash: 'content-hash',
-      readme: null,
-    });
+    try {
+      sqlite.exec(`UPDATE skills SET content_hash = 'content-hash', slug='upstream/toolbox' WHERE id='private-upload';
+        INSERT INTO skill_permissions (id, skill_id, grantee_type, grantee_id, granted_by)
+        VALUES ('grant', 'private-upload', 'user', 'reader', 'user_1')`);
+      const repository = {
+        id: 19, owner: { id: 42, login: 'upstream', type: 'User' }, name: 'toolbox', html_url: 'https://github.com/upstream/toolbox',
+        stargazers_count: 42, forks_count: 7,
+      } as Parameters<typeof createSkill>[0];
+      const created = await createSkill(repository, { name: 'Original Skill', description: 'Synced from GitHub' },
+        { DB: db } as Parameters<typeof createSkill>[2], {
+          contentHash: 'content-hash', lastCommitAt: 1711000000000,
+          skillMdFirstCommitAt: 1710500000000, repoCreatedAt: 1710000000000,
+        }, 'head', { files: [], fileTree: [], commitSha: 'head', indexedAt: new Date().toISOString() });
+      expect(created.id).not.toBe('private-upload');
+      expect(created.slug).not.toBe('upstream/toolbox');
+      expect(sqlite.prepare("SELECT visibility,source_type,readme,slug FROM skills WHERE id='private-upload'").get())
+        .toEqual({ visibility: 'private', source_type: 'upload', readme: '# Agent', slug: 'upstream/toolbox' });
+      expect(sqlite.prepare("SELECT skill_id FROM skill_permissions WHERE id='grant'").get()).toEqual({ skill_id: 'private-upload' });
+      expect(sqlite.prepare('SELECT visibility,source_type,stars,forks,owner_id FROM skills WHERE id=?').get(created.id))
+        .toEqual({ visibility: 'public', source_type: 'github', stars: 38, forks: 5, owner_id: 'user_1' });
+    } finally { sqlite.close(); }
   });
 });
