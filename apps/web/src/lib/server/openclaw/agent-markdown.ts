@@ -80,7 +80,7 @@ export function buildOpenClawSkillMarkdown(skill: SkillDetail): string {
   const folderName = buildFolderName(skill.name);
   const repoLabel = skill.repoOwner && skill.repoName ? `${skill.repoOwner}/${skill.repoName}` : 'not linked';
   const visibilityNote = skill.visibility === 'private'
-    ? '- private skill: run `npx skillscat login` first, then install with the command below'
+    ? '- private skill: run `npx skillscat login` first, then install with the command below. If --private is unsupported, stop and ask the user to download the ZIP from the skill page. Never remove --private.'
     : skill.visibility === 'unlisted'
       ? '- unlisted skill: keep the exact URL and slug; avoid assuming it is discoverable from public search'
       : '- public skill: anonymous reads are allowed, but `/api/skills/<slug>/files` remains the canonical install source';

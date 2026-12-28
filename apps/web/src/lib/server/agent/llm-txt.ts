@@ -183,6 +183,7 @@ If terminal access is available, prefer the SkillsCat CLI over manual file write
 - target OpenClaw only when needed with: npx skillscat add <slug> --agent openclaw
 - discover candidate slugs with: npx skillscat search "<query>" or npx skillscat info <owner>/<repo>
 - for private skills, run npx skillscat login and then npx skillscat add <slug> --private
+- private installation and interactive search require CLI 0.3.0 or later. If --private is unsupported, stop and use Download ZIP on the skill page. Never omit the flag to retry.
 - if the private skill is unavailable, stop and check access before retrying. Do not fall back to a repository.
 - after install: start a new OpenClaw session so newly installed skills are discovered
 

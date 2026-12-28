@@ -6,6 +6,11 @@ Install a published skill using its exact slug:
 npx skillscat add <slug>
 ```
 
+Check the CLI version with `npx skillscat --version`. The guided menu,
+interactive search, JSON lists, and private install flag below require 0.3.0
+or later. On older versions, open a private skill on the website and choose
+**Download ZIP**. Keep `--private` in any command for a private skill.
+
 Run `npx skillscat` on its own in an interactive terminal for a guided menu.
 Use the arrow keys and Enter to preview a skill, go back to results or move
 between pages. Choosing an entry opens a preview. Installation has a separate

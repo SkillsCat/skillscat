@@ -169,6 +169,7 @@ npx skillscat info owner/repo</code></pre>
       <li>For multi-skill repositories, inspect with <code>info</code> first and then install by the exact published slug.</li>
     </ul>
 
+    <p>Interactive search, JSON lists and private installs with <code>--private</code> require CLI 0.3.0 or later. Check with <code>npx skillscat --version</code>. On older versions, open the private skill page and choose Download ZIP. Keep <code>--private</code> in the command.</p>
     <p>Use <code>-i</code> to browse results interactively. For scripts, <code>search --json</code> and <code>list --json</code> each print one JSON document. Search pages start at 1 with up to 50 results per page.</p>
     <pre><code>npx skillscat search "code review" -i
 npx skillscat search "code review" --page 2 --limit 10 --json

@@ -46,6 +46,7 @@ npx skillscat info owner/repo</code></pre>
     <li>多技能仓库也应先检查，再按目标技能的精确发布 slug 安装。</li>
   </ul>
 
+  <p>交互搜索、JSON 列表和带 <code>--private</code> 的私有安装需要 CLI 0.3.0 或更高版本。运行 <code>npx skillscat --version</code> 检查版本。旧版用户可以在私有技能详情页选择「下载 ZIP」。请勿删除 <code>--private</code> 重试。</p>
   <p>加上 <code>-i</code> 可交互浏览。脚本可用 <code>search --json</code> 或 <code>list --json</code> 获取一份 JSON。搜索页码从 1 开始，每页最多 50 条。</p>
   <pre><code>npx skillscat search "code review" -i
 npx skillscat search "code review" --page 2 --limit 10 --json

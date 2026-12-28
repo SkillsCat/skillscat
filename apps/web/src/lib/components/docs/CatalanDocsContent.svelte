@@ -43,6 +43,7 @@ npx skillscat info owner/repo
 npx skillscat add owner/repo --list</code></pre>
   <p>Substitueix <code>owner/repo</code> pel repositori real. <code>info</code> i <code>--list</code> ajuden a veure què conté un repositori abans d’instal·lar. Llegeix també els fitxers d’origen; aquestes ordres no auditen els scripts ni demostren que siguin segurs.</p>
 
+  <p>La cerca interactiva, les llistes JSON i la instal·lació amb <code>--private</code> requereixen la CLI 0.3.0 o posterior. Comprova la versió amb <code>npx skillscat --version</code>. Si és anterior, baixa el ZIP des de la fitxa del skill privat. No treguis <code>--private</code> de l’ordre.</p>
   <p>Obre el menú amb <code>npx skillscat</code> o afegeix <code>-i</code> per navegar amb les fletxes i previsualitzar un resultat amb Retorn. Per als scripts, <code>search --json</code> i <code>list --json</code> escriuen un sol document JSON. Les pàgines comencen per 1 i admeten fins a 50 resultats.</p>
   <pre><code>npx skillscat search "code review" -i
 npx skillscat search "code review" --page 2 --limit 10 --json

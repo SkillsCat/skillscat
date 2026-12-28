@@ -92,9 +92,9 @@ function buildSkillFilesUrl(slug: string): string {
 function buildAgentVisibilityNote(target: SkillInstallTarget, locale: SupportedLocale): string | null {
   if (target.visibility === 'private') {
     if (locale === 'ca') {
-      return 'Aquest skill és privat. Si cal autenticar-se, demana’m que executi npx skillscat login abans de continuar.';
+      return 'Aquest skill és privat. Si cal autenticar-se, demana’m que executi npx skillscat login abans de continuar. Si la CLI no admet --private, atura’t i demana’m que baixi el ZIP a la fitxa. No treguis --private.';
     }
-    return 'This skill is private. If authentication is required, ask me to run npx skillscat login first and then continue.';
+    return 'This skill is private. If authentication is required, ask me to run npx skillscat login first and then continue. If this CLI does not support --private, stop and ask me to download the ZIP from the skill page. Never remove --private.';
   }
 
   if (target.visibility === 'unlisted') {
