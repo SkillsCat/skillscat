@@ -9,6 +9,7 @@ import {
   SEARCH_SUGGESTION_MAX_PREFIX_LENGTH,
 } from '$lib/server/ranking/search-precompute';
 import { buildPrefixRange, prefixBindings, prefixPredicate } from '$lib/server/text/prefix-range';
+import { isSkillPathQuery, splitQueryTokens } from '$lib/server/text/search-query';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { isSearchPageCurrent } from '$lib/server/registry/search-cache';
@@ -20,19 +21,16 @@ const MAX_CATEGORY_LENGTH = 64;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 20;
 const SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const SEARCH_CACHE_KEY_VERSION = 'v12';
+const SEARCH_CACHE_KEY_VERSION = 'v13';
 const TERM_CANDIDATE_LIMIT_MULTIPLIER = 4;
 const PREFIX_CANDIDATE_LIMIT_MULTIPLIER = 3;
 const CATEGORY_CANDIDATE_LIMIT_MULTIPLIER = 2;
 const MAX_CANDIDATE_LIMIT = 80;
 const PREFIX_INDEX_MAX_ROWS_PER_TOKEN = 24;
 const MAX_MATCHED_CATEGORIES = 4;
-const MAX_QUERY_TOKENS = 8;
-const MIN_QUERY_TOKEN_LENGTH = 2;
 const MIN_TEXT_FUZZY_HEAD_SCAN = 96;
 const MAX_TEXT_FUZZY_HEAD_SCAN = 320;
 const TEXT_FUZZY_HEAD_SCAN_MULTIPLIER = 24;
-const TOKEN_SPLIT_REGEX = /[^\p{L}\p{N}]+/u;
 
 interface SearchTableSupport {
   searchState: boolean;
@@ -120,21 +118,6 @@ function normalizeCategory(value: string | null): string {
 
 function normalizeText(value: string | null | undefined): string {
   return normalizeSearchText(value);
-}
-
-function splitQueryTokens(query: string): string[] {
-  const normalized = normalizeText(query);
-  if (!normalized) return [];
-
-  const dedup = new Set<string>();
-  for (const token of normalized.split(TOKEN_SPLIT_REGEX)) {
-    const term = normalizeText(token);
-    if (!term || term.length < MIN_QUERY_TOKEN_LENGTH) continue;
-    dedup.add(term);
-    if (dedup.size >= MAX_QUERY_TOKENS) break;
-  }
-
-  return Array.from(dedup);
 }
 
 function buildSuggestionPrefixTokens(queryTokens: string[]): string[] {
@@ -929,6 +912,11 @@ async function fetchSuggestions(
   category: string
 ): Promise<SearchSuggestionsResult> {
   const tableSupport = await resolveSearchTableSupport(db);
+  if (isSkillPathQuery(query)) {
+    const candidates = await fetchTextPrefixCandidates(db, query, limit, tableSupport.searchState, [], category);
+    const skills = rankCandidates(query, [], candidates, [], limit);
+    return { skills, categories: [], total: skills.length };
+  }
   const queryTokens = splitQueryTokens(query);
   const prefixTokens = buildSuggestionPrefixTokens(queryTokens);
 

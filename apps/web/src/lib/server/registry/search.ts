@@ -5,6 +5,7 @@ import { buildPrivateSkillGrants, PRIVATE_SKILL_MATCH } from '$lib/server/auth/p
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { normalizeSearchText } from '$lib/server/ranking/search-precompute';
 import { buildPrefixRange, prefixBindings, prefixPredicate } from '$lib/server/text/prefix-range';
+import { isSkillPathQuery, splitQueryTokens } from '$lib/server/text/search-query';
 import { getRegistrySearchCacheRevision } from '$lib/server/registry/cache';
 import { SEARCHABLE_SKILL_SQL } from '$lib/server/security/discovery';
 import { isSearchPageCurrent } from './search-cache';
@@ -12,14 +13,11 @@ import { isSearchPageCurrent } from './search-cache';
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const REGISTRY_SEARCH_CACHE_TTL_SECONDS = 15 * 60;
-const REGISTRY_SEARCH_CACHE_VERSION = 'v5';
+const REGISTRY_SEARCH_CACHE_VERSION = 'v6';
 const PUBLIC_TOTAL_TTL_SECONDS = 60;
 const MAX_SHARED_CACHE_OFFSET = 80;
 const MAX_QUERY_LENGTH = 120;
 const MAX_CATEGORY_LENGTH = 64;
-const MAX_QUERY_TOKENS = 8;
-const MIN_QUERY_TOKEN_LENGTH = 2;
-const TOKEN_SPLIT_REGEX = /[^\p{L}\p{N}]+/u;
 
 const searchTermsTableSupport = new WeakMap<object, boolean>();
 
@@ -93,21 +91,6 @@ function normalizeQuery(value: unknown): string {
 
 function normalizeSearchQuery(value: string): string {
   return normalizeSearchText(value).slice(0, MAX_QUERY_LENGTH).toWellFormed();
-}
-
-function splitQueryTokens(query: string): string[] {
-  const normalized = normalizeSearchQuery(query);
-  if (!normalized) return [];
-
-  const dedup = new Set<string>();
-  for (const token of normalized.split(TOKEN_SPLIT_REGEX)) {
-    const normalizedToken = normalizeSearchQuery(token);
-    if (!normalizedToken || normalizedToken.length < MIN_QUERY_TOKEN_LENGTH) continue;
-    dedup.add(normalizedToken);
-    if (dedup.size >= MAX_QUERY_TOKENS) break;
-  }
-
-  return Array.from(dedup);
 }
 
 function normalizeCategory(value: unknown): string {
@@ -318,7 +301,7 @@ async function fetchSearchResults(
       return `SELECT s.id AS skill_id FROM skills s
         WHERE ${PUBLIC_FILTER} AND ${prefixPredicate(`LOWER(s.${column})`, range)}`;
     });
-    const tokens = splitQueryTokens(query);
+    const tokens = isSkillPathQuery(query) ? [] : splitQueryTokens(query);
     if (tokens.length && await hasSearchTermsTable(db)) {
       const ranges = tokens.map(buildPrefixRange);
       branches.push(`SELECT st.skill_id FROM skill_search_terms st INDEXED BY skill_search_terms_term_idx

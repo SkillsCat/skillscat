@@ -373,6 +373,41 @@ describe('search admission, recall and D1 limits', () => {
     } finally { sqlite.close(); }
   });
 
+  it('keeps slug paths out of common-term searches, including misses and suggestions', async () => {
+    const { sqlite, db, queries } = createMigratedDb();
+    try {
+      sqlite.exec(`
+        WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<250)
+        INSERT INTO skills(id,name,slug,trending_score)
+          SELECT 'noise'||n,'Popular '||n,'other/item-'||n,500-n FROM seq;
+        INSERT INTO skill_search_terms(skill_id,term) SELECT id,'skills' FROM skills;
+        INSERT INTO skill_search_prefixes(skill_id,prefix,weight) SELECT id,'skills',10 FROM skills;
+        INSERT INTO skills(id,name,slug,trending_score) VALUES
+          ('new','Skill Creator','acme/skills/skill-creator',0),
+          ('next','Next','acme/skills/skill-creator-extra',500),
+          ('hidden','Hidden','acme/skills/skill-creator-hidden',600);
+        UPDATE skills SET visibility='private' WHERE id='hidden';
+      `);
+      const path = 'Acme/skills/skill-creator';
+      const first = await registry(db, path, { limit: 1 });
+      expect(first.data.total).toBe(2);
+      expect(first.data.skills.map(row => row.id)).toEqual(['new']);
+      expect((await registry(db, path, { offset: 1 })).data.skills.map(row => row.id)).toEqual(['next']);
+      expect((await registry(db, 'acme/skills')).data.total).toBe(2);
+      expect((await registry(db, 'acme/skills/missing')).data.total).toBe(0);
+      expect((await (await suggestions(db, path)).json()).data.skills.map((row: { id: string }) => row.id))
+        .toEqual(['new', 'next']);
+      expect(queries.some(q => /FROM skill_search_(terms|prefixes)\b/i.test(q.sql))).toBe(false);
+      const page = queries.find(q => q.sql.includes('raw_candidates'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + page.sql).all(...page.params);
+      expect(plan.map(row => row.detail).join('\n')).toContain('skills_visibility_lower_slug_idx');
+      expect((await registry(db, 'skills')).data.total).toBe(250);
+      sqlite.exec("INSERT INTO skill_search_terms(skill_id,term) VALUES ('new','ci')");
+      expect((await registry(db, 'CI/CD')).data.skills.map(row => row.id)).toEqual(['new']);
+      expect((await registry(db, 'acme/skills tools')).data.total).toBe(250);
+    } finally { sqlite.close(); }
+  });
+
   it('finds long multibyte and 8-token queries and missing short names, with bounded bindings', async () => {
     const { sqlite, db, queries } = createMigratedDb();
     try {
