@@ -1,5 +1,5 @@
 import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
-import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
+import { D1_RETRY_AFTER_SECONDS, isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import { STREAMED_README_PARAM } from '$lib/markdown/readme-protocol';
 import { streamReadmeOpening } from '$lib/server/skill/progressive-readme';
 import { getReadmeOpeningSource } from '$lib/markdown/readme-opening';
@@ -585,7 +585,7 @@ export const load: PageServerLoad = withDiscoveryAvailability(async ({ params, p
   } catch (error) {
     if (isRedirect(error)) throw error;
     console.error('Error loading skill:', error);
-    const unavailable = isD1Overloaded(error);
+    const unavailable = isD1ReadUnavailable(error);
     setHeaders({
       'X-Skillscat-Status-Override': unavailable ? '503' : '500',
       ...(unavailable && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),

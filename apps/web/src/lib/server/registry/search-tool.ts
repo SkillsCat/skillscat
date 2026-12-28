@@ -1,5 +1,5 @@
-import { isD1Overloaded } from '$lib/server/db/shared/overload';
-import { searchOverloadResponse } from '$lib/server/registry/search-unavailable';
+import { isD1ReadUnavailable } from '$lib/server/db/shared/overload';
+import { searchUnavailableResponse } from '$lib/server/registry/search-unavailable';
 import { isHttpError, json, type RequestHandler } from '@sveltejs/kit';
 import { parseRegistrySearchInput, resolveRegistrySearch } from './search';
 
@@ -26,7 +26,7 @@ export const handleSearchTool: RequestHandler = async ({ url, platform, request,
       headers: post ? uncached : { ...cors, 'Cache-Control': result.cacheControl, 'X-Cache': result.cacheStatus },
     });
   } catch (err) {
-    if (isD1Overloaded(err)) return searchOverloadResponse('registry');
+    if (isD1ReadUnavailable(err)) return searchUnavailableResponse('registry');
     if (isHttpError(err)) return json(err.body, { status: err.status, headers: uncached });
     console.error('Error executing registry search tool:', err);
     return json({ skills: [], total: 0 }, { status: 500, headers: uncached });

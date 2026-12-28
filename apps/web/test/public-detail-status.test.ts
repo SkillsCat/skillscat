@@ -429,10 +429,13 @@ describe('public detail status overrides', () => {
     expect(headers.get('Cache-Control')).toBe('no-store');
   });
 
-  it.each([false, true])('returns a retryable 503 for D1 overload without retrying it on the page (data: %s)', async (isDataRequest) => {
-    getSkillBySlug.mockRejectedValue(new Error('query failed', {
-      cause: new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.'),
-    }));
+  it.each([
+    { isDataRequest: false, reason: 'D1 DB is overloaded. Too many requests queued.' },
+    { isDataRequest: true, reason: 'D1 DB is overloaded. Too many requests queued.' },
+    { isDataRequest: false, reason: 'Network connection lost.' },
+    { isDataRequest: true, reason: 'D1 DB reset because its code was updated.' },
+  ])('returns 503 without retrying a failed read ($reason, data: $isDataRequest)', async ({ isDataRequest, reason }) => {
+    getSkillBySlug.mockRejectedValue(new Error('query failed', { cause: new Error(`D1_ERROR: ${reason}`) }));
     const { headers, setHeaders } = createHeadersRecorder();
     const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
     const result = await load({

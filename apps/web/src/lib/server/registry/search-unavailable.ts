@@ -3,7 +3,7 @@ import { D1_RETRY_AFTER_SECONDS } from '../db/shared/overload';
 
 // Preserve the registry/tool and suggestion error envelopes. An unavailable
 // result must never look like a successful search without matches.
-export function searchOverloadResponse(surface: 'registry' | 'suggestions'): Response {
+export function searchUnavailableResponse(surface: 'registry' | 'suggestions'): Response {
   const message = 'Search temporarily unavailable';
   return json(surface === 'registry' ? { error: message } : { success: false, error: message }, {
     status: 503,

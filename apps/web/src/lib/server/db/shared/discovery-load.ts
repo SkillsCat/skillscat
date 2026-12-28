@@ -1,5 +1,5 @@
 import { error } from '@sveltejs/kit';
-import { isD1Overloaded } from './overload';
+import { isD1ReadUnavailable } from './overload';
 
 /**
  * The HTML cache can fail its access check before a page loader runs.
@@ -14,9 +14,9 @@ export function withDiscoveryAvailability<E extends { locals: App.Locals }, T>(
       try {
         return await load(event);
       } catch (cause) {
-        if (!isD1Overloaded(cause)) throw cause;
+        if (!isD1ReadUnavailable(cause)) throw cause;
         event.locals.discoveryUnavailable = true;
-        console.warn('D1 overloaded during discovery page load');
+        console.warn('D1 temporarily unavailable during discovery page load');
       }
     }
     error(503, 'Service Unavailable');

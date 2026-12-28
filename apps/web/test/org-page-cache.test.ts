@@ -15,9 +15,12 @@ afterEach(() => {
 });
 
 describe('organization page cache', () => {
-  it('keeps the temporary error state when membership is unavailable instead of showing a public profile', async () => {
+  it.each([
+    'D1_ERROR: D1 DB is overloaded. Requests queued for too long.',
+    'D1_ERROR: Network connection lost.',
+  ])('does not show the public profile when membership cannot be checked (%s)', async (failure) => {
     mocks.getCached.mockResolvedValue({ data: { org: { id: 'team', slug: 'team' }, members: [], skills: [] }, hit: false });
-    const db = { prepare: () => { throw new Error('D1_ERROR: D1 DB is overloaded. Requests queued for too long.'); } };
+    const db = { prepare: () => { throw new Error(failure); } };
     const { resolveOrgPagePayload } = await import('../src/lib/server/org/page');
     const result = await resolveOrgPagePayload({
       db: db as never, locals: { auth: async () => ({ user: { id: 'member' } }) } as never,

@@ -1,4 +1,4 @@
-import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
+import { D1_RETRY_AFTER_SECONDS, isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import { discoveryCdnCacheControl, getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { stripSeoLocale, isLocalizedPublicPath, isCatalanEditorialPath, getPathLocale, localizeHref } from '$lib/seo/locale-path';
 import type { AuthEnv } from '$lib/server/auth';
@@ -1129,8 +1129,8 @@ const baseHandle: Handle = async ({ event, resolve }) => {
     shouldSkipAuthForSharedSkill = Boolean(skillSlug && (anonymousDetailRead
       || await resolveSkillPageVisibility(event, skillSlug) === 'public'));
   } catch (cause) {
-    if (!isD1Overloaded(cause) || !DISCOVERY_ROUTE_IDS.has(event.route.id ?? '')) throw cause;
-    console.warn('D1 overloaded during discovery access check');
+    if (!isD1ReadUnavailable(cause) || !DISCOVERY_ROUTE_IDS.has(event.route.id ?? '')) throw cause;
+    console.warn('D1 temporarily unavailable during discovery access check');
     event.locals.discoveryUnavailable = true;
     // A navigation may not rerun the page load. Use SvelteKit's HTTP error
     // format directly so even an invalidation cannot expose a cached result.

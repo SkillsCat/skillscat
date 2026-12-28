@@ -81,7 +81,10 @@ describe('registry route error handling', () => {
   });
 });
 
-it('returns a retryable error without a result list on an overloaded registry or suggestion query', async () => {
+it.each([
+  'D1_ERROR: D1 DB is overloaded. Too many requests queued.',
+  'D1_ERROR: Network connection lost.',
+])('returns a retryable error without registry or suggestion results (%s)', async (failure) => {
   const { GET } = await import('../src/routes/registry/search/+server');
   const { POST } = await import('../src/routes/api/tools/search-skills/+server');
   const { GET: tool } = await import('../src/routes/registry/search/tool/+server');
@@ -93,7 +96,7 @@ it('returns a retryable error without a result list on an overloaded registry or
     [suggest, '/api/search?q=demo', {}],
   ] as const) {
     const url = new URL(endpoint, 'https://skills.cat');
-    const db = { prepare() { throw new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.'); } };
+    const db = { prepare() { throw new Error(failure); } };
     const response = await handler({ url, request: new Request(url, init), locals: {},
       platform: { env: { DB: db } } } as never);
     expect(response.status).toBe(503);

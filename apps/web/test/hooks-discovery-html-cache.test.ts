@@ -472,15 +472,16 @@ describe('discovery cache admission during a D1 outage', () => {
   const skill = { pathname: '/skills/acme/demo', routeId: '/skills/[owner]/[...name]' };
 
   it.each([
-    { pathname: '/', routeId: '/' },
-    { pathname: '/category/testing', routeId: '/category/[slug]', params: { slug: 'testing' } },
-    skill,
-  ])('drops cached HTML when the revision is unavailable at $pathname', async (route) => {
+    { pathname: '/', routeId: '/', failure: overloaded },
+    { pathname: '/category/testing', routeId: '/category/[slug]', params: { slug: 'testing' }, failure: overloaded },
+    { ...skill, failure: overloaded },
+    { ...skill, failure: new Error('D1_ERROR: Network connection lost.') },
+  ])('drops cached HTML when the revision fails at $pathname ($failure.message)', async ({ failure, ...route }) => {
     const { handle } = await import('../src/hooks.server');
     const event = discoveryEvent({ ...route, waitUntil: () => {} });
     const cached = new Response('old data', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } });
     mocks.peekCachedResponse.mockResolvedValueOnce(cached);
-    mocks.revision.mockRejectedValueOnce(new Error('revision', { cause: overloaded }));
+    mocks.revision.mockRejectedValueOnce(new Error('revision', { cause: failure }));
     const resolve = vi.fn(async () => new Response('<html>Try again</html>', {
       status: 503, headers: { 'Content-Type': 'text/html', 'Cache-Control': 'public' },
     }));
@@ -514,20 +515,23 @@ describe('discovery cache admission during a D1 outage', () => {
     expect(mocks.putCachedResponse).not.toHaveBeenCalled();
   });
 
-  it('returns a JSON error for a credentialed navigation without retrying as a guest', async () => {
-    const { handle } = await import('../src/hooks.server');
-    const event = discoveryEvent({ ...skill, waitUntil: () => {}, cookie: 'sc_auth_hint=1' });
-    event.isDataRequest = true;
-    mocks.getCurrentSkillVisibility.mockRejectedValueOnce(overloaded);
-    const resolve = htmlResolve();
-    const response = await handle({ event, resolve } as never);
-    expect(response.status).toBe(503);
-    expect(await response.json()).toBe('Service Unavailable');
-    expect(response.headers.get('Retry-After')).toBe('10');
-    expect(response.headers.get('Cache-Control')).toContain('no-store');
-    expect(resolve).not.toHaveBeenCalled();
-    expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
-  });
+  it.each([overloaded, new Error('D1_ERROR: Replica disconnected from primary.')])(
+    'returns a JSON error for a credentialed navigation without retrying as a guest (%s)',
+    async (failure) => {
+      const { handle } = await import('../src/hooks.server');
+      const event = discoveryEvent({ ...skill, waitUntil: () => {}, cookie: 'sc_auth_hint=1' });
+      event.isDataRequest = true;
+      mocks.getCurrentSkillVisibility.mockRejectedValueOnce(failure);
+      const resolve = htmlResolve();
+      const response = await handle({ event, resolve } as never);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toBe('Service Unavailable');
+      expect(response.headers.get('Retry-After')).toBe('10');
+      expect(response.headers.get('Cache-Control')).toContain('no-store');
+      expect(resolve).not.toHaveBeenCalled();
+      expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+    }
+  );
 
   it('does not turn an unexpected error into an outage', async () => {
     const { handle } = await import('../src/hooks.server');

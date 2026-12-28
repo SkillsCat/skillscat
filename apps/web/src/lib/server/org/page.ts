@@ -1,4 +1,4 @@
-import { isD1Overloaded } from '$lib/server/db/shared/overload';
+import { isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import { MEMBER_AUTHOR_USERNAME_SQL } from '$lib/server/org/members';
 import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
 import { getCached, invalidateCache } from '$lib/server/cache';
@@ -500,7 +500,7 @@ export async function resolveOrgPagePayload(
       data: buildTemporaryFailurePayload(normalizedSlug),
       cacheControl: 'no-store',
       cacheStatus: 'BYPASS',
-      status: isD1Overloaded(error) ? 503 : 500,
+      status: isD1ReadUnavailable(error) ? 503 : 500,
     };
   }
 }

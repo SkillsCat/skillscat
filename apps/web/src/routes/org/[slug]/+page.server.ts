@@ -1,4 +1,4 @@
-import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
+import { D1_RETRY_AFTER_SECONDS, isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import type { PageServerLoad } from './$types';
 import {
   ORG_PAGE_SKILLS_LIMIT,
@@ -84,7 +84,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
     };
   } catch (err) {
     if (isRedirect(err)) throw err;
-    const unavailable = isD1Overloaded(err);
+    const unavailable = isD1ReadUnavailable(err);
     setHeaders({
       'X-Skillscat-Status-Override': unavailable ? '503' : '500',
       ...(unavailable && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),

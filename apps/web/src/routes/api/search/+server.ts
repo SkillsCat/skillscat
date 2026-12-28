@@ -1,5 +1,5 @@
-import { isD1Overloaded } from '$lib/server/db/shared/overload';
-import { searchOverloadResponse } from '$lib/server/registry/search-unavailable';
+import { isD1ReadUnavailable } from '$lib/server/db/shared/overload';
+import { searchUnavailableResponse } from '$lib/server/registry/search-unavailable';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { CATEGORIES } from '$lib/constants';
@@ -1063,7 +1063,7 @@ export const GET: RequestHandler = async ({ url, platform, request }) => {
       }
     });
   } catch (error) {
-    if (isD1Overloaded(error)) return searchOverloadResponse('suggestions');
+    if (isD1ReadUnavailable(error)) return searchUnavailableResponse('suggestions');
     console.error('Error searching:', error);
     return json({
       success: false,
