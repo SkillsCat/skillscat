@@ -1,8 +1,8 @@
 <script lang="ts">
   import SearchBox from '$lib/components/common/SearchBox.svelte';
   import SEO from '$lib/components/common/SEO.svelte';
-  import { getLocalizedCategorySections, localizeCategoryWithCount } from '$lib/i18n/categories';
-  import type { CategoryWithCount } from '$lib/constants/categories';
+  import { getLocalizedCategorySections, localizeCategory } from '$lib/i18n/categories';
+  import type { Category } from '$lib/constants/categories';
   import { useI18n } from '$lib/i18n/runtime';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import {
@@ -70,7 +70,7 @@
 
   interface Props {
     data: {
-      categories: CategoryWithCount[];
+      categories: Category[];
       dynamicCategories: DynamicCategory[];
     };
   }
@@ -148,7 +148,7 @@
   };
 
   const localizedCategories = $derived(
-    data.categories.map((category) => localizeCategoryWithCount(category, i18n.locale()))
+    data.categories.map((category) => localizeCategory(category, i18n.locale()))
   );
 
   const filteredCategories = $derived(
@@ -171,17 +171,14 @@
       : data.dynamicCategories
   );
 
-  // Group categories by section for display
-  const groupedCategories = $derived(() => {
-    return getLocalizedCategorySections(i18n.locale()).map(section => ({
-      ...section,
-      categories: section.categories.filter(cat =>
-        filteredCategories.some(fc => fc.slug === cat.slug)
-      ).map(cat => {
-        const found = filteredCategories.find(fc => fc.slug === cat.slug);
-        return { ...cat, skillCount: found?.skillCount ?? 0 };
-      })
-    })).filter(section => section.categories.length > 0);
+  const groupedCategories = $derived.by(() => {
+    const matches = new Set(filteredCategories.map(category => category.slug));
+    return getLocalizedCategorySections(i18n.locale())
+      .map(section => ({
+        ...section,
+        categories: section.categories.filter(category => matches.has(category.slug)),
+      }))
+      .filter(section => section.categories.length > 0);
   });
 
   const totalCount = $derived(filteredCategories.length + filteredDynamicCategories.length);
@@ -244,7 +241,7 @@
   </div>
 
   <!-- Categories Grid - Grouped by Section -->
-  {#each groupedCategories() as section}
+  {#each groupedCategories as section}
     <div class="section-group">
       <h2 class="section-title">{section.name}</h2>
       <div class="categories-grid">
