@@ -38,10 +38,10 @@ export async function buildTrendingSnapshot(db: D1Database, now = Date.now(), li
   const rows = await db.prepare(`
     WITH ranked AS MATERIALIZED (
       SELECT id FROM skills INDEXED BY skills_catalog_trending_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' ORDER BY trending_score DESC, id LIMIT 240
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible' ORDER BY trending_score DESC, id LIMIT 240
     ), recent AS MATERIALIZED (
       SELECT id FROM skills INDEXED BY skills_catalog_recent_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible' AND (${firstPublishedSql()}) >= ?
       ORDER BY (${firstPublishedSql()}) DESC, id LIMIT 48
     ), candidates AS (SELECT id FROM ranked UNION SELECT id FROM recent)
     SELECT s.id, s.name, s.slug, s.description, s.repo_owner AS repoOwner, s.repo_name AS repoName,

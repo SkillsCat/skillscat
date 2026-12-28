@@ -30,7 +30,7 @@ async function recordPublicSkillAccessFallback(input: {
   const skill = await input.db.prepare(`
     SELECT visibility
     FROM skills
-    WHERE id = ?
+    WHERE id = ? AND github_hidden_visibility IS NULL
     LIMIT 1
   `)
     .bind(input.skillId)
@@ -53,8 +53,9 @@ async function recordPublicSkillAccessFallback(input: {
 }
 
 export const POST: RequestHandler = async ({ locals, platform, request }) => {
-  const body = await request.json() as { skillId?: string };
-  const skillId = body.skillId?.trim();
+  const body: unknown = await request.json().catch(() => null);
+  const skillId = body && typeof body === 'object' && 'skillId' in body && typeof body.skillId === 'string'
+    ? body.skillId.trim() : '';
   if (!skillId) {
     throw error(400, 'skillId is required');
   }

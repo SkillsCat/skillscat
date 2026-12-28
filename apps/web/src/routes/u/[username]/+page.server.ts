@@ -2,7 +2,7 @@ import { buildSeoIndexableSkillWhere } from '$lib/server/seo/indexability';
 import { error } from '@sveltejs/kit';
 import { PUBLIC_LIST_MAX_PAGE } from '$lib/server/db/shared/constants';
 import type { PageServerLoad } from './$types';
-import { setPublicPageCache } from '$lib/server/cache/page';
+import { arePublicSkillsCurrent, PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
 
 const ITEMS_PER_PAGE = 24;
 
@@ -86,7 +86,7 @@ async function loadProfileSkills(
   const totals = await db.prepare(`
     SELECT COUNT(*) AS skillCount, COALESCE(SUM(s.stars), 0) AS totalStars
     FROM skills s INDEXED BY ${index}
-    WHERE ${where} AND s.visibility = 'public'
+    WHERE ${where} AND ${PUBLIC_DISCOVERY_SKILL_SQL}
     LIMIT 1
   `).bind(owner).first<{ skillCount: number; totalStars: number }>();
   const skillCount = Number(totals?.skillCount) || 0;
@@ -98,7 +98,7 @@ async function loadProfileSkills(
   const idsResult = await db.prepare(`
     SELECT s.id
     FROM skills s INDEXED BY ${index}
-    WHERE ${where} AND s.visibility = 'public'
+    WHERE ${where} AND ${PUBLIC_DISCOVERY_SKILL_SQL}
     ORDER BY s.stars DESC, COALESCE(s.last_commit_at, s.updated_at) DESC, s.id ASC
     LIMIT ? OFFSET ?
   `).bind(owner, ITEMS_PER_PAGE, (page - 1) * ITEMS_PER_PAGE).all<{ id: string }>();
@@ -113,7 +113,7 @@ async function loadProfileSkills(
         s.tier, s.indexed_at AS indexedAt,
         s.download_count_90d AS downloadCount90d, s.access_count_30d AS accessCount30d
       FROM skills s
-      WHERE s.id IN (${placeholders}) AND ${where} AND s.visibility = 'public'
+      WHERE s.id IN (${placeholders}) AND ${where} AND ${PUBLIC_DISCOVERY_SKILL_SQL}
       LIMIT ?
     `).bind(...ids, owner, ITEMS_PER_PAGE).all<UserSkillRow>();
     const byId = new Map((result.results || []).map((row) => [row.id, row]));
@@ -127,15 +127,10 @@ async function loadProfileSkills(
   };
 }
 
-export const load: PageServerLoad = async ({ params, platform, setHeaders, locals, request, url }) => {
-  setPublicPageCache({
-    setHeaders,
-    request,
-    isAuthenticated: Boolean(locals.user),
-    sMaxAge: CACHE_TTL,
-    staleWhileRevalidate: 3600,
-    varyByLanguageHeader: false,
-  });
+export const load: PageServerLoad = async ({ params, platform, setHeaders, url }) => {
+  // Keep the internal page snapshot, but always verify mutable public items
+  // before returning HTML or page data to a browser or downstream cache.
+  setHeaders({ 'Cache-Control': 'no-store', 'CDN-Cache-Control': 'no-store' });
 
   const db = platform?.env?.DB;
   const cache = platform?.caches?.default;
@@ -157,7 +152,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
   }
 
   // Try to get from cache first
-  const cacheKey = `user-profile:v4:${encodeURIComponent(username)}:${page}`;
+  const cacheKey = `user-profile:v5:${encodeURIComponent(username)}:${page}`;
   if (cache) {
     try {
       const cached = await cache.match(new Request(`https://cache/${cacheKey}`));
@@ -166,7 +161,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
         if (!data?.profile && data?.error === 'User not found') {
           setHeaders({ 'X-Skillscat-Status-Override': '404' });
         }
-        return data;
+        if (await arePublicSkillsCurrent(db, data.skills)) return data;
       }
     } catch {
       // Cache miss or error, continue to DB query

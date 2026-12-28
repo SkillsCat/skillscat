@@ -471,7 +471,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
     const shouldQueueLightweightBackfill = skill.tier === 'cool';
     const recommendSkills = await timed(
       'fallback_online',
-      () => computeRecommendOnline(!forceRefresh, realtimeRecommendMode),
+      () => computeRecommendOnline(!forceRefresh && skill.visibility === 'public', realtimeRecommendMode),
       forceRefresh
         ? 'force refresh'
         : realtimeRecommendMode === 'full'
@@ -479,7 +479,9 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
           : 'lightweight online fallback'
     );
 
-    if (forceRefresh) {
+    if (skill.visibility !== 'public') {
+      serverTimings.push({ name: 'backfill_skipped', dur: 0, desc: 'non-public' });
+    } else if (forceRefresh) {
       await persistPrecomputed(recommendSkills);
     } else if (realtimeRecommendMode === 'lightweight' && shouldMarkLightweightFallback) {
       const markPendingRefresh = async () => {
@@ -535,7 +537,9 @@ export const GET: RequestHandler = async ({ params, platform, request, locals, u
       'X-Cache': 'MISS',
       'Server-Timing': buildServerTimingHeader(),
     };
-    if (skill.visibility === 'private') {
+    if (skill.visibility !== 'public') {
+      responseHeaders['Cache-Control'] = 'private, no-store';
+      responseHeaders['X-Cache'] = 'BYPASS';
       responseHeaders['CDN-Cache-Control'] = 'no-store';
       responseHeaders.Vary = 'Authorization, Cookie';
     }

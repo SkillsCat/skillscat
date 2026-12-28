@@ -23,6 +23,7 @@ name: browser-example
 function database() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`CREATE TABLE skills (
+      github_hidden_visibility TEXT,
     id TEXT PRIMARY KEY, slug TEXT, name TEXT, description TEXT,
     visibility TEXT DEFAULT 'public', repo_owner TEXT, repo_name TEXT, skill_path TEXT,
     source_type TEXT DEFAULT 'upload', content_hash TEXT, commit_sha TEXT, file_structure TEXT,

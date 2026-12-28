@@ -56,7 +56,7 @@ describe('organization page cache', () => {
     expect(result.status).toBe(200);
     expect(result.cacheStatus).toBe('MISS');
     expect(result.data.org?.slug).toBe('acme');
-    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v1:acme');
+    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v3:acme');
   });
 
   it('refetches a positive snapshot when a cached skill is no longer public', async () => {
@@ -133,7 +133,7 @@ describe('organization page cache', () => {
     expect(result.status).toBe(200);
     expect(result.cacheStatus).toBe('MISS');
     expect(result.data.skills).toEqual([]);
-    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v1:acme');
+    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v3:acme');
   });
 
   it('refetches an empty snapshot when a skill mutation advances the organization marker', async () => {
@@ -218,6 +218,6 @@ describe('organization page cache', () => {
     expect(result.data.skills).toEqual([
       expect.objectContaining({ id: 'skill-new', slug: 'acme/new-skill' }),
     ]);
-    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v1:acme');
+    expect(mocks.invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v3:acme');
   });
 });

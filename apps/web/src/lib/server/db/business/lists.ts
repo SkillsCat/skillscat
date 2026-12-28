@@ -108,7 +108,7 @@ async function loadCategorySkillsByIds(
     WHERE sc.category_slug = ?
       AND sc.skill_id IN (${placeholders})
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
   `)
     .bind(categorySlug, ...skillIds)
     .all<SkillListRow>();
@@ -129,7 +129,7 @@ async function countSkillsByCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
   `)
     .bind(categorySlug)
     .first<{ total: number }>();
@@ -156,7 +156,7 @@ function skillCardsToRows(skills: SkillCardData[]): SkillListRow[] {
 async function getPublicSkillTotal(env: DbEnv): Promise<number> {
   if (!env.DB) return 0;
   const db = env.DB;
-  return (await getCached('quality:discovery-total:v2', async () => {
+  return (await getCached('quality:discovery-total:v3', async () => {
     try {
       const object = await env.R2?.get(QUALITY_DISCOVERY_COUNT_KEY);
       if (object) {
@@ -221,7 +221,7 @@ async function loadCategorySkillsLive(
       SELECT s.id, ${categoryRankSql} AS classificationRank, s.trending_score AS score
       FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
       CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
-      WHERE sc.category_slug = ? AND s.id = sc.skill_id AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      WHERE sc.category_slug = ? AND s.id = sc.skill_id AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
     ), page AS MATERIALIZED (
       SELECT id, classificationRank, score FROM members
       ORDER BY classificationRank, score DESC, id LIMIT ? OFFSET ?
@@ -253,7 +253,7 @@ async function loadCategoryRankHeadPage(
   const result = await db.prepare(`
     WITH head AS (
       SELECT s.id, ${categoryRankSql} AS rank, s.trending_score AS score
-      FROM skills s INDEXED BY skills_catalog_category_rank_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      FROM skills s INDEXED BY skills_catalog_category_rank_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
       ORDER BY rank, score DESC, s.id LIMIT ?
     )
     SELECT h.id FROM head h
@@ -366,7 +366,7 @@ export async function getTrendingSkillsPaginated(
         stars, forks, trending_score AS trendingScore,
         COALESCE(last_commit_at, updated_at) AS updatedAt, NULL AS authorAvatar
       FROM skills INDEXED BY skills_catalog_trending_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible' AND id NOT IN (SELECT value FROM json_each(?))
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible' AND id NOT IN (SELECT value FROM json_each(?))
       ORDER BY trending_score DESC, id ASC LIMIT ? OFFSET ?
     `).bind(JSON.stringify(head.map((row) => row.id)), limit - rows.length,
       Math.max(0, offset - Math.max(head.length, limit))).all<SkillListRow>();
@@ -418,7 +418,7 @@ export async function getRecentSkills(
       FROM skills s INDEXED BY skills_catalog_recent_idx
       LEFT JOIN authors a ON s.repo_owner = a.username
       LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL AND s.quality_status = 'eligible'
       ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
       LIMIT ?
     `,
@@ -437,7 +437,7 @@ export async function getRecentSkills(
         a.avatar_url as authorAvatar
       FROM skills s INDEXED BY skills_catalog_recent_idx
       LEFT JOIN authors a ON s.repo_owner = a.username
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible'
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL AND s.quality_status = 'eligible'
       ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
       LIMIT ?
     `,
@@ -481,7 +481,7 @@ export async function getRecentSkillsPaginated(
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
       FROM skills INDEXED BY skills_catalog_recent_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible'
       ORDER BY (${firstPublishedSql()}) DESC, id ASC
       LIMIT ? OFFSET ?
     )
@@ -564,7 +564,7 @@ export async function getTopSkills(
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
       FROM skills INDEXED BY skills_catalog_top_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible'
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
@@ -632,7 +632,7 @@ export async function getTopSkillsPaginated(
         trending_score as trendingScore,
         COALESCE(last_commit_at, updated_at) as updatedAt
       FROM skills INDEXED BY skills_catalog_top_idx
-      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND quality_status = 'eligible'
+      WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL AND quality_status = 'eligible'
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC

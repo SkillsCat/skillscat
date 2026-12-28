@@ -101,7 +101,7 @@ describe('organization creation', () => {
       'my-org',
       'My Organization',
     ]);
-    expect(invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v1:my-org');
+    expect(invalidateCache).toHaveBeenCalledWith('page:org:snapshot:v3:my-org');
   });
 
   it('lets a GitHub organization admin claim and verify the matching namespace', async () => {

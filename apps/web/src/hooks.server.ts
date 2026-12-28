@@ -41,10 +41,8 @@ const AUTHOR_LINK_COOKIE = 'sc-author-linked';
 const AUTHOR_LINK_COOKIE_TTL_SECONDS = 24 * 60 * 60;
 const PUBLIC_SKILL_HTML_CACHE_HEADER = 'X-Skillscat-Public-Skill-Cache';
 const SKILL_HTML_CACHE_TTL_SECONDS = 5 * 60;
-// The public hint now carries the authoritative visibility, so keep its TTL
-// short: Cache API deletes only apply to the local data center, and a short
-// TTL bounds how long a remote edge can serve stale visibility after a
-// public-to-private transition.
+// A hint may avoid opening the HTML cache for non-public skills. It cannot
+// grant access: Cache API invalidation does not span all data centers.
 const SKILL_PUBLIC_HINT_CACHE_TTL_SECONDS = 60;
 const HOME_HTML_CACHE_TTL_SECONDS = 60;
 const DISCOVERY_HTML_CACHE_TTL_SECONDS = 5 * 60;
@@ -519,13 +517,13 @@ async function readCachedSkillVisibility(slug: string) {
 }
 
 async function loadSkillVisibility(
-  event: Parameters<Handle>[0]['event'], slug: string
+  event: Parameters<Handle>[0]['event'], slug: string, hint?: SkillPageVisibility
 ): Promise<SkillPageVisibility> {
   const db = event.platform?.env?.DB;
   if (!db) return null;
 
   const visibility = await getCurrentSkillVisibility(db, slug);
-  if (visibility) {
+  if (visibility && visibility !== hint) {
     // Visibility mutations invalidate this hint along with the HTML.
     await putCachedText(getSkillPublicHintCacheKey(slug), visibility, SKILL_PUBLIC_HINT_CACHE_TTL_SECONDS, {
       waitUntil: event.platform?.context?.waitUntil?.bind(event.platform.context),
@@ -540,7 +538,8 @@ function resolveSkillPageVisibility(
 ): Promise<SkillPageVisibility> {
   const pending = skillPageVisibilityByEvent.get(event);
   if (pending) return pending;
-  const resolution = readCachedSkillVisibility(slug).then(hint => hint ?? loadSkillVisibility(event, slug));
+  const resolution = readCachedSkillVisibility(slug).then(hint =>
+    hint === 'private' || hint === 'unlisted' ? hint : loadSkillVisibility(event, slug, hint));
   skillPageVisibilityByEvent.set(event, resolution);
   return resolution;
 }
@@ -633,9 +632,9 @@ async function maybeRespondWithCachedSkillHtml(
     void cachedHtml?.body?.cancel().catch(() => undefined);
     return null;
   }
-  // A miss can use the detail loader's own access check. Serving stored HTML
-  // always requires the separate, short-lived visibility check.
-  if (visibility === undefined && await loadSkillVisibility(event, slug) !== 'public') {
+  // Anonymous misses use the detail loader's own access check. Credentialed
+  // hits were checked above. Never treat a stale public hint as authorization.
+  if (anonymousDetailRead && await loadSkillVisibility(event, slug, visibility) !== 'public') {
     void cachedHtml.body?.cancel().catch(() => undefined);
     return null;
   }
@@ -798,7 +797,7 @@ async function resolveProfilePathForSkillOwner(db: D1Database, ownerSegment: str
   const org = await db.prepare(`
     SELECT slug
     FROM organizations
-    WHERE slug = ? COLLATE NOCASE
+    WHERE slug = ? COLLATE NOCASE AND visibility = 'public'
     LIMIT 1
   `)
     .bind(owner)
@@ -1003,7 +1002,7 @@ async function maybeRespondWithOpenClawSkillMarkdown(
   return buildMarkdownResponse(
     event.request.method === 'HEAD' ? null : buildOpenClawSkillMarkdown(skill),
     {
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
       vary: 'User-Agent, Authorization, Cookie',
       cacheStatus: 'BYPASS',
     }
@@ -1403,18 +1402,27 @@ export const handle: Handle = async (input) => {
       )
     )
   );
-  const needsDiscoveryNoStore = DISCOVERY_ROUTE_IDS.has(input.event.route?.id ?? '')
+  // Settings HTML and SvelteKit data both carry user-scoped data. Keep
+  // browsers and intermediaries from retaining it after a grant is revoked.
+  const route = input.event.route?.id ?? '';
+  const privatePage = route === '/user' || route.startsWith('/user/')
+    || route === '/org/[slug]/settings' || route.startsWith('/org/[slug]/settings/')
+    || route === '/bookmarks';
+  // A pre-Worker CDN hit on a detail page would skip the access check.
+  const checkSkillAccess = route === '/skills/[owner]/[...name]'
+    && response.headers.get(PUBLIC_HTML_CDN_CACHE_HEADER) !== 'no-store';
+  const needsDiscoveryNoStore = DISCOVERY_ROUTE_IDS.has(route)
     && !response.headers.get('Cache-Control')?.includes('no-store');
   const needsContentLanguage = isHtmlResponse(response)
     && response.headers.get('Content-Language') !== input.event.locals.htmlLang;
 
-  if (!needsDiscoveryNoStore && !needsContentLanguage) {
+  if (!privatePage && !checkSkillAccess && !needsDiscoveryNoStore && !needsContentLanguage) {
     return response;
   }
 
   return cloneResponseWithHeaders(response, {
-    ...(needsDiscoveryNoStore
-      ? { 'Cache-Control': 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' }
+    ...(privatePage || checkSkillAccess || needsDiscoveryNoStore
+      ? { 'Cache-Control': privatePage ? 'private, no-store' : 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' }
       : {}),
     ...(needsContentLanguage
       ? { 'Content-Language': input.event.locals.htmlLang }

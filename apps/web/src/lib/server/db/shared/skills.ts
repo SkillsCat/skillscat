@@ -50,7 +50,7 @@ export async function hydrateCachedSkills(
   } & SecurityGateJoinColumns;
 
   const whereClause = `
-    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+    WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
       ${requireQuality ? "AND s.quality_status = 'eligible'" : ''}
       AND s.id IN (${placeholders})
   `;

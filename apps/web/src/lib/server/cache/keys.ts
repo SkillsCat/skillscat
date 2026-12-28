@@ -8,9 +8,9 @@ export function getSitemapXmlCacheKey(segment: string): string {
   return `${SITEMAP_CACHE_PREFIX}:${segment}:xml`;
 }
 
-export const HOME_CRITICAL_CACHE_KEY = 'page:home:critical:v3';
-export const HOME_RECENT_CACHE_KEY = 'page:home:recent:v3';
-export const HOME_TOP_CACHE_KEY = 'page:home:top:v3';
+export const HOME_CRITICAL_CACHE_KEY = 'page:home:critical:v4';
+export const HOME_RECENT_CACHE_KEY = 'page:home:recent:v4';
+export const HOME_TOP_CACHE_KEY = 'page:home:top:v4';
 export const LEGACY_HOME_CACHE_KEY = 'page:home:v1';
 export const HOME_HTML_CACHE_KEY_PREFIX = 'page:home:html:v6';
 export const DISCOVERY_HTML_CACHE_KEY_PREFIX = 'page:discovery:html:v6';
@@ -18,10 +18,15 @@ export const SKILL_HTML_CACHE_KEY_PREFIX = 'page:skill:html:v6';
 export const SKILL_PUBLIC_HINT_CACHE_KEY_PREFIX = 'page:skill:public:v1';
 export const PUBLIC_SKILLS_STATS_CACHE_KEY = 'stats:public-skills:v2';
 export const AGENT_SKILLS_DISCOVERY_INDEX_CACHE_KEY = 'agent-skills:discovery-index:v2';
-export const ORG_PAGE_SNAPSHOT_CACHE_KEY_PREFIX = 'page:org:snapshot:v1';
-export const SKILL_SOURCE_CACHE_KEY_PREFIX = 'api:skill-source:v1';
-export const PUBLIC_SKILL_FILE_CACHE_KEY_PREFIX = 'api:skill-file:v1';
-export const PUBLIC_SKILL_DOWNLOAD_CACHE_KEY_PREFIX = 'api:skill-download:v1';
+export const ORG_PAGE_SNAPSHOT_CACHE_KEY_PREFIX = 'page:org:snapshot:v3';
+export const SKILL_SOURCE_CACHE_KEY_PREFIX = 'api:skill-source:v2';
+export const PUBLIC_SKILL_FILE_CACHE_KEY_PREFIX = 'api:skill-file:v2';
+export const PUBLIC_SKILL_DOWNLOAD_CACHE_KEY_PREFIX = 'api:skill-download:v2';
+
+// Share the version between list readers and invalidation after a withdrawal.
+export function getCatalogPageCacheKey(kind: 'recent' | 'top' | 'trending', page = 1): string {
+  return `page:${kind}:v5:${page}`;
+}
 
 export function getHomeHtmlCacheKey(locale: SupportedLocale): string {
   return `${HOME_HTML_CACHE_KEY_PREFIX}:${locale}`;
@@ -72,8 +77,12 @@ export function getSkillSourceCacheKey(slug: string): string {
   return `${SKILL_SOURCE_CACHE_KEY_PREFIX}:${encodeCacheKeySegment(slug)}`;
 }
 
+export function getSkillFilesCacheKey(slug: string): string {
+  return `api:skill-files:v2:${encodeCacheKeySegment(slug)}`;
+}
+
 export function getRegistrySkillCacheKey(slug: string): string {
-  return `registry:skill:v3:${encodeCacheKeySegment(slug)}`;
+  return `registry:skill:v4:${encodeCacheKeySegment(slug)}`;
 }
 
 export function getRegistrySecurityCacheKey(slug: string): string {
@@ -84,6 +93,7 @@ export function getRegistrySkillCacheInvalidationKeys(slug: string): string[] {
   return [
     getRegistrySkillCacheKey(slug),
     getRegistrySecurityCacheKey(slug),
+    `registry:skill:v3:${encodeCacheKeySegment(slug)}`,
     `registry:skill:v2:${encodeCacheKeySegment(slug)}`,
     `registry:skill:${slug}`,
   ];
@@ -146,15 +156,15 @@ export const PUBLIC_DISCOVERY_PAGE_CACHE_KEYS = [
   AGENT_SKILLS_DISCOVERY_INDEX_CACHE_KEY,
   CATEGORIES_API_CACHE_KEY,
   'page:trending:v2:1',
-  'page:trending:v4:1',
-  'page:recent:v3:1',
-  'page:top:v3:1',
+  getCatalogPageCacheKey('trending'),
+  getCatalogPageCacheKey('recent'),
+  getCatalogPageCacheKey('top'),
   CATEGORIES_PAGE_CACHE_KEY,
 ] as const;
 
 export const PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS = [
   'lists:trending:snapshot:v4',
-  'quality:discovery-total:v2',
+  'quality:discovery-total:v3',
   LEGACY_HOME_CACHE_KEY,
   ...PUBLIC_DISCOVERY_PAGE_CACHE_KEYS,
 ] as const;

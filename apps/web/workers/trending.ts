@@ -1110,7 +1110,7 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
              trending_score as trendingScore,
              COALESCE(last_commit_at, updated_at) as updatedAt
       FROM skills INDEXED BY skills_catalog_top_idx
-      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status NOT IN ('restricted', 'unavailable')
+      WHERE visibility = 'public' AND quality_status = 'eligible' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
       ORDER BY ${topRatedSortScoreSql} DESC, stars DESC,
                download_count_90d DESC, download_count_30d DESC, trending_score DESC,
                ${recentActivitySortSql} DESC
@@ -1139,7 +1139,7 @@ async function regenerateListCaches(env: TrendingEnv): Promise<void> {
            a.avatar_url as authorAvatar
     FROM skills s INDEXED BY skills_catalog_recent_idx
     LEFT JOIN authors a ON s.repo_owner = a.username
-    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.license_status NOT IN ('restricted', 'unavailable')
+    WHERE s.visibility = 'public' AND s.quality_status = 'eligible' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
     ORDER BY (${firstPublishedSql('s')}) DESC, s.id ASC
     LIMIT 100
   `).all<SkillListItem>();

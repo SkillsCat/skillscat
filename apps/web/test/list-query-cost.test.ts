@@ -42,6 +42,7 @@ function createListDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE skills (
+      github_hidden_visibility TEXT,
       license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,

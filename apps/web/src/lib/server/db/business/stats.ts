@@ -96,7 +96,7 @@ async function loadCategoryAggregates(
     FROM skill_categories sc INDEXED BY skill_categories_category_skill_idx
     JOIN skills s
       ON s.id = sc.skill_id
-     AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+     AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
     WHERE sc.category_slug IN (${placeholders})
     GROUP BY sc.category_slug
   `)
@@ -126,7 +126,7 @@ async function loadTopSkillIdsForCategory(
     const result = await db.prepare(`
       SELECT s.id as skillId
       FROM skills s INDEXED BY skills_catalog_public_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -150,7 +150,7 @@ async function loadTopSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
     ORDER BY s.trending_score DESC
     LIMIT ?
   `)
@@ -174,7 +174,7 @@ async function loadTopRankedSkillIdsForCategory(
     const result = await db.prepare(`
       SELECT s.id as skillId
       FROM skills s INDEXED BY skills_catalog_category_rank_idx
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
         AND EXISTS (
           SELECT 1
           FROM skill_categories sc
@@ -204,7 +204,7 @@ async function loadTopRankedSkillIdsForCategory(
     CROSS JOIN skills s INDEXED BY skills_visibility_id_idx
     WHERE sc.category_slug = ?
       AND s.id = sc.skill_id
-      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      AND s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL
     ORDER BY CASE
       WHEN s.classification_method = 'direct' THEN 0
       WHEN s.classification_method = 'ai' THEN 1

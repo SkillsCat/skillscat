@@ -467,21 +467,25 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
             : undefined;
           const recommendEnv = licenseRevision !== undefined ? { ...env, licenseRevision } : env;
           const publicCache = skill.visibility === 'public' ? { waitUntil, revision: licenseRevision } : undefined;
-          if (realtimeRecommendMode === 'lightweight') {
+          if (skill.visibility !== 'public' || realtimeRecommendMode === 'lightweight') {
+            const load = () => getLightweightRecommendedSkills(
+              recommendEnv,
+              skill.id,
+              skill.categories || [],
+              skill.repoOwner || '',
+              10,
+              (name, dur, desc) => {
+                serverTimings.push({ name, dur, desc });
+              },
+              false,
+              publicCache
+            );
+            if (skill.visibility !== 'public') {
+              return filterQualityEligibleSkills(env.DB, await load(), waitUntil);
+            }
             const { data } = await getCached(
               buildOnlineRecommendCacheKey(skill.id, realtimeRecommendMode),
-              () => getLightweightRecommendedSkills(
-                recommendEnv,
-                skill.id,
-                skill.categories || [],
-                skill.repoOwner || '',
-                10,
-                (name, dur, desc) => {
-                  serverTimings.push({ name, dur, desc });
-                },
-                false,
-                publicCache
-              ),
+              load,
               RECOMMEND_ONLINE_CACHE_TTL_SECONDS,
               { waitUntil, staleWhileRevalidate: 120, revision: licenseRevision }
             );

@@ -109,6 +109,24 @@ describe('public user profile pagination', () => {
     expect(headers['X-Skillscat-Status-Override']).toBe('404');
   });
 
+  it.each([true, false])('checks cached profile skills before serving withdrawals (registered=%s)', async registered => {
+    const { sqlite, request, headers, pending } = fixture(registered, 6);
+    const warm = await request(1, 'large-author', true);
+    expect(warm.skills).toHaveLength(6);
+    await Promise.all(pending);
+    sqlite.exec(`
+      UPDATE skills SET visibility = 'private' WHERE id = 'skill-000';
+      UPDATE skills SET github_hidden_visibility = 'public' WHERE id = 'skill-001';
+      UPDATE skills SET license_status = 'unavailable' WHERE id = 'skill-002';
+      INSERT INTO skill_security_state(skill_id, current_risk_level) VALUES ('skill-003', 'fatal');
+      INSERT INTO skill_security_state(skill_id, vt_last_stats) VALUES ('skill-004', '{"malicious":1}');
+    `);
+    const updated = await request(1, 'large-author', true);
+    expect(updated.skills.map(s => s.id)).toEqual(['skill-005']);
+    expect(updated.profile).toMatchObject({ skillCount: 1, totalStars: 10 });
+    expect(headers['Cache-Control']).toContain('no-store');
+  });
+
   it('keeps page caches separate and never reuses an unpaginated v2 payload', async () => {
     const { request, cacheEntries, pending, queries } = fixture();
     cacheEntries.set('https://cache/user-profile:v2:large-author', Response.json({ profile: {}, skills: Array(137).fill({}) }));
@@ -119,6 +137,8 @@ describe('public user profile pagination', () => {
     expect(second.skills[0].id).toBe('skill-024');
     queries.length = 0;
     expect(await request(2, 'large-author', true)).toEqual(second);
-    expect(queries).toEqual([]);
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).toContain('skills_visibility_id_idx');
+    expect(JSON.parse(String(queries[0].params[0]))).toEqual(second.skills.map(s => s.id));
   });
 });

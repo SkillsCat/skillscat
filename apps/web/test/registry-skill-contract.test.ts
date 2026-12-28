@@ -72,7 +72,7 @@ describe('registry skill response contract', () => {
       licenseSource: 'LICENSE',
     });
     expect(getCached).toHaveBeenCalledWith(
-      expect.stringContaining('registry:skill:v3:'),
+      expect.stringContaining('registry:skill:v4:'),
       expect.any(Function),
       300,
       expect.objectContaining({ revision: 7 })

@@ -123,7 +123,7 @@ export async function processQueuedSkillMetrics(
     const skillRows = await env.DB.prepare(`
       SELECT id, visibility, tier, next_update_at, last_accessed_at
       FROM skills
-      WHERE id IN (${placeholders})
+      WHERE id IN (${placeholders}) AND github_hidden_visibility IS NULL
     `)
       .bind(...chunk)
       .all<MetricSkillRow>();

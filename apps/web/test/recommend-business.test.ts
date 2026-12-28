@@ -54,6 +54,7 @@ function createRecommendDb(): DatabaseSync {
 
   sqlite.exec(`
     CREATE TABLE skills (
+      github_hidden_visibility TEXT,
       license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
@@ -364,7 +365,7 @@ describe('orderRecommendDiscoveryCategories', () => {
       // hydration queries remain.
       expect(secondDb.queries.some((sql) => sql.includes('WITH trending_pool AS MATERIALIZED'))).toBe(false);
       expect(secondDb.queries.some((sql) => sql.includes('JOIN skill_categories sc2'))).toBe(false);
-      expect(secondDb.queries.some((sql) => sql.includes("FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.quality_status = 'eligible' AND s.id IN"))).toBe(true);
+      expect(secondDb.queries.some((sql) => sql.includes("FROM skills s INDEXED BY skills_visibility_id_idx WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable') AND s.github_hidden_visibility IS NULL AND s.quality_status = 'eligible' AND s.id IN"))).toBe(true);
     } finally {
       if (originalCaches === undefined) {
         delete globalRef.caches;

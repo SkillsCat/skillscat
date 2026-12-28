@@ -1,3 +1,5 @@
+import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
+
 export type SkillVisibility = 'public' | 'private' | 'unlisted';
 
 /**
@@ -38,14 +40,13 @@ export async function getCurrentPublicSkillSlugs(
     return new Set();
   }
 
-  const placeholders = uniqueSlugs.map(() => '?').join(',');
   const result = await db.prepare(`
-    SELECT slug
-    FROM skills INDEXED BY skills_visibility_slug_idx
-    WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
-      AND slug IN (${placeholders})
+    SELECT s.slug
+    FROM skills s INDEXED BY skills_visibility_slug_idx
+    WHERE ${PUBLIC_DISCOVERY_SKILL_SQL}
+      AND s.slug IN (SELECT value FROM json_each(?))
   `)
-    .bind(...uniqueSlugs)
+    .bind(JSON.stringify(uniqueSlugs))
     .all<{ slug: string }>();
 
   return new Set((result.results || []).map((row) => row.slug));
@@ -179,7 +180,7 @@ export async function getCurrentPublicSkillIds(
   const result = await db.prepare(`
     SELECT id
     FROM skills INDEXED BY skills_visibility_id_idx
-    WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable')
+    WHERE visibility = 'public' AND license_status NOT IN ('restricted', 'unavailable') AND github_hidden_visibility IS NULL
       AND id IN (${placeholders})
       ${requireQuality ? "AND quality_status = 'eligible'" : ''}
   `)

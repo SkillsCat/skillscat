@@ -1,3 +1,4 @@
+import { getCatalogPageCacheKey } from '$lib/server/cache/keys';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getRecentSkillsPaginated } from '$lib/server/db/business/lists';
@@ -36,7 +37,7 @@ export const load: PageServerLoad = async ({ url, platform, setHeaders, locals, 
   const { data, hit, stale } = await resolvePublicSkillDataCache({
     db: env.DB, request,
     requireQuality: true,
-    cacheKey: `page:recent:v3:${page}`,
+    cacheKey: getCatalogPageCacheKey('recent', page),
     load: (licenseRevision) => getRecentSkillsPaginated({ ...env, licenseRevision }, page, ITEMS_PER_PAGE),
     ttlSeconds: 60,
     getSkills: (value) => value.skills,

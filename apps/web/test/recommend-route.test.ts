@@ -184,7 +184,12 @@ describe('recommend route crawler fallback policy', () => {
     } as never);
 
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toBe('private, no-cache');
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(response.headers.get('x-cache')).toBe('BYPASS');
+    expect(getCached).not.toHaveBeenCalled();
+    expect(markRecommendDirty).not.toHaveBeenCalled();
+    expect(markRecommendFallbackServed).not.toHaveBeenCalled();
+    expect(writeRecommendPrecomputedPayload).not.toHaveBeenCalled();
     expect(response.headers.get('cdn-cache-control')).toBe('no-store');
     expect(response.headers.get('vary')).toBe('Authorization, Cookie');
     expect(checkSkillAccess).toHaveBeenCalledWith('skill_private_org', {

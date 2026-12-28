@@ -102,7 +102,7 @@ describe('public stats cache', () => {
         data: cachedSkills,
         generatedAt: now,
       }),
-      'cache/lists/discovery-count-v2.json': JSON.stringify({
+      'cache/lists/discovery-count-v3.json': JSON.stringify({
         total: 42,
         generatedAt: now,
       }),
@@ -162,7 +162,7 @@ describe('public stats cache', () => {
         data: cachedSkills,
         generatedAt: now,
       }),
-      'cache/lists/discovery-count-v2.json': JSON.stringify({
+      'cache/lists/discovery-count-v3.json': JSON.stringify({
         total: 42,
         generatedAt: now,
       }),
@@ -224,7 +224,7 @@ describe('public stats cache', () => {
         data: [createSkill(1)],
         generatedAt: now,
       }),
-      'cache/lists/discovery-count-v2.json': JSON.stringify({
+      'cache/lists/discovery-count-v3.json': JSON.stringify({
         total: 42,
         generatedAt: now,
       }),

@@ -54,6 +54,7 @@ function createCategoryStatsDb(): DatabaseSync {
   sqlite.exec(`
     CREATE TABLE license_discovery_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
     CREATE TABLE skills (
+      github_hidden_visibility TEXT,
       license_status TEXT NOT NULL DEFAULT 'redistributable',
       id TEXT PRIMARY KEY NOT NULL,
       visibility TEXT NOT NULL,
