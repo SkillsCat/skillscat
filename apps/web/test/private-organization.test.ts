@@ -6,6 +6,7 @@ import { load as loadProfile } from '../src/routes/org/[slug]/+page.server';
 import { load as loadOrgSettings } from '../src/routes/org/[slug]/settings/+layout.server';
 import { load as loadSettingsSkills } from '../src/routes/org/[slug]/settings/skills/+page.server';
 import { load as loadMembers } from '../src/routes/org/[slug]/settings/members/+page.server';
+import { load as loadBookmarks } from '../src/routes/bookmarks/+page.server';
 import { GET as getFavorites } from '../src/routes/api/favorites/+server';
 import { GET as getPage } from '../src/routes/api/orgs/[slug]/page/+server';
 import { GET as members } from '../src/routes/api/orgs/[slug]/members/+server';
@@ -241,6 +242,80 @@ describe('private organizations', () => {
         { id: 'personal', visibility: 'public' },
       ] });
     } finally { sqlite.close(); }
+  });
+
+  it('paginates only readable bookmarks and rechecks access on the last page', async () => {
+    const { sqlite, db, team, put } = scenario();
+    try {
+      const { orgId } = await team();
+      const save = sqlite.prepare('INSERT INTO favorites(user_id, skill_id, created_at) VALUES (?,?,?)');
+      const add = sqlite.prepare(`INSERT INTO skills(id,name,slug,owner_id,visibility,source_type)
+        VALUES (?, 'Personal draft', ?, ?, 'private', 'upload')`);
+      // Equal timestamps must not repeat an item at a page boundary.
+      save.run('member', 'upload', 1);
+      for (let n = 1; n <= 50; n++) {
+        add.run(`mark-${n}`, `notes/draft-${n}`, 'member');
+        save.run('member', `mark-${n}`, 1);
+      }
+      add.run('other', 'other/hidden', 'reader');
+      save.run('member', 'other', 2);
+      const locals = { auth: async () => ({ user: { id: 'member' } }) };
+      const fetch = vi.fn((path: string) => getFavorites({
+        url: new URL(path, 'https://skills.cat'), locals, platform: { env: { DB: db } },
+      } as never));
+      const load = (page: string) => loadBookmarks({
+        url: new URL(`https://skills.cat/bookmarks?page=${page}`), locals, fetch,
+      } as never);
+
+      const first = await load('1');
+      expect(first).toMatchObject({
+        isAuthenticated: true, pagination: { currentPage: 1, totalPages: 2, totalItems: 51 },
+      });
+      expect(first?.favorites).toHaveLength(50);
+      expect(new Set(first?.favorites?.map(row => row.id))).toEqual(
+        new Set(Array.from({ length: 50 }, (_, i) => `mark-${i + 1}`))
+      );
+      expect(await load('2')).toMatchObject({
+        favorites: [{ id: 'upload', visibility: 'private' }], pagination: { currentPage: 2, totalItems: 51 },
+      });
+
+      sqlite.prepare("DELETE FROM org_members WHERE user_id='member' AND org_id=?").run(orgId);
+      await expect(load('2')).rejects.toMatchObject({ status: 302, location: '/bookmarks' });
+      expect(await load('9007199254740991')).toMatchObject({
+        pagination: { currentPage: 1, totalPages: 1, totalItems: 50 },
+      });
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(put).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
+  it('keeps the login prompt, empty list and unavailable bookmarks distinct', async () => {
+    const locals = { auth: async () => ({ user: { id: 'member' } }) };
+    const url = new URL('https://skills.cat/bookmarks');
+    const fetch = vi.fn();
+    const setHeaders = vi.fn();
+    const load = () => loadBookmarks({ url, locals, fetch, setHeaders } as never);
+    expect(await loadBookmarks({ locals: {}, fetch } as never)).toEqual({ isAuthenticated: false });
+    expect(fetch).not.toHaveBeenCalled();
+    fetch.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    expect(await load()).toEqual({ isAuthenticated: false });
+    fetch.mockResolvedValueOnce(Response.json({ favorites: [], total: 0 }));
+    expect(await load()).toMatchObject({ isAuthenticated: true, favorites: [] });
+    fetch.mockResolvedValueOnce(new Response('Fixture failure', { status: 500 }));
+    await expect(load()).rejects.toMatchObject({ status: 500 });
+    expect(setHeaders).not.toHaveBeenCalled();
+
+    const db = { prepare: () => { throw new Error('D1_ERROR: Network connection lost.'); } };
+    for (const DB of [undefined, db]) {
+      const result = await getFavorites({ url, locals, platform: { env: { DB } } } as never);
+      expect(result.status).toBe(503);
+      expect(result.headers.get('Cache-Control')).toContain('no-store');
+      expect(result.headers.get('Retry-After')).toBe('10');
+      expect(await result.clone().text()).not.toContain('D1_ERROR');
+      fetch.mockResolvedValueOnce(result);
+      await expect(load()).rejects.toMatchObject({ status: 503 });
+      expect(setHeaders).toHaveBeenCalledWith({ 'Retry-After': '10' });
+    }
   });
 
   it('keeps GitHub avatars off private bookmarks even for a matching repository owner', async () => {

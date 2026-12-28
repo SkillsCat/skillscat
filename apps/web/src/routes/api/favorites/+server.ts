@@ -1,6 +1,7 @@
 import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
+import { D1_RETRY_AFTER_SECONDS, isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import type { FavoriteSkillCardData } from '$lib/types';
 
 type FavoriteSkillRow = Omit<FavoriteSkillCardData, 'categories'>;
@@ -21,7 +22,7 @@ function parseLimit(raw: string | null): number {
 
 function parseOffset(raw: string | null): number {
   const parsed = Number.parseInt(raw || '0', 10);
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return 0;
   return parsed;
 }
 
@@ -29,6 +30,18 @@ function hasStatus(errorValue: unknown): errorValue is { status: number } {
   if (typeof errorValue !== 'object' || errorValue === null) return false;
   if (!('status' in errorValue)) return false;
   return typeof (errorValue as { status: unknown }).status === 'number';
+}
+
+function unavailable() {
+  return json({ message: 'Service Unavailable' }, {
+    status: 503,
+    headers: {
+      'Cache-Control': 'private, no-store',
+      'CDN-Cache-Control': 'no-store',
+      'Retry-After': String(D1_RETRY_AFTER_SECONDS),
+      'X-Cache': 'BYPASS',
+    },
+  });
 }
 
 /**
@@ -50,15 +63,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
 
     // 从 D1 获取收藏列表
     const db = platform?.env?.DB;
-    if (!db) {
-      // 开发环境返回空数据
-      return json({
-        favorites: [],
-        total: 0,
-        limit,
-        offset,
-      });
-    }
+    if (!db) return unavailable();
 
     // 获取收藏的 skills
     const favorites = await db.prepare(`
@@ -105,7 +110,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
               AND (sp.expires_at IS NULL OR sp.expires_at > ?)
           )
         )
-      ORDER BY f.created_at DESC
+      ORDER BY f.created_at DESC, f.rowid DESC
       LIMIT ? OFFSET ?
     `)
       .bind(userId, userId, userId, userId, userId, now, queryLimit, offset)
@@ -188,8 +193,9 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
       offset,
     });
   } catch (err: unknown) {
-    console.error('Error fetching favorites:', err);
     if (hasStatus(err)) throw err;
+    if (isD1ReadUnavailable(err)) return unavailable();
+    console.error('Error fetching favorites:', err);
     throw error(500, 'Failed to fetch favorites');
   }
 };

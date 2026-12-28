@@ -15,6 +15,7 @@
     itemsPerPage: number;
     baseUrl: string;
     maxCrawlablePage?: number;
+    showRange?: boolean;
   }
 
   let {
@@ -24,6 +25,7 @@
     itemsPerPage,
     baseUrl,
     maxCrawlablePage,
+    showRange = true,
   }: Props = $props();
 
   let gotoInput = $state<HTMLInputElement>();
@@ -93,10 +95,11 @@
 
 {#if totalPages > 1}
   <nav class="pagination" aria-label={messages.pagination.ariaLabel}>
-    <!-- Info text -->
-    <div class="pagination-info">
-      {i18n.t(messages.pagination.showingRange, { start: startItem, end: endItem, total: totalItems })}
-    </div>
+    {#if showRange}
+      <div class="pagination-info">
+        {i18n.t(messages.pagination.showingRange, { start: startItem, end: endItem, total: totalItems })}
+      </div>
+    {/if}
 
     <div class="pagination-controls">
       <!-- Previous button -->

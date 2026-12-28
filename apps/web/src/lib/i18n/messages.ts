@@ -1370,7 +1370,7 @@ const ko: MessageCatalog = {
     next: '다음',
     previousPage: '이전 페이지',
     nextPage: '다음 페이지',
-    page: '{page}페이지',
+    page: '{page} 페이지',
     gotoPlaceholder: '이동',
     gotoAction: '이동',
     gotoPage: '페이지로 이동',

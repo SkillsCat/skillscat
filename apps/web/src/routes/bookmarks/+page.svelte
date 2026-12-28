@@ -2,27 +2,35 @@
   import Grid from '$lib/components/layout/Grid.svelte';
   import SkillCard from '$lib/components/skill/SkillCard.svelte';
   import EmptyState from '$lib/components/feedback/EmptyState.svelte';
-  import SearchBox from '$lib/components/common/SearchBox.svelte';
+  import { afterNavigate } from '$app/navigation';
+  import Input from '$lib/components/ui/Input.svelte';
+  import Pagination from '$lib/components/ui/Pagination.svelte';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import { useI18n } from '$lib/i18n/runtime';
   import { getSettingsCopy } from '$lib/i18n/settings';
-  import { SecurityLockIcon, Search01Icon, Bookmark02Icon } from '@hugeicons/core-free-icons';
+  import { SecurityLockIcon, Search01Icon, Bookmark02Icon, Cancel01Icon } from '@hugeicons/core-free-icons';
   import { matchesSkillCardDescription } from '$lib/text/skill-card-description';
-  import type { FavoriteSkillCardData } from '$lib/types';
+  import type { PageProps } from './$types';
 
-  interface Props {
-    data: {
-      favorites: FavoriteSkillCardData[];
-      isAuthenticated: boolean;
-    };
-  }
-
-  let { data }: Props = $props();
+  let { data }: PageProps = $props();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getSettingsCopy(i18n.locale()));
 
+  let filterContainer = $state<HTMLDivElement>();
   let searchQuery = $state('');
+  const query = $derived(searchQuery.trim());
+  const favorites = $derived(data.favorites ?? []);
+  const filterLabel = $derived(
+    (data.pagination?.totalPages ?? 0) > 1 ? copy.bookmarks.filterPage : copy.bookmarks.filterPlaceholder
+  );
+  afterNavigate(() => { searchQuery = ''; });
+
+  function clearFilter() {
+    searchQuery = '';
+    filterContainer?.querySelector('input')?.focus();
+  }
+
   let showLoginDialog = $state(false);
   let LoginDialogComponent = $state<typeof import('$lib/components/dialog/LoginDialog.svelte').default | null>(null);
 
@@ -41,13 +49,13 @@
   }
 
   const filteredBookmarks = $derived(
-    searchQuery
-      ? data.favorites.filter(
+    query
+      ? favorites.filter(
           (s) =>
-            s.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            matchesSkillCardDescription(s.description, searchQuery)
+            s.name.toLowerCase().includes(query.toLowerCase()) ||
+            matchesSkillCardDescription(s.description, query)
         )
-      : data.favorites
+      : favorites
   );
 </script>
 
@@ -83,20 +91,34 @@
         <HugeiconsIcon icon={SecurityLockIcon} size={40} strokeWidth={1.5} />
       {/snippet}
     </EmptyState>
-  {:else if data.favorites.length > 0}
-    <!-- Search -->
-    <div class="mb-8 max-w-md">
-      <SearchBox
-        placeholder={copy.bookmarks.filterPlaceholder}
+  {:else if favorites.length > 0 && data.pagination}
+    <!-- Private filters must stay out of URLs, shared suggestions and search history. -->
+    <div class="bookmark-filter mb-5 max-w-md" bind:this={filterContainer}>
+      <Input
+        type="search"
+        icon="search"
+        autocomplete="off"
+        spellcheck={false}
+        aria-label={filterLabel}
+        placeholder={filterLabel}
         bind:value={searchQuery}
+        onkeydown={(event) => {
+          if (event.key === 'Escape' && !event.isComposing) clearFilter();
+        }}
       />
+      {#if searchQuery}
+        <button type="button" class="clear-filter" aria-label={messages.searchBox.clearSearch} onclick={clearFilter}>
+          <HugeiconsIcon icon={Cancel01Icon} size={18} strokeWidth={2} />
+        </button>
+      {/if}
     </div>
 
-    <!-- Results count -->
-    <div class="mb-6 text-sm text-fg-muted">
-      {i18n.t(copy.bookmarks.countSummary, {
+    <div class="mb-6 text-sm text-fg-muted" role="status" aria-atomic="true">
+      {i18n.t(data.pagination.totalPages > 1 ? copy.bookmarks.pageSummary : copy.bookmarks.countSummary, {
         shown: filteredBookmarks.length,
-        total: data.favorites.length,
+        total: data.pagination.totalItems,
+        page: data.pagination.currentPage,
+        pages: data.pagination.totalPages,
       })}
     </div>
 
@@ -107,16 +129,18 @@
       {/each}
     </Grid>
 
-    {#if filteredBookmarks.length === 0 && searchQuery}
+    {#if filteredBookmarks.length === 0 && query}
       <EmptyState
         title={messages.common.noMatches}
-        description={i18n.t(messages.common.noMatchesFor, { query: searchQuery })}
+        description={i18n.t(messages.common.noMatchesFor, { query })}
       >
         {#snippet icon()}
           <HugeiconsIcon icon={Search01Icon} size={40} strokeWidth={1.5} />
         {/snippet}
       </EmptyState>
     {/if}
+
+    <Pagination {...data.pagination} baseUrl="/bookmarks" showRange={!query} />
   {:else}
     <EmptyState
       title={copy.bookmarks.emptyTitle}
@@ -139,6 +163,44 @@
 {/if}
 
 <style>
+  .bookmark-filter {
+    position: relative;
+  }
+
+  .bookmark-filter :global(input) {
+    font-size: 1rem;
+    padding-inline-end: 3.25rem;
+  }
+
+  .bookmark-filter :global(input::-webkit-search-cancel-button) {
+    display: none;
+  }
+
+  .clear-filter {
+    position: absolute;
+    inset-inline-end: 0.25rem;
+    top: 50%;
+    transform: translateY(-50%);
+    display: grid;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    border-radius: var(--radius-md);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+
+  .clear-filter:hover {
+    color: var(--fg);
+    background: var(--primary-subtle);
+  }
+
+  .clear-filter:focus-visible,
+  .bookmark-filter :global(input:focus-visible) {
+    outline: 2px solid var(--fg);
+    outline-offset: 3px;
+  }
+
   .page-title {
     display: flex;
     align-items: center;
