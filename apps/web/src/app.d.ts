@@ -88,7 +88,9 @@ declare global {
     }
     // interface Error {}
     // interface PageData {}
-    // interface PageState {}
+    interface PageState {
+      orgTab?: 'skills' | 'members';
+    }
   }
 }
 

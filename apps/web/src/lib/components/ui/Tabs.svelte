@@ -1,8 +1,8 @@
 <script lang="ts">
   /**
    * Tabs - Segmented-control style tab switcher
-   * Items with `href` render as links (page navigation), items with
-   * `onclick` render as buttons (in-place state switching).
+   * Items with `href` render as links, items with
+   * `onclick` switch in place, and `submit` works in a GET form before hydration.
    */
   import type { Snippet } from 'svelte';
   import { useI18n } from '$lib/i18n/runtime';
@@ -15,6 +15,7 @@
     ariaLabel?: string;
     icon?: Snippet;
     onclick?: () => void;
+    submit?: { name: string; value: string };
   }
 
   interface Props {
@@ -52,7 +53,9 @@
       </a>
     {:else}
       <button
-        type="button"
+        type={item.submit ? 'submit' : 'button'}
+        name={item.submit?.name}
+        value={item.submit?.value}
         class={item.active ? 'tab active' : 'tab'}
         aria-pressed={item.active ?? false}
         aria-label={item.ariaLabel}

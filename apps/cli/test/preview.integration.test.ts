@@ -536,6 +536,28 @@ organization private v1
     const { setToken } = await import('../src/utils/auth/auth');
     setToken(orgToken, { type: 'org', id: orgId, slug: orgSlug, name: 'Org CLI Test' });
 
+    // A plain browser GET must render the requested tab before hydration.
+    // No browser session or organization token accompanies this request.
+    const profile = await fetch(`${SITE_URL}/org/${orgSlug}?tab=members`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 SkillsCatPreview/1.0' },
+    });
+    expect(profile.status).toBe(visibility === 'public' ? 200 : 404);
+    expect(profile.headers.get('cache-control')).toContain('no-store');
+    const html = await profile.text();
+    expect(html).not.toContain(skillName);
+    if (visibility === 'public') {
+      const form = html.match(/<form\b[^>]*method="get"[^>]*>[\s\S]*?<\/form>/gi)
+        ?.find(markup => markup.includes('tabs-row'));
+      const button = form?.match(/<button\b[^>]*value="members"[^>]*>/i)?.[0];
+      expect(button).toContain('type="submit"');
+      expect(button).toContain('name="tab"');
+      expect(button).toContain('aria-pressed="true"');
+      expect(html).toContain('class="members-grid');
+    } else {
+      expect(html).not.toContain('Org CLI Test');
+      expect(html).not.toContain('class="members-grid');
+    }
+
     const { whoami } = await import('../src/commands/whoami');
     const whoamiResult = await runCommand(() => whoami());
     expect(whoamiResult.stdout).toContain('Organization: Org CLI Test');

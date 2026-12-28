@@ -1,6 +1,7 @@
 <script lang="ts">
   import { dialogTrigger } from '$lib/components/ui/Modal.svelte';
-  import { goto, invalidateAll } from '$app/navigation';
+  import { goto, invalidateAll, replaceState } from '$app/navigation';
+  import { page } from '$app/state';
   import { getAuthSession, resolveSessionUser, type SessionUserSnapshot } from '$lib/auth-session';
   import SEO from '$lib/components/common/SEO.svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
@@ -58,7 +59,6 @@
     accessCount30d?: number | null;
   }
 
-  type Tab = "skills" | "members";
   type OrgPageErrorKind = "not_found" | "temporary_failure";
 
   interface Props {
@@ -94,7 +94,23 @@
   let leaving = $state(false);
   let activeSlug = $state('');
   let activePage = $state(1);
-  let activeTab = $state<Tab>("skills");
+  const activeTab = $derived(
+    page.state.orgTab ?? (page.url.searchParams.get('tab') === 'members' ? 'members' : 'skills')
+  );
+
+  function selectTab(event: SubmitEvent) {
+    if (!(event.submitter instanceof HTMLButtonElement)) return;
+    event.preventDefault();
+    const tab = event.submitter.value === 'members' ? 'members' : 'skills';
+    if (tab === activeTab) return;
+
+    // Both panels arrive together. Keep this view bookmarkable without
+    // reloading the root layout and the organization on each switch.
+    const url = new URL(page.url);
+    if (tab === 'members') url.searchParams.set('tab', tab);
+    else url.searchParams.delete('tab');
+    replaceState(url, { ...page.state, orgTab: tab });
+  }
 
   const MAX_SEO_TITLE_LENGTH = 68;
   const MAX_SEO_DESCRIPTION_LENGTH = 160;
@@ -295,7 +311,6 @@
     activePage = data.page;
     showLeaveConfirm = false;
     leaveError = '';
-    activeTab = 'skills';
   });
 
   async function loadOrg() {
@@ -487,7 +502,11 @@
         />
       </svg>
     {/snippet}
-    <div class="tabs-row">
+    <!-- A native GET handles clicks before the router attaches. -->
+    <form class="tabs-row" method="get" action={i18n.href(profilePath)} onsubmit={selectTab}>
+      {#if data.page > 1}
+        <input type="hidden" name="page" value={data.page} />
+      {/if}
       <Tabs
         ariaLabel={copy.org.tabsLabel}
         items={[
@@ -496,18 +515,18 @@
             icon: skillsTabIcon,
             active: activeTab === "skills",
             count: org.skillCount,
-            onclick: () => (activeTab = "skills"),
+            submit: { name: 'tab', value: 'skills' },
           },
           {
             label: copy.org.membersTab,
             icon: membersTabIcon,
             active: activeTab === "members",
             count: org.memberCount,
-            onclick: () => (activeTab = "members"),
+            submit: { name: 'tab', value: 'members' },
           },
         ]}
       />
-    </div>
+    </form>
 
     <!-- Tab Content -->
     <div class="tab-content">

@@ -24,7 +24,10 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
   const page = rawPage && /^[1-9]\d{0,4}$/.test(rawPage) ? Number(rawPage) : 1;
   const slug = params.slug;
   if (slug && slug !== slug.toLowerCase()) {
-    throw redirect(308, `/org/${encodeURIComponent(slug.toLowerCase())}${page > 1 ? `?page=${page}` : ''}`);
+    const query = new URLSearchParams();
+    if (page > 1) query.set('page', String(page));
+    if (url.searchParams.get('tab') === 'members') query.set('tab', 'members');
+    throw redirect(308, `/org/${encodeURIComponent(slug.toLowerCase())}${query.size ? `?${query}` : ''}`);
   }
   const fallback = {
     slug,
@@ -64,7 +67,7 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
     const data = resolved.data;
     if (page > 1 && data.org && (page - 1) * ORG_PAGE_SKILLS_LIMIT >= data.org.skillCount) {
       // Another member may have removed the last item on this page.
-      throw redirect(302, url.pathname);
+      throw redirect(302, url.searchParams.get('tab') === 'members' ? `${url.pathname}?tab=members` : url.pathname);
     }
     return {
       slug,

@@ -123,6 +123,7 @@ describe('private organizations', () => {
       expect(put).toHaveBeenCalledTimes(1);
       sqlite.exec("DELETE FROM skills WHERE id = 'skill-1'");
       await expect(load('2')).rejects.toMatchObject({ status: 302, location: '/org/original' });
+      await expect(load('2&tab=members')).rejects.toMatchObject({ status: 302, location: '/org/original?tab=members' });
     } finally {
       sqlite.close();
     }
