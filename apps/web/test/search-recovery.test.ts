@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMigratedDb } from './helpers/migrated-db';
-import { processSearchPrecomputeBatch, seedMissingPrecomputeState } from '../workers/search-precompute';
+import { processRecommendPrecomputeBatch, processSearchPrecomputeBatch, seedMissingPrecomputeState } from '../workers/search-precompute';
 import {
   buildMarkSearchDocumentDirtyStatement,
   buildRemoveSearchDocumentStatements,
@@ -70,6 +70,109 @@ describe('search indexing under backlog', () => {
     } finally { sqlite.close(); }
   });
 
+  it('interleaves initial builds, overdue records and a newer burst of edits', async () => {
+    const { db, sqlite } = createMigratedDb();
+    try {
+      sqlite.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30)
+        INSERT INTO skills(id,name,slug) SELECT 's'||i,'Skill '||i,'owner/s'||i FROM n;
+        INSERT INTO skill_search_state(skill_id,dirty,next_update_at,precomputed_at,algo_version)
+          SELECT id,1,rowid,CASE WHEN rowid<=20 THEN 1 END,CASE WHEN rowid!=21 THEN 'existing' END FROM skills;`);
+      expect((await worker(db, 10)).succeeded).toBe(10);
+      const built = sqlite.prepare('SELECT skill_id FROM skill_search_state WHERE dirty=0').all().map(r => r.skill_id);
+      expect(built).toEqual(expect.arrayContaining(['s21', 's30', 's1']));
+    } finally { sqlite.close(); }
+  });
+
+  it('retains unchanged postings while removing obsolete entries and revising weights', async () => {
+    const { db, sqlite } = createMigratedDb();
+    try {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
+      sqlite.exec(`INSERT INTO skills(id,name,slug) VALUES ('a','Unchanged Oldalpha','one/fixed');
+        INSERT INTO skill_categories VALUES ('a','git');`);
+      await markSearchDirty(db, 'a');
+      await worker(db, 10);
+      sqlite.exec(`UPDATE skill_search_terms SET weight=0 WHERE term='git';
+        UPDATE skill_search_prefixes SET source='stale' WHERE prefix='git';
+        UPDATE skills SET name='Unchanged Newbeta';`);
+      clock.mockReturnValue(200);
+      await markSearchDirty(db, 'a');
+      expect((await worker(db, 10)).succeeded).toBe(1);
+      for (const [table, column] of [['terms','term'],['prefixes','prefix']]) {
+        const find = sqlite.prepare(`SELECT created_at AS created, updated_at AS updated, source, weight
+          FROM skill_search_${table} WHERE skill_id='a' AND ${column}=?`);
+        expect(find.get(column === 'term' ? 'unchanged' : 'unch')).toMatchObject({ created: 100, updated: 100 });
+        expect(find.get(column === 'term' ? 'oldalpha' : 'old')).toBeUndefined();
+        expect(find.get(column === 'term' ? 'newbeta' : 'new')).toMatchObject({ created: 200, updated: 200 });
+        const changed = find.get('git');
+        expect(changed).toMatchObject({ created: 100, updated: 200 });
+        expect(changed!.source).not.toBe('stale');
+        expect(Number(changed!.weight)).toBeGreaterThan(0);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('bounds large transactions and spaces out slow D1 writes within the scheduled budget', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    vi.useFakeTimers({ now: 1000 });
+    try {
+      const text = Array.from({ length: 110 }, (_, i) => 'complexity' + i).join(' ');
+      const insert = sqlite.prepare('INSERT INTO skills(id,name,slug,description) VALUES (?,?,?,?)');
+      const ids = Array.from({ length: 20 }, (_, i) => 'skill' + i);
+      for (const id of ids) insert.run(id, 'Title ' + id, 'team/' + id, text);
+      await markSearchDirtyBatch(db, ids);
+      const original = db.batch.bind(db);
+      const starts: number[] = [];
+      vi.spyOn(db, 'batch').mockImplementation(async statements => {
+        starts.push(Date.now());
+        const result = await original(statements);
+        vi.setSystemTime(Date.now() + 200);
+        return result;
+      });
+      const pending = worker(db, 20);
+      await vi.runAllTimersAsync();
+      expect((await pending).succeeded).toBe(20);
+      expect(starts.length).toBeGreaterThan(2);
+      expect(starts[1] - starts[0]).toBe(500);
+      const inserts = queries.filter(q => /INSERT INTO skill_search_(terms|prefixes) /.test(q.sql));
+      const entries = inserts.map(q => (JSON.parse(String(q.params[0])) as [string, number, unknown[]][])
+        .reduce((n, row) => n + row[2].length, 0));
+      for (let i = 0; i < entries.length; i += 2) expect(entries[i] + entries[i+1]).toBeLessThan(576);
+    } finally { vi.useRealTimers(); sqlite.close(); }
+  });
+
+  it('does not bisect overloaded writes or consume document retries', async () => {
+    const { db, sqlite } = createMigratedDb();
+    try {
+      sqlite.exec(`INSERT INTO skills(id,name,slug) VALUES ('a','First','test/a'),('b','Second','test/b');`);
+      await markSearchDirtyBatch(db, ['a','b']);
+      const batch = vi.spyOn(db, 'batch').mockRejectedValueOnce(new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.'));
+      await expect(worker(db, 20)).rejects.toThrow('overloaded');
+      expect(batch).toHaveBeenCalledOnce();
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_search_state WHERE dirty=1 AND fail_count=0').get()).toEqual({ n: 2 });
+      expect((await worker(db, 20)).succeeded).toBe(2);
+    } finally { sqlite.close(); }
+  });
+
+  it.each([true, false])('retries one overloaded scheduled recommendation read after a cooldown (recovered: %s)', async recovered => {
+    vi.useFakeTimers();
+    try {
+      const error = new Error('D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window');
+      const all = vi.fn().mockRejectedValue(error);
+      if (recovered) all.mockRejectedValueOnce(error).mockResolvedValueOnce({ results: [] });
+      const read = processRecommendPrecomputeBatch({
+        DB: { prepare: () => ({ bind: () => ({ all }) }) }, R2: {}, RECOMMEND_PRECOMPUTE_ENABLED: '1',
+        RECOMMEND_MISSING_STATE_SCAN_HOUR_UTC: String((new Date().getUTCHours() + 1) % 24),
+      } as never);
+      const assertion = recovered ? expect(read).resolves.toMatchObject({ attempted: 0 })
+        : expect(read).rejects.toThrow('Recommend precompute query failed');
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(all).toHaveBeenCalledOnce();
+      await vi.runAllTimersAsync();
+      await assertion;
+      expect(all).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('distinguishes a spent time budget and resumes unattempted work next run', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
@@ -81,7 +184,7 @@ describe('search indexing under backlog', () => {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
       vi.spyOn(db, 'batch').mockImplementationOnce(async statements => {
         const result = await commit(statements);
-        clock.mockReturnValue(now + 11_000);
+        clock.mockReturnValue(now + 61_000);
         return result;
       });
       const result = await worker(db, 20);

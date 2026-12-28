@@ -10,6 +10,7 @@
  */
 
 import type { ExecutionContext, ScheduledController, SearchPrecomputeEnv } from './shared/types';
+import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '../src/lib/server/db/shared/overload';
 import { invalidateCache } from '../src/lib/server/cache';
 import { getLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
 import { getRecommendedSkills } from '../src/lib/server/db/business/recommend';
@@ -45,11 +46,18 @@ const DEFAULT_RECOMMEND_PRECOMPUTE_REQUEST_TIMEOUT_MS = 2_500;
 const RECOMMEND_PRECOMPUTE_CONCURRENCY = 4;
 const RECOMMEND_PRECOMPUTE_CANDIDATE_LIMIT = 10;
 const DEFAULT_SEARCH_PRECOMPUTE_MAX_PER_RUN = 500;
-const DEFAULT_SEARCH_PRECOMPUTE_TIME_BUDGET_MS = 10_000;
+const DEFAULT_SEARCH_PRECOMPUTE_TIME_BUDGET_MS = 60_000;
 const STATE_WRITE_BATCH_SIZE = 50;
 // Cap the number of documents, not just statements. Each may contain
 // up to 96 terms and 160 prefixes, all in the same short D1 transaction.
 const SEARCH_DOCUMENT_BATCH_SIZE = 12;
+// Flush after crossing this threshold. The last document contributes at
+// most 256 entries. Keep transactions small even for long descriptions.
+const SEARCH_INDEX_ENTRY_THRESHOLD = 320;
+
+function pause(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 const DEFAULT_SITEMAP_PREWARM_TIMEOUT_MS = 20_000;
 const DEFAULT_SITEMAP_PREWARM_MAX_PATHS = 24;
 const DEFAULT_SITEMAP_PREWARM_TIME_BUDGET_MS = 8_000;
@@ -264,7 +272,7 @@ export async function processRecommendPrecomputeBatch(
       });
     }
 
-    candidatesResult = await env.DB.prepare(`
+    const readCandidates = () => env.DB.prepare(`
       WITH state_candidates AS MATERIALIZED (
         SELECT skill_id FROM (
           SELECT skill_id FROM skill_recommend_state INDEXED BY skill_recommend_state_due_idx
@@ -338,9 +346,15 @@ export async function processRecommendPrecomputeBatch(
     `)
       .bind(now, limit)
       .all<RecommendPrecomputeCandidate>();
+    candidatesResult = await readCandidates().catch(async error => {
+      if (!isD1Overloaded(error)) throw error;
+      // This is a single scheduled, bounded read, never a user request or a
+      // write. Leave the current D1 resource window before a single retry.
+      await pause(D1_RETRY_AFTER_SECONDS * 1000 + Math.floor(Math.random() * 1000));
+      return readCandidates();
+    });
   } catch (err) {
-    console.warn('Recommend precompute query failed (migration may not be applied yet):', err);
-    return { attempted: 0, succeeded: 0, failed: 0, skipped: 0 };
+    throw new Error('Recommend precompute query failed', { cause: err });
   }
 
   const candidates = candidatesResult.results || [];
@@ -710,14 +724,20 @@ export async function processSearchPrecomputeBatch(
 
     // Interleave fresh documents and the oldest overdue work. Ranking only
     // inside the oldest N let weeks of periodic refreshes starve new skills.
-    // Each window sees a bounded index range, even during a large backfill.
+    // First builds and edits share a bounded recent window. Keep separate
+    // slots so a burst of reclassifications cannot take every recent slot.
     candidatesResult = await env.DB.prepare(`
       WITH work AS (
-        SELECT skill_id, 2 * row_number() OVER (ORDER BY next_update_at DESC, skill_id DESC) - 1 AS slot
+        SELECT skill_id, CASE WHEN initial THEN 2 * seq - 1 ELSE 6 * seq - 3 END AS slot
         FROM (
-          SELECT skill_id, next_update_at FROM skill_search_state INDEXED BY skill_search_state_pending_document_idx
-          WHERE dirty = 1 AND precomputed_at IS NULL AND next_update_at <= ?
-          ORDER BY next_update_at DESC, skill_id DESC LIMIT ${Math.ceil(limit / 2)}
+          SELECT skill_id, algo_version IS NULL AS initial,
+            row_number() OVER (PARTITION BY algo_version IS NULL ORDER BY next_update_at DESC, skill_id DESC) AS seq
+          FROM (
+            SELECT skill_id, next_update_at, algo_version
+            FROM skill_search_state INDEXED BY skill_search_state_pending_document_idx
+            WHERE dirty = 1 AND precomputed_at IS NULL AND next_update_at <= ?
+            ORDER BY next_update_at DESC, skill_id DESC LIMIT ${limit}
+          )
         )
         UNION ALL
         SELECT skill_id, 2 * row_number() OVER (ORDER BY next_update_at, skill_id) AS slot
@@ -793,6 +813,7 @@ export async function processSearchPrecomputeBatch(
   const retirement: Array<[string, number]> = [];
   const pendingWrites: SearchWrite[] = [];
   let documentCount = 0;
+  let entryCount = 0;
 
   const recordFailure = async (skillId: string, revision: number, err: unknown): Promise<void> => {
     failed++;
@@ -816,6 +837,7 @@ export async function processSearchPrecomputeBatch(
     } catch (err) {
       // Do not fan a database outage out into hundreds of retries. Failed
       // D1 batches roll back, so untouched work remains eligible next run.
+      if (isD1Overloaded(err)) throw err;
       if (Date.now() - startedAt >= timeBudgetMs) {
         throw new Error('Search write failed at the time limit', { cause: err });
       }
@@ -834,8 +856,18 @@ export async function processSearchPrecomputeBatch(
 
   const flushWrites = async (): Promise<void> => {
     if (!pendingWrites.length) return;
-    documentCount = 0;
+    const beforeWrite = Date.now();
     await commit(pendingWrites.splice(0));
+    // Yield to interactive reads between expensive writes. Include the
+    // pause in the wall-clock budget, leaving untouched jobs pending.
+    const elapsed = Date.now() - beforeWrite;
+    if (documentCount && elapsed >= 40) {
+      const remaining = timeBudgetMs - (Date.now() - startedAt);
+      const delay = Math.min(remaining, 1500, Math.ceil(elapsed * 1.5));
+      if (delay > 0) await pause(delay);
+    }
+    documentCount = 0;
+    entryCount = 0;
   };
 
   for (let i = 0; i < candidates.length; i++) {
@@ -897,12 +929,14 @@ export async function processSearchPrecomputeBatch(
           tags: parseJsonStringArray(candidate.tags_json),
         });
         documentCount++;
+        entryCount += write.document.terms.length + write.document.prefixes.length;
       }
       pendingWrites.push(write);
     } catch (err) {
       await recordFailure(candidate.id, candidate.revision, err);
     }
-    if (documentCount >= SEARCH_DOCUMENT_BATCH_SIZE || pendingWrites.length >= STATE_WRITE_BATCH_SIZE) {
+    if (documentCount >= SEARCH_DOCUMENT_BATCH_SIZE || entryCount >= SEARCH_INDEX_ENTRY_THRESHOLD
+        || pendingWrites.length >= STATE_WRITE_BATCH_SIZE) {
       await flushWrites();
     }
   }
@@ -947,6 +981,7 @@ export default {
       // so a broken index or a missing migration stays visible to operators.
       searchFailure = err;
       console.error('Search precompute unavailable', err);
+      if (isD1Overloaded(err)) await pause(D1_RETRY_AFTER_SECONDS * 1000);
     }
 
     const recommend = await processRecommendPrecomputeBatch(env);

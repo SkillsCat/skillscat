@@ -511,18 +511,32 @@ function buildBatchReplace(
   rows: Array<[string, number, Array<[string, string, number]>]>,
   now: number
 ) {
+  // Keep unchanged entries (and their secondary indexes) in place. A category
+  // edit can leave nearly every term and prefix in the document unchanged.
+  const documents = `WITH documents AS MATERIALIZED (
+    SELECT s.id, json_extract(d.value, '$[2]') AS entries ${CURRENT_DOCUMENTS}
+  )`;
+  const payload = JSON.stringify(rows);
   return [
-    db.prepare(`DELETE FROM ${table} WHERE skill_id IN (SELECT s.id ${CURRENT_DOCUMENTS})`)
-      .bind(JSON.stringify(rows.map(([id, revision]) => [id, revision]))),
     db.prepare(`
-      WITH documents AS MATERIALIZED (
-        SELECT s.id, json_extract(d.value, '$[2]') AS entries ${CURRENT_DOCUMENTS}
-      )
+      ${documents}
+      DELETE FROM ${table} INDEXED BY ${table}_skill_idx
+      WHERE skill_id IN (SELECT id FROM documents)
+        AND (skill_id, ${column}) NOT IN (
+          SELECT docs.id, json_extract(entry.value, '$[0]')
+          FROM documents docs CROSS JOIN json_each(docs.entries) entry
+        )
+    `).bind(payload),
+    db.prepare(`
+      ${documents}
       INSERT INTO ${table} (skill_id, ${column}, source, weight, created_at, updated_at)
       SELECT docs.id, json_extract(entry.value, '$[0]'), json_extract(entry.value, '$[1]'),
         json_extract(entry.value, '$[2]'), ?, ?
-      FROM documents docs CROSS JOIN json_each(docs.entries) entry
-    `).bind(JSON.stringify(rows), now, now),
+      FROM documents docs CROSS JOIN json_each(docs.entries) entry WHERE true
+      ON CONFLICT(skill_id, ${column}) DO UPDATE SET
+        source = excluded.source, weight = excluded.weight, updated_at = excluded.updated_at
+      WHERE source <> excluded.source OR weight <> excluded.weight
+    `).bind(payload, now, now),
   ];
 }
 
