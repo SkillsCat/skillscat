@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { wrapSqliteD1 } from './helpers/migrated-db';
 
 import { describe, expect, it } from 'vitest';
 
@@ -7,46 +8,6 @@ import {
   getDynamicCategories,
   syncCategoryPublicStats,
 } from '../src/lib/server/db/business/stats';
-
-class SqliteD1Statement {
-  private params: unknown[] = [];
-
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly sql: string
-  ) {}
-
-  bind(...params: unknown[]) {
-    this.params = params;
-    return this;
-  }
-
-  async first<T>() {
-    return (this.db.prepare(this.sql).get(...this.params) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return {
-      results: this.db.prepare(this.sql).all(...this.params) as T[],
-    };
-  }
-
-  async run() {
-    this.db.prepare(this.sql).run(...this.params);
-    return { success: true };
-  }
-}
-
-class SqliteD1Database {
-  readonly queries: string[] = [];
-
-  constructor(private readonly db: DatabaseSync) {}
-
-  prepare(sql: string) {
-    this.queries.push(sql.replace(/\s+/g, ' ').trim());
-    return new SqliteD1Statement(this.db, sql);
-  }
-}
 
 function createCategoryStatsDb(): DatabaseSync {
   const sqlite = new DatabaseSync(':memory:');
@@ -123,6 +84,68 @@ function createCategoryStatsDb(): DatabaseSync {
 }
 
 describe('category public stats', () => {
+  it('refreshes more categories than D1 can bind at once and keeps public counts scoped to each batch', async () => {
+    const sqlite = createCategoryStatsDb();
+    try {
+      const slugs = Array.from({ length: 115 }, (_, i) => `topic-${i}`);
+      const insert = sqlite.prepare('INSERT INTO skill_categories (skill_id, category_slug) VALUES (?, ?)');
+      sqlite.exec(`INSERT INTO skills (id, visibility) VALUES ('visible', 'public'), ('hidden', 'private')`);
+      for (const slug of slugs) insert.run('hidden', slug);
+      insert.run('visible', slugs[0]);
+      insert.run('visible', slugs[slugs.length - 1]);
+
+      const { db, batches, queries } = wrapSqliteD1(sqlite);
+      await syncCategoryPublicStats(db, [...slugs, slugs[0]], 1234);
+      const counts = queries.filter(query => query.sql.includes('GROUP BY sc.category_slug'));
+      expect(counts.length).toBeGreaterThan(1);
+      expect(batches).toHaveLength(counts.length);
+      expect(batches.reduce((n, size) => n + size, 0)).toBe(slugs.length * 2);
+      expect(counts.length).toBeLessThan(slugs.length);
+      for (const query of counts) expect(query.params.length).toBeLessThanOrEqual(100);
+      expect(sqlite.prepare(`
+        SELECT COUNT(*) AS n, SUM(public_skill_count) AS total
+        FROM category_public_stats
+        WHERE license_reviewed = 1 AND license_sync_token IS NULL AND updated_at = 1234
+      `).get()).toEqual({ n: 115, total: 2 });
+      expect(sqlite.prepare(`
+        SELECT category_slug FROM category_public_stats WHERE public_skill_count > 0 ORDER BY category_slug
+      `).all()).toEqual([{ category_slug: 'topic-0' }, { category_slug: 'topic-114' }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('does not republish a category invalidated between aggregation and the batch write', async () => {
+    const sqlite = createCategoryStatsDb();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills (id, visibility) VALUES ('item', 'public');
+        INSERT INTO categories (id, slug, name, type) VALUES
+          ('a', 'first', 'A', 'predefined'), ('b', 'second', 'B', 'predefined');
+        INSERT INTO skill_categories (skill_id, category_slug) VALUES ('item', 'first'), ('item', 'second');
+      `);
+      const { db } = wrapSqliteD1(sqlite);
+      const batch = db.batch.bind(db);
+      db.batch = (statements) => {
+        sqlite.exec(`
+          DELETE FROM skill_categories WHERE category_slug = 'first';
+          UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL WHERE category_slug = 'first';
+        `);
+        return batch(statements);
+      };
+      await syncCategoryPublicStats(db, ['first', 'second']);
+      expect(sqlite.prepare(`
+        SELECT c.slug, c.skill_count, s.license_reviewed
+        FROM categories c JOIN category_public_stats s ON s.category_slug = c.slug ORDER BY c.slug
+      `).all()).toEqual([
+        { slug: 'first', skill_count: 0, license_reviewed: 0 },
+        { slug: 'second', skill_count: 1, license_reviewed: 1 },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('syncs snapshot rows and dynamic category counters from public skills only', async () => {
     const sqlite = createCategoryStatsDb();
     sqlite.exec(`
@@ -147,8 +170,8 @@ describe('category public stats', () => {
         ('skill-3', 'custom-a');
     `);
 
-    const db = new SqliteD1Database(sqlite);
-    await syncCategoryPublicStats(db as never, ['custom-a', 'custom-b'], 5000);
+    const { db } = wrapSqliteD1(sqlite);
+    await syncCategoryPublicStats(db, ['custom-a', 'custom-b'], 5000);
 
     expect(sqlite.prepare(`
       SELECT
@@ -197,7 +220,7 @@ describe('category public stats', () => {
     ]);
 
     // Both dynamic categories fall below the indexation threshold (8 skills).
-    await expect(getDynamicCategories(db as never)).resolves.toEqual([]);
+    await expect(getDynamicCategories(db)).resolves.toEqual([]);
   });
 
   it('lists dynamic categories only once they reach the indexation threshold', async () => {
@@ -240,10 +263,10 @@ describe('category public stats', () => {
         ('skill-7', 'small-cat');
     `);
 
-    const db = new SqliteD1Database(sqlite);
-    await syncCategoryPublicStats(db as never, ['big-cat', 'small-cat'], 5000);
+    const { db } = wrapSqliteD1(sqlite);
+    await syncCategoryPublicStats(db, ['big-cat', 'small-cat'], 5000);
 
-    await expect(getDynamicCategories(db as never)).resolves.toEqual([
+    await expect(getDynamicCategories(db)).resolves.toEqual([
       {
         slug: 'big-cat',
         name: 'Big Cat',
@@ -283,11 +306,11 @@ describe('category public stats', () => {
       SELECT id, 'broad' FROM skills;
     `);
 
-    const db = new SqliteD1Database(sqlite);
-    await syncCategoryPublicStats(db as never, ['broad'], 5000);
+    const { db, queries } = wrapSqliteD1(sqlite);
+    await syncCategoryPublicStats(db, ['broad'], 5000);
 
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_catalog_public_rank_idx'))).toBe(true);
-    expect(db.queries.some((sql) => sql.includes('INDEXED BY skills_catalog_category_rank_idx'))).toBe(true);
+    expect(queries.some(({ sql }) => sql.includes('INDEXED BY skills_catalog_public_rank_idx'))).toBe(true);
+    expect(queries.some(({ sql }) => sql.includes('INDEXED BY skills_catalog_category_rank_idx'))).toBe(true);
 
     const trendingPlan = sqlite.prepare(`
       EXPLAIN QUERY PLAN
@@ -351,9 +374,9 @@ describe('category public stats', () => {
         ('skill-4', 'security');
     `);
 
-    const db = new SqliteD1Database(sqlite);
+    const { db } = wrapSqliteD1(sqlite);
     const stats = await getCategoryStats({
-      DB: db as never,
+      DB: db,
       R2: undefined,
     });
 
@@ -385,8 +408,8 @@ describe('category public stats', () => {
       INSERT INTO category_public_stats (category_slug, public_skill_count, license_reviewed, updated_at)
       VALUES ('git', 99, 0, 1000);
     `);
-    const db = new SqliteD1Database(sqlite);
-    const stats = await getCategoryStats({ DB: db as never, R2: undefined });
+    const { db } = wrapSqliteD1(sqlite);
+    const stats = await getCategoryStats({ DB: db, R2: undefined });
     expect(stats.git).toBe(1);
     expect(sqlite.prepare("SELECT license_reviewed, public_skill_count FROM category_public_stats WHERE category_slug = 'git'").get())
       .toEqual({ license_reviewed: 1, public_skill_count: 1 });

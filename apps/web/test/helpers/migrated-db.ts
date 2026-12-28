@@ -7,6 +7,11 @@ export function createMigratedDb() {
   for (const name of readdirSync(directory).filter((name) => name.endsWith('.sql')).sort()) {
     sqlite.exec(readFileSync(new URL(name, directory), 'utf8'));
   }
+  return wrapSqliteD1(sqlite);
+}
+
+export function wrapSqliteD1(sqlite: DatabaseSync) {
+  const batches: number[] = [];
   const queries: Array<{ sql: string; params: unknown[] }> = [];
   function prepare(sql: string) {
     let params: unknown[] = [];
@@ -25,11 +30,12 @@ export function createMigratedDb() {
     };
   }
   const db = { prepare, async batch(statements: Array<ReturnType<typeof prepare>>) {
+    batches.push(statements.length);
     sqlite.exec('BEGIN');
     try { const results = await Promise.all(statements.map((statement) => statement.run())); sqlite.exec('COMMIT'); return results; }
     catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   } } as unknown as D1Database;
-  return { sqlite, db, queries };
+  return { sqlite, db, queries, batches };
 }
 
 export function createMemoryKv() {

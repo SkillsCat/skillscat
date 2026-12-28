@@ -1,46 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
+import { wrapSqliteD1 } from './helpers/migrated-db';
 import { describe, expect, it, vi } from 'vitest';
 
 import { findSkillArchiveObjectKey, isSkillArchiveObjectKey } from '../src/lib/server/skill/archive';
 import { restoreArchivedSkillFromR2 } from '../src/lib/server/skill/resurrection';
 import { archiveSkill, loadArchiveCategorySlugsBySkillId } from '../workers/archive';
-
-class SqliteD1Statement {
-  private params: unknown[] = [];
-
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly sql: string
-  ) {}
-
-  bind(...params: unknown[]) {
-    this.params = params;
-    return this;
-  }
-
-  async first<T>() {
-    return (this.db.prepare(this.sql).get(...this.params) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return {
-      results: this.db.prepare(this.sql).all(...this.params) as T[],
-    };
-  }
-
-  async run() {
-    this.db.prepare(this.sql).run(...this.params);
-    return { success: true };
-  }
-}
-
-class SqliteD1Database {
-  constructor(private readonly db: DatabaseSync) {}
-
-  prepare(sql: string) {
-    return new SqliteD1Statement(this.db, sql);
-  }
-}
 
 describe('skill archive helpers', () => {
   it('matches only the exact archived skill object key', () => {
@@ -186,7 +150,7 @@ describe('skill archive helpers', () => {
     };
 
     const restored = await restoreArchivedSkillFromR2({
-      db: new SqliteD1Database(sqlite) as never,
+      db: wrapSqliteD1(sqlite).db,
       r2: r2 as unknown as R2Bucket,
       skillId: 'skill-123',
       stars: 42,

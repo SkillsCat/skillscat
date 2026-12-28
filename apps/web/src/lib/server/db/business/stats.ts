@@ -48,6 +48,9 @@ interface PublicStatsCachePayload {
 
 const pendingPredefinedCategoryStatsSync = new WeakMap<D1Database, Promise<void>>();
 const CATEGORY_PUBLIC_TOP_SKILL_IDS_LIMIT = 96;
+// A daily refresh can cover more than D1's 100 parameters. Keep the
+// aggregate small and claim only the categories we're ready to publish.
+const CATEGORY_STATS_BATCH_SIZE = 8;
 const PUBLIC_STATS_CACHE_KEY = 'stats/catalog-public-v1';
 // This is the homepage's display count. The trending cron refreshes it hourly.
 const PUBLIC_STATS_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
@@ -434,8 +437,12 @@ export async function syncCategoryPublicStats(
   now = Date.now()
 ): Promise<void> {
   const normalizedSlugs = normalizeCategorySlugs(categorySlugs);
-  if (normalizedSlugs.length === 0) return;
+  for (let start = 0; start < normalizedSlugs.length; start += CATEGORY_STATS_BATCH_SIZE) {
+    await syncCategoryStatsBatch(db, normalizedSlugs.slice(start, start + CATEGORY_STATS_BATCH_SIZE), now);
+  }
+}
 
+async function syncCategoryStatsBatch(db: D1Database, slugs: string[], now: number): Promise<void> {
   // A concurrent eligibility change clears the token, including while an initial
   // aggregate is being built. Unrelated categories keep their current snapshots.
   const token = crypto.randomUUID();
@@ -443,13 +450,14 @@ export async function syncCategoryPublicStats(
     INSERT INTO category_public_stats (category_slug, license_reviewed, license_sync_token)
     SELECT value, 0, ? FROM json_each(?) WHERE true
     ON CONFLICT(category_slug) DO UPDATE SET license_sync_token = excluded.license_sync_token
-  `).bind(token, JSON.stringify(normalizedSlugs)).run();
-  const aggregateMap = await loadCategoryAggregates(db, normalizedSlugs);
+  `).bind(token, JSON.stringify(slugs)).run();
+  const aggregateMap = await loadCategoryAggregates(db, slugs);
   const columnSupport = await getCategoryPublicStatsColumnSupport(db);
   const includeTopSkillIds = columnSupport.topSkillIdsJson;
   const includeTopRankedSkillIds = columnSupport.topRankedSkillIdsJson;
 
-  for (const slug of normalizedSlugs) {
+  const writes: D1PreparedStatement[] = [];
+  for (const slug of slugs) {
     const aggregate = aggregateMap.get(slug);
     const count = aggregate?.count ?? 0;
     const maxTs = aggregate?.maxTs ?? null;
@@ -470,16 +478,19 @@ export async function syncCategoryPublicStats(
       columns.push('top_ranked_skill_ids_json');
       values.push(topRankedSkillIdsJson);
     }
-    await db.prepare(`
+    writes.push(db.prepare(`
       UPDATE category_public_stats SET license_reviewed = 1, license_sync_token = NULL,
         ${columns.map(column => column + ' = ?').join(', ')}
       WHERE category_slug = ? AND license_sync_token = ?
-    `).bind(...values, slug, token).run();
+    `).bind(...values, slug, token));
 
-    await db.prepare(`
+    writes.push(db.prepare(`
       UPDATE categories SET skill_count = ?, updated_at = ? WHERE slug = ?
         AND EXISTS (SELECT 1 FROM category_public_stats WHERE category_slug = ?
           AND license_reviewed = 1 AND updated_at = ? AND public_skill_count = ?)
-    `).bind(count, now, slug, slug, now, count).run();
+    `).bind(count, now, slug, slug, now, count));
   }
+  // Publish each snapshot and its matching counter atomically, with at
+  // most two small writes per category and no per-counter round trips.
+  await db.batch(writes);
 }
