@@ -12,7 +12,8 @@ import {
   assessSecurityWithDecisionModel,
   screenSecurityWithDecisionModel,
 } from './shared/ai/decision-security';
-import { TypeSafeRateLimitError } from './shared/ai/typesafe';
+import { getJevEndpoint, TypeSafeRateLimitError } from './shared/ai/typesafe';
+import { guardModelInput, ModelInputUnavailable, type ModelInputGuard } from './shared/ai/model-input';
 import {
   formatOpenRouterErrorForLog,
   getOpenRouterJsonGenerationOptions,
@@ -459,8 +460,10 @@ export function parseAiAssessment(content: string): AiAssessmentResult | null {
 async function callOpenRouter(
   model: string,
   prompt: string,
-  apiKey: string
+  apiKey: string,
+  beforeRequest?: ModelInputGuard
 ): Promise<OpenRouterCallResult> {
+  await beforeRequest?.();
   const response = await fetch(OPENROUTER_API_URL, {
     method: 'POST',
     headers: {
@@ -628,11 +631,12 @@ export async function runAiPipeline(
   files: SecurityFileInput[],
   heuristic: ReturnType<typeof runSecurityHeuristics>,
   tier: SecurityAnalysisTier,
-  env: SecurityAnalysisEnv
+  env: SecurityAnalysisEnv,
+  beforeRequest?: ModelInputGuard
 ): Promise<AiAssessmentResult | null> {
   const candidates = getTierModelCandidates(tier, env);
   if (tier === 'premium') {
-    return runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates);
+    return runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates, beforeRequest);
   }
 
   const decisionModels = resolveDecisionModelCandidates(env);
@@ -654,6 +658,7 @@ export async function runAiPipeline(
           provider: 'openrouter',
           model,
           apiKey: decisionKey,
+          beforeRequest,
         });
         if (triage.verdict === 'benign' && canFastPassBenign && triage.assessment) {
           return triage.assessment;
@@ -662,7 +667,8 @@ export async function runAiPipeline(
           flaggedDecisionAssessment = triage.assessment;
           return null;
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof ModelInputUnavailable) throw error;
         log.warn(`OpenRouter Decisions screening unavailable for ${model}`);
       }
     }
@@ -689,9 +695,10 @@ export async function runAiPipeline(
         if (screened) return screened;
       }
       try {
-        const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter(isOpenRouterFreeModel));
+        const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter(isOpenRouterFreeModel), beforeRequest);
         if (assessment) return assessment;
       } catch (error) {
+        if (error instanceof ModelInputUnavailable) throw error;
         freeError = error;
         if (isOpenRouterFreePauseError(error)) {
           // Preserve the shared cooldown even when a decision model or Jev succeeds below.
@@ -711,9 +718,10 @@ export async function runAiPipeline(
   let typeSafeRateLimit: TypeSafeRateLimitError | null = null;
   if (!flaggedDecisionAssessment) {
     try {
-      const assessment = await assessSecurityWithDecisionModel(allFiles, files, env);
+      const assessment = await assessSecurityWithDecisionModel(allFiles, files, env, getJevEndpoint(env, beforeRequest));
       if (assessment) return assessment;
     } catch (error) {
+      if (error instanceof ModelInputUnavailable) throw error;
       if (error instanceof TypeSafeRateLimitError) typeSafeRateLimit = error;
       log.warn('TypeSafe security fallback unavailable');
     }
@@ -727,9 +735,10 @@ export async function runAiPipeline(
     throw freeError;
   }
   try {
-    const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter((model) => !isOpenRouterFreeModel(model)));
+    const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter((model) => !isOpenRouterFreeModel(model)), beforeRequest);
     if (assessment) return assessment;
   } catch (error) {
+    if (error instanceof ModelInputUnavailable) throw error;
     if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
     if (typeSafeRateLimit) throw typeSafeRateLimit;
     throw error;
@@ -746,10 +755,11 @@ async function runOpenRouterPipeline(
   heuristic: ReturnType<typeof runSecurityHeuristics>,
   tier: SecurityAnalysisTier,
   env: SecurityAnalysisEnv,
-  modelCandidates: string[]
+  modelCandidates: string[],
+  beforeRequest?: ModelInputGuard
 ): Promise<AiAssessmentResult | null> {
-  if (!env.OPENROUTER_API_KEY) return null;
-  if (modelCandidates.length === 0) return null;
+  const apiKey = env.OPENROUTER_API_KEY;
+  if (!apiKey || modelCandidates.length === 0) return null;
   const stabilityRounds = parsePositiveInt(env.SECURITY_STABILITY_ROUNDS, DEFAULT_STABILITY_ROUNDS, MAX_STABILITY_ROUNDS);
   const precomputedContext = {
     heuristicSummary: buildHeuristicSummaryContext(heuristic),
@@ -768,11 +778,16 @@ async function runOpenRouterPipeline(
       let totalCostUsd = 0;
       let hasCostData = false;
 
+      const assess = (stage: Parameters<typeof buildAssessmentPrompt>[0], prior?: string) =>
+        callOpenRouter(
+          model, buildAssessmentPrompt(stage, files, heuristic, prior, allFiles, precomputedContext),
+          apiKey, beforeRequest
+        );
       for (let round = 1; round <= stabilityRounds; round += 1) {
-        const initial = await callOpenRouter(model, buildAssessmentPrompt('initial', files, heuristic, previousJson, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
-        const reviewed = await callOpenRouter(model, buildAssessmentPrompt('review', files, heuristic, initial.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
-        const confirmed = await callOpenRouter(model, buildAssessmentPrompt('confirm', files, heuristic, reviewed.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
-        const finalized = await callOpenRouter(model, buildAssessmentPrompt('final', files, heuristic, confirmed.content, allFiles, precomputedContext), env.OPENROUTER_API_KEY);
+        const initial = await assess('initial', previousJson);
+        const reviewed = await assess('review', initial.content);
+        const confirmed = await assess('confirm', reviewed.content);
+        const finalized = await assess('final', confirmed.content);
 
         totalPromptTokens += initial.promptTokens + reviewed.promptTokens + confirmed.promptTokens + finalized.promptTokens;
         totalCompletionTokens += initial.completionTokens + reviewed.completionTokens + confirmed.completionTokens + finalized.completionTokens;
@@ -817,6 +832,7 @@ async function runOpenRouterPipeline(
         return finalAssessment;
       }
     } catch (error) {
+      if (error instanceof ModelInputUnavailable) throw error;
       lastError = error instanceof Error ? error : new Error(String(error));
       if (tier === 'free' && isOpenRouterFreePauseError(error)) {
         throw error;
@@ -1261,6 +1277,8 @@ async function updateStateFromExistingScan(
       premium_requested_fingerprint = excluded.premium_requested_fingerprint,
       premium_last_analyzed_fingerprint = excluded.premium_last_analyzed_fingerprint,
       updated_at = excluded.updated_at
+    WHERE skill_security_state.content_fingerprint IS NULL
+       OR skill_security_state.content_fingerprint = excluded.content_fingerprint
   `)
     .bind(
       params.skillId,
@@ -1338,6 +1356,8 @@ function buildUpdateStateAfterSuccessStatement(
       last_error = NULL,
       last_error_at = NULL,
       updated_at = excluded.updated_at
+    WHERE skill_security_state.content_fingerprint IS NULL
+       OR skill_security_state.content_fingerprint = excluded.content_fingerprint
   `)
     .bind(
       params.skillId,
@@ -1494,6 +1514,8 @@ async function deferSecurityAnalysisForAiPause(
       last_error = NULL,
       last_error_at = NULL,
       updated_at = excluded.updated_at
+    WHERE skill_security_state.content_fingerprint IS NULL
+       OR skill_security_state.content_fingerprint = excluded.content_fingerprint
   `)
     .bind(
       params.skillId,
@@ -1694,11 +1716,13 @@ async function processSecurityMessage(
     || env.TYPESAFE_API_KEY?.trim()
   );
   // Check after R2 reads, including for queue messages with preloaded public metadata.
-  const stillPublic = skill.visibility === 'public' && Boolean(await env.DB.prepare(`
+  const currentPublicRevision = () => env.DB.prepare(`
     SELECT 1 FROM skills s JOIN skill_security_state ss ON ss.skill_id = s.id
     WHERE s.id = ? AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
       AND ss.content_fingerprint = ? LIMIT 1
-  `).bind(skill.id, contentFingerprint).first());
+  `).bind(skill.id, contentFingerprint).first();
+  const stillPublic = skill.visibility === 'public' && Boolean(await currentPublicRevision());
+  const beforeRequest = guardModelInput(currentPublicRevision);
   const aiEligible = stillPublic && (!heuristic.pureText
     || heuristic.hasBundledDependencies
     || requestedTier === 'premium'
@@ -1715,11 +1739,18 @@ async function processSecurityMessage(
 
   if (requestedTier === 'premium' && canRunPremiumAnalysis(env) && aiEligible && aiFiles.length > 0) {
     try {
-      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'premium', env);
+      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'premium', env, beforeRequest);
+      await beforeRequest();
       if (aiResult) {
         executedTier = 'premium';
       }
     } catch (aiError) {
+      if (aiError instanceof ModelInputUnavailable) {
+        if (aiError.cause) throw aiError.cause;
+        // The outstanding lease stays dirty for a fresh local or public scan.
+        return;
+      }
+      if (!await currentPublicRevision()) return;
       log.error(`Premium AI pipeline degraded for ${skill.id}:`, aiError);
     }
 
@@ -1745,8 +1776,15 @@ async function processSecurityMessage(
 
   if (executedTier === 'free' && aiEligible && aiFiles.length > 0) {
     try {
-      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'free', env);
+      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'free', env, beforeRequest);
+      await beforeRequest();
     } catch (aiError) {
+      if (aiError instanceof ModelInputUnavailable) {
+        if (aiError.cause) throw aiError.cause;
+        // The outstanding lease stays dirty for a fresh local or public scan.
+        return;
+      }
+      if (!await currentPublicRevision()) return;
       if (isOpenRouterFreePauseError(aiError) || aiError instanceof TypeSafeRateLimitError) {
         const freePauseUntil = aiError instanceof TypeSafeRateLimitError
           ? Date.now() + aiError.retryAfterMs

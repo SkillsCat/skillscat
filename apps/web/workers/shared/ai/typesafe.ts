@@ -1,3 +1,5 @@
+import type { ModelInputGuard } from './model-input';
+
 /** Shared typed-question contract used by TypeSafe System One and OpenRouter Decisions. */
 export const DEFAULT_TYPESAFE_MODEL = 'jev-1.16.0';
 const DECISION_URLS = {
@@ -25,6 +27,7 @@ export interface DecisionEndpoint {
   provider: keyof typeof DECISION_URLS;
   model: string;
   apiKey: string;
+  beforeRequest?: ModelInputGuard;
   maxStateBytes?: number;
   maxBodyBytes?: number;
 }
@@ -153,15 +156,15 @@ function retryAfterMs(headers: Headers): number {
   return Number.isFinite(delay) && delay > 0 ? Math.max(DEFAULT_BACKOFF_MS, delay) : DEFAULT_BACKOFF_MS;
 }
 
-export function getJevEndpoint(env: TypeSafeEnv): DecisionEndpoint | undefined {
+export function getJevEndpoint(env: TypeSafeEnv, beforeRequest?: ModelInputGuard): DecisionEndpoint | undefined {
   const apiKey = env.TYPESAFE_API_KEY?.trim();
-  if (apiKey) return { provider: 'typesafe', apiKey, model: env.TYPESAFE_MODEL?.trim() || DEFAULT_TYPESAFE_MODEL };
+  if (apiKey) return { provider: 'typesafe', apiKey, beforeRequest, model: env.TYPESAFE_MODEL?.trim() || DEFAULT_TYPESAFE_MODEL };
 }
 
 export async function evaluateWithJev<Q extends Record<string, Question>>(
-  state: Record<string, unknown>, questions: Q, env: TypeSafeEnv,
+  state: Record<string, unknown>, questions: Q, env: TypeSafeEnv, beforeRequest?: ModelInputGuard,
 ) {
-  const endpoint = getJevEndpoint(env);
+  const endpoint = getJevEndpoint(env, beforeRequest);
   return endpoint ? evaluateDecisionQuestions(state, questions, env.KV, endpoint) : null;
 }
 
@@ -227,6 +230,7 @@ export async function evaluateDecisionQuestions<Q extends Record<string, Questio
     }
   }
 
+  await endpoint.beforeRequest?.();
   const response = await fetch(DECISION_URLS[provider], {
     method: 'POST',
     signal: AbortSignal.timeout(TIMEOUT_MS),

@@ -1,5 +1,6 @@
 import { CATEGORIES } from '../classification/categories';
 import type { ClassificationResult } from '../types';
+import type { ModelInputGuard } from './model-input';
 import { evaluateWithJev, type NoulQuestion, type TypeSafeEnv } from './typesafe';
 
 // Initial policy, to be calibrated on labeled SkillsCat data before rollout.
@@ -20,9 +21,10 @@ export async function classifyWithJev(
   skillMd: string,
   tags: string[],
   env: TypeSafeEnv,
+  beforeRequest?: ModelInputGuard,
 ): Promise<ClassificationResult | null> {
   if (!env.TYPESAFE_API_KEY?.trim()) return null;
-  const result = await evaluateWithJev({ skillMd, tags }, JEV_CATEGORY_QUESTIONS, env);
+  const result = await evaluateWithJev({ skillMd, tags }, JEV_CATEGORY_QUESTIONS, env, beforeRequest);
   if (!result) return null;
   const selected = CATEGORIES.map(({ slug }) => ({ slug, probability: result.answers[slug].noul }))
     .filter(({ probability }) => probability >= CATEGORY_PROBABILITY_THRESHOLD)

@@ -105,6 +105,77 @@ describe('non-public content stays local in background workers', () => {
     } finally { sqlite.close(); }
   });
 
+  it.each(['security', 'screening', 'classification', 'introduction'] as const)(
+    'does not send a second %s request if the skill becomes private during the first one',
+    async (stage) => {
+      const { sqlite, env, batch, message } = setup('public');
+      const request = vi.fn(async () => {
+        sqlite.exec("UPDATE skills SET visibility='private' WHERE id='one'");
+        if (stage === 'security') return Response.json({ choices: [{ message: { content: '{}' } }] });
+        return new Response(null, { status: 503 });
+      });
+      vi.stubGlobal('fetch', request);
+      try {
+        if (stage === 'introduction') {
+          await ensureSkillSummary(Object.assign(env, { FREE_MODELS: 'one:free,two:free' }), {
+            skillId: 'one', skillMdContent: '# One',
+          });
+          expect(request).toHaveBeenCalledTimes(1);
+          expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_localizations').get()).toEqual({ n: 0 });
+        } else {
+          if (stage === 'classification') {
+            await classification.queue(batch, env, {} as never);
+          } else {
+            if (stage === 'screening') {
+              Object.assign(message.body, { requestedTier: 'free', trigger: 'manual' });
+            } else {
+              Object.assign(env, { SECURITY_PREMIUM_MODEL: 'fixture/premium' });
+            }
+            await security.queue(batch, env, {} as never);
+            expect(request).toHaveBeenCalledTimes(1);
+            expect(sqlite.prepare('SELECT dirty FROM skill_security_state').get()).toEqual({ dirty: 1 });
+          }
+          expect(message.ack).toHaveBeenCalledOnce();
+          expect(message.retry).not.toHaveBeenCalled();
+        }
+        expect(request).toHaveBeenCalledTimes(1);
+      } finally { sqlite.close(); }
+    }
+  );
+
+  it('does not publish a stale classification after a revision change in flight', async () => {
+    const { sqlite, env, batch, message } = setup('public');
+    const request = vi.fn(async () => {
+      sqlite.exec("UPDATE skills SET content_hash='rev2' WHERE id='one'");
+      return Response.json({ choices: [{ message: { content: '{"categories":["code-review"],"confidence":1}' } }] });
+    });
+    vi.stubGlobal('fetch', request);
+    try {
+      await classification.queue(batch, env, {} as never);
+      expect(request).toHaveBeenCalledOnce();
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBeNull();
+    } finally { sqlite.close(); }
+  });
+
+  it.each(['private', 'updated'] as const)('rejects a late introduction when the skill is %s', async (change) => {
+    const { sqlite, env } = setup('public');
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      sqlite.exec(change === 'private'
+        ? "UPDATE skills SET visibility='private' WHERE id='one'"
+        : "UPDATE skills SET content_hash='rev2' WHERE id='one'");
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        en: 'Review a project and produce a summary of the key changes for a release.',
+      }) } }] });
+    }));
+    try {
+      await ensureSkillSummary(env, { skillId: 'one', skillMdContent: '# One' });
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT summary FROM skills WHERE id='one'").get()?.summary).toBeNull();
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_localizations').get()).toEqual({ n: 0 });
+    } finally { sqlite.close(); }
+  });
+
   it('retires stale VirusTotal candidates when upstream content has been hidden', async () => {
     const { sqlite, db } = setup('public');
     try {

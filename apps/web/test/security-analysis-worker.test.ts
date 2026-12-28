@@ -221,37 +221,31 @@ describe('security analysis worker helpers', () => {
   });
 
   it('claims a security analysis lease only when the state row is available', async () => {
-    const runs: unknown[][] = [];
-    const db = {
-      prepare: (sql: string) => {
-        expect(sql).toContain('INSERT INTO skill_security_state');
-        expect(sql).toContain("WHERE skill_security_state.status != 'running'");
-        return {
-          bind: (...args: unknown[]) => {
-            runs.push(args);
-            return {
-              run: async () => ({ meta: { changes: runs.length === 1 ? 1 : 0 } }),
-            };
-          },
-        };
-      },
-    };
+    const { db, sqlite } = createMigratedDb();
+    const lease = { skillId: 'one', contentFingerprint: 'fp-1', leaseMs: 5_000 };
+    try {
+      sqlite.exec("INSERT INTO skills (id, name, slug) VALUES ('one', 'One', 'org/one')");
+      expect(await tryClaimSkillSecurityAnalysis(db, { ...lease, now: 1_000 })).toBe(true);
+      expect(await tryClaimSkillSecurityAnalysis(db, { ...lease, now: 1_100 })).toBe(false);
+      expect(sqlite.prepare("SELECT status, next_update_at FROM skill_security_state WHERE skill_id='one'").get())
+        .toEqual({ status: 'running', next_update_at: 6_000 });
+      expect(await tryClaimSkillSecurityAnalysis(db, { ...lease, now: 6_000 })).toBe(true);
+    } finally { sqlite.close(); }
+  });
 
-    expect(await tryClaimSkillSecurityAnalysis(db as never, {
-      skillId: 'skill-1',
-      contentFingerprint: 'fp-1',
-      now: 1_000,
-      leaseMs: 5_000,
-    })).toBe(true);
-
-    expect(await tryClaimSkillSecurityAnalysis(db as never, {
-      skillId: 'skill-1',
-      contentFingerprint: 'fp-1',
-      now: 1_100,
-      leaseMs: 5_000,
-    })).toBe(false);
-
-    expect(runs[0]).toEqual(['skill-1', 'fp-1', 6_000, 1_000, 1_000, 1_000]);
+  it('does not replace a newer security fingerprint with an older preloaded one', async () => {
+    const { db, sqlite } = createMigratedDb();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills (id, name, slug) VALUES ('one', 'One', 'org/one');
+        INSERT INTO skill_security_state (skill_id, content_fingerprint, dirty, status)
+        VALUES ('one', 'current', 1, 'pending')
+      `);
+      expect(await tryClaimSkillSecurityAnalysis(db, { skillId: 'one', contentFingerprint: 'stale' })).toBe(false);
+      expect(sqlite.prepare("SELECT content_fingerprint, status FROM skill_security_state WHERE skill_id='one'").get())
+        .toEqual({ content_fingerprint: 'current', status: 'pending' });
+      expect(await tryClaimSkillSecurityAnalysis(db, { skillId: 'one', contentFingerprint: 'current' })).toBe(true);
+    } finally { sqlite.close(); }
   });
 
   it('filters scheduled security candidates to skills with analyzable content via bounded rowid cursor', async () => {

@@ -205,6 +205,8 @@ export async function markSkillSecurityPremiumDue(
       premium_requested_at = excluded.premium_requested_at,
       premium_requested_fingerprint = excluded.premium_requested_fingerprint,
       updated_at = excluded.updated_at
+    WHERE skill_security_state.content_fingerprint IS NULL
+       OR skill_security_state.content_fingerprint = excluded.content_fingerprint
   `)
     .bind(params.skillId, params.contentFingerprint, now, params.reason, now, params.contentFingerprint, now, now)
     .run();
@@ -240,9 +242,11 @@ export async function tryClaimSkillSecurityAnalysis(
       next_update_at = excluded.next_update_at,
       status = excluded.status,
       updated_at = excluded.updated_at
-    WHERE skill_security_state.status != 'running'
-      OR skill_security_state.next_update_at IS NULL
-      OR skill_security_state.next_update_at <= ?
+    WHERE (skill_security_state.content_fingerprint IS NULL
+        OR skill_security_state.content_fingerprint = excluded.content_fingerprint)
+      AND (skill_security_state.status != 'running'
+        OR skill_security_state.next_update_at IS NULL
+        OR skill_security_state.next_update_at <= ?)
   `)
     .bind(params.skillId, params.contentFingerprint, leaseUntil, now, now, now)
     .run();
