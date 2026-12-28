@@ -175,6 +175,31 @@ describe('locale history, repeated choices, and interrupted navigation regressio
     return { writes, assign, documentMock, cookie: () => cookie };
   }
 
+  it('retains Chinese account preferences when a skill has no localized detail page', () => {
+    const state = browserState();
+    rememberPathLocale('/zh-CN', 'zh-CN');
+    rememberPathLocale('/skills/team/review', 'en');
+    rememberPathLocale('/skills/owner/repo/tool', 'en');
+    rememberPathLocale('/bookmarks', 'zh-CN');
+    expect(state.cookie()).toBe('sc_locale=zh-CN');
+    expect(state.writes).toHaveLength(1);
+    rememberPathLocale('/ca/skills/team/review', 'ca');
+    expect(state.cookie()).toBe('sc_locale=ca');
+    rememberPathLocale('/zh-CN/skills/owner/translated', 'zh-CN');
+    rememberPathLocale('/trending', 'en');
+    expect(state.cookie()).toBe('sc_locale=en');
+  });
+
+  it('respects an explicit switch from a translated skill to English', async () => {
+    const state = browserState('/zh-CN/skills/owner/translated');
+    rememberPathLocale('/zh-CN/skills/owner/translated', 'zh-CN');
+    const runtime = createI18nRuntime({ getLocale: () => 'zh-CN', setLocale: vi.fn() });
+    await runtime.switchLocale('en');
+    expect(state.assign).toHaveBeenCalledWith('/skills/owner/translated');
+    rememberPathLocale('/skills/owner/translated', 'en');
+    expect(state.cookie()).toBe('sc_locale=en');
+  });
+
   it('remembers both directions of a Catalan/English route history without redundant writes', () => {
     const state = browserState();
     for (const [path, locale] of [['/ca', 'ca'], ['/docs', 'en'], ['/ca', 'ca'], ['/docs', 'en']] as const) {

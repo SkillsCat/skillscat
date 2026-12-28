@@ -46,8 +46,12 @@ export function rememberPathLocale(pathname: string, renderedLocale: SupportedLo
   const pathLocale = getPathLocale(pathname);
   const savedLocale = document.cookie.split(';').map((part) => part.trim())
     .find((part) => part.startsWith(`${LOCALE_COOKIE_NAME}=`))?.slice(LOCALE_COOKIE_NAME.length + 1);
-  if (pathLocale === 'en' && renderedLocale === 'en' && isDocsPath(pathname)
-    && (savedLocale === 'ja' || savedLocale === 'ko')) return;
+  if (pathLocale === 'en' && renderedLocale === 'en') {
+    if (isDocsPath(pathname) && (savedLocale === 'ja' || savedLocale === 'ko')) return;
+    // Skills without a Chinese introduction use the unprefixed English page.
+    // An explicit language switch already updates the cookie before navigation.
+    if (pathname.startsWith('/skills/') && savedLocale === 'zh-CN') return;
+  }
   const preference = pathLocale === 'en' ? renderedLocale : pathLocale;
   if (savedLocale !== preference) setLocaleCookie(preference);
 }
