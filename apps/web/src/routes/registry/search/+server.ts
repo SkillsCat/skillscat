@@ -1,3 +1,5 @@
+import { isD1Overloaded } from '$lib/server/db/shared/overload';
+import { searchOverloadResponse } from '$lib/server/registry/search-unavailable';
 import { isHttpError, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import {
@@ -55,6 +57,7 @@ export const GET: RequestHandler = async ({ url, platform, request, locals }) =>
       })
     });
   } catch (err) {
+    if (isD1Overloaded(err)) return searchOverloadResponse('registry');
     if (isHttpError(err)) {
       return json(
         { error: getHttpErrorMessage(err) },

@@ -80,3 +80,29 @@ describe('registry route error handling', () => {
     await expect(response.json()).resolves.toEqual({ error: "Scope 'read' required" });
   });
 });
+
+it('returns a retryable error without a result list on an overloaded registry or suggestion query', async () => {
+  const { GET } = await import('../src/routes/registry/search/+server');
+  const { POST } = await import('../src/routes/api/tools/search-skills/+server');
+  const { GET: tool } = await import('../src/routes/registry/search/tool/+server');
+  const { GET: suggest } = await import('../src/routes/api/search/+server');
+  for (const [handler, endpoint, init] of [
+    [GET, '/registry/search?q=demo', {}],
+    [tool, '/registry/search/tool?q=demo', {}],
+    [POST, '/api/tools/search-skills', { method: 'POST', body: '{"query":"demo"}' }],
+    [suggest, '/api/search?q=demo', {}],
+  ] as const) {
+    const url = new URL(endpoint, 'https://skills.cat');
+    const db = { prepare() { throw new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.'); } };
+    const response = await handler({ url, request: new Request(url, init), locals: {},
+      platform: { env: { DB: db } } } as never);
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('retry-after')).toBe('10');
+    expect(response.headers.get('x-cache')).toBe('BYPASS');
+    expect(response.headers.get('vary')).toBe('Authorization');
+    const message = { error: 'Search temporarily unavailable' };
+    if (handler !== suggest) expect(response.headers.get('access-control-allow-origin')).toBe('*');
+    await expect(response.json()).resolves.toEqual(handler === suggest ? { success: false, ...message } : message);
+  }
+});
