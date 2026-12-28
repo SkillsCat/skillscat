@@ -74,6 +74,8 @@ declare global {
       caches: CacheStorage & { default: Cache };
     }
     interface Locals {
+      /** Fail closed if a discovery cache or visibility check could not run. */
+      discoveryUnavailable?: true;
       user: import('$lib/server/auth').User | null;
       session: import('$lib/server/auth').Session | null;
       auth: () => Promise<{ user: import('$lib/server/auth').User | null }>;

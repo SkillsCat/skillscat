@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { readHomeSnapshot, storeHomeSnapshot } from '$lib/server/cache/home-snapshot';
 import type { PageServerLoad } from './$types';
@@ -16,7 +17,7 @@ import {
 const PUBLIC_SKILLS_STATS_TTL_SECONDS = 120;
 const HOME_LIST_CACHE_TTL_SECONDS = 30;
 
-export const load: PageServerLoad = async ({ platform, setHeaders, locals, request }) => {
+export const load: PageServerLoad = withDiscoveryAvailability(async ({ platform, setHeaders, locals, request }) => {
   setPublicPageCache({
     setHeaders,
     request,
@@ -118,4 +119,4 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
     recent,
     top,
   };
-};
+});

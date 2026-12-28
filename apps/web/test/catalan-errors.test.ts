@@ -21,7 +21,7 @@ function renderError(locale: SupportedLocale, status: number, message: string) {
   const dependencies = {
     $: svelteServer,
     page: { subscribe: (subscriber: (value: unknown) => void) => {
-      subscriber({ status, error: { message } });
+      subscriber({ status, error: { message }, url: new URL('https://skills.cat/search?q=testing&page=3') });
       return () => undefined;
     } },
     useI18n: () => ({ locale: () => locale, messages: () => getMessages(locale), href: (href: string) => localizeHref(href, locale) }),
@@ -63,5 +63,17 @@ describe('Catalan error recovery', () => {
       .toBe(getSkillPageCopy('ca').temporarilyUnavailableMessage);
     expect(getSkillPageErrorMessage('en', 'not_found', 'Skill not found or you do not have permission to view it.'))
       .toBe('Skill not found or you do not have permission to view it.');
+  });
+});
+
+it.each(['en', 'zh-CN', 'ca', 'ko', 'ja'] as const)('localizes discovery retries and preserves the query in %s', (locale) => {
+  const result = renderError(locale, 503, 'Service Unavailable');
+  const messages = getMessages(locale);
+  expect(result.props).toMatchObject({
+    primaryActionHref: '/search?q=testing&page=3',
+    primaryActionReload: true,
+    primaryActionText: messages.common.tryAgain,
+    secondaryActionHref: localizeHref('/', locale),
+    message: messages.errorPage.serviceUnavailableMessage,
   });
 });

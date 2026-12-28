@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
 import { STREAMED_README_PARAM } from '$lib/markdown/readme-protocol';
 import { streamReadmeOpening } from '$lib/server/skill/progressive-readme';
@@ -91,7 +92,7 @@ function hasNonEmptyRecommendSkills(recommendSkills: SkillCardData[] | null | un
  *
  * with unified slug format: owner/name...
  */
-export const load: PageServerLoad = async ({ params, platform, locals, request, setHeaders, isDataRequest }) => {
+export const load: PageServerLoad = withDiscoveryAvailability(async ({ params, platform, locals, request, setHeaders, isDataRequest }) => {
   const perfStart = performance.now();
   const serverTimings: Array<{ name: string; dur: number; desc?: string }> = [];
   let serverTimingFlushed = false;
@@ -592,4 +593,4 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
     });
     return finish(createTemporaryFailureResult(unavailable));
   }
-};
+});

@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import type { PageServerLoad } from './$types';
 import { CATEGORIES, type CategoryWithCount } from '$lib/constants/categories';
@@ -14,7 +15,7 @@ interface DynamicCategory {
   skillCount: number;
 }
 
-export const load: PageServerLoad = async ({ platform, setHeaders, locals, request }) => {
+export const load: PageServerLoad = withDiscoveryAvailability(async ({ platform, setHeaders, locals, request }) => {
   setPublicPageCache({
     setHeaders,
     request,
@@ -49,4 +50,4 @@ export const load: PageServerLoad = async ({ platform, setHeaders, locals, reque
   );
 
   return data;
-};
+});

@@ -17,8 +17,9 @@
     primaryActionText?: string;
     /** 主要操作按钮链接 */
     primaryActionHref?: string;
+    primaryActionReload?: boolean;
     /** 主要操作按钮点击事件 */
-    primaryActionClick?: () => void;
+    primaryActionClick?: (event: MouseEvent) => void;
     /** 次要操作按钮文字 */
     secondaryActionText?: string;
     /** 次要操作按钮链接 */
@@ -35,6 +36,7 @@
     fullPage = false,
     primaryActionText,
     primaryActionHref,
+    primaryActionReload = false,
     primaryActionClick,
     secondaryActionText,
     secondaryActionHref,
@@ -77,6 +79,8 @@
           <Button
             variant="cute"
             href={primaryActionHref}
+            data-sveltekit-reload={primaryActionReload || undefined}
+            data-sveltekit-preload-data={primaryActionReload ? 'off' : undefined}
             onclick={primaryActionClick}
           >
             {primaryActionText}
@@ -138,12 +142,33 @@
   .error-code {
     font-size: clamp(4rem, 10vw, 7rem);
     font-weight: 900;
-    background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+    background: linear-gradient(
+      135deg,
+      color-mix(in oklch, var(--primary-text) 72%, var(--primary)),
+      color-mix(in oklch, var(--primary-text) 62%, var(--accent))
+    );
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
     background-clip: text;
     line-height: 1;
     margin-bottom: 0.5rem;
+  }
+
+  .error-actions :global(.btn:focus-visible) {
+    outline: 2px solid var(--fg);
+    outline-offset: 4px;
+  }
+
+  @media (forced-colors: active) {
+    .error-actions :global(.btn:focus-visible) {
+      outline-color: Highlight;
+    }
+
+    .error-code {
+      background: none;
+      color: CanvasText;
+      -webkit-text-fill-color: currentColor;
+    }
   }
 
   .error-title {

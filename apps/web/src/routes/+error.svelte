@@ -42,7 +42,10 @@
   const isGenericEnglishError = $derived(
     i18n.locale() === 'ca' && ['Page not found', 'Not Found', 'Internal Error'].includes(serverMessage ?? '')
   );
-  const message = $derived(isGenericEnglishError ? getDefaultMessage(status) : (serverMessage || getDefaultMessage(status)));
+  const unavailable = $derived(status === 503);
+  const message = $derived(isGenericEnglishError || (unavailable && serverMessage === 'Service Unavailable')
+    ? getDefaultMessage(status)
+    : (serverMessage || getDefaultMessage(status)));
 </script>
 
 <svelte:head>
@@ -56,8 +59,10 @@
   {title}
   {message}
   fullPage
-  primaryActionText={messages.common.goHome}
-  primaryActionHref={i18n.href('/')}
-  secondaryActionText={messages.common.goBack}
-  secondaryActionClick={() => history.back()}
+  primaryActionText={unavailable ? messages.common.tryAgain : messages.common.goHome}
+  primaryActionHref={unavailable ? $page.url.pathname + $page.url.search : i18n.href('/')}
+  primaryActionReload={unavailable}
+  secondaryActionText={unavailable ? messages.common.goHome : messages.common.goBack}
+  secondaryActionHref={unavailable ? i18n.href('/') : undefined}
+  secondaryActionClick={unavailable ? undefined : () => history.back()}
 />

@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { localizeCategory } from '$lib/i18n/categories';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
@@ -43,7 +44,7 @@ function toSkillCardData(skill: RegistrySkillItem): SkillCardData {
   };
 }
 
-export const load: PageServerLoad = async ({
+export const load: PageServerLoad = withDiscoveryAvailability(async ({
   url,
   platform,
   setHeaders,
@@ -128,4 +129,4 @@ export const load: PageServerLoad = async ({
     matchedCategories,
     pagination,
   };
-};
+});

@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: async () => 0,
+vi.mock('$lib/server/cache/license-discovery', () => ({ getLicenseDiscoveryRevision: mocks.revision,
   discoveryCdnCacheControl: () => 'public, s-maxage=30, must-revalidate' }));
 
 const mocks = vi.hoisted(() => ({
   createAuth: vi.fn(),
+  revision: vi.fn(),
   getCurrentSkillVisibility: vi.fn(),
   peekCachedResponse: vi.fn(),
   putCachedResponse: vi.fn(),
@@ -99,6 +100,7 @@ function createWaitUntil() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.revision.mockResolvedValue(0);
   mocks.createAuth.mockReturnValue({
     api: { getSession: vi.fn(async () => null) },
   });
@@ -462,5 +464,108 @@ describe('discovery HTML cache', () => {
     );
     // Paginated pages do not skip auth.
     expect(mocks.createAuth).toHaveBeenCalledOnce();
+  });
+});
+
+describe('discovery cache admission during a D1 outage', () => {
+  const overloaded = new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.');
+  const skill = { pathname: '/skills/acme/demo', routeId: '/skills/[owner]/[...name]' };
+
+  it.each([
+    { pathname: '/', routeId: '/' },
+    { pathname: '/category/testing', routeId: '/category/[slug]', params: { slug: 'testing' } },
+    skill,
+  ])('drops cached HTML when the revision is unavailable at $pathname', async (route) => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ ...route, waitUntil: () => {} });
+    const cached = new Response('old data', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } });
+    mocks.peekCachedResponse.mockResolvedValueOnce(cached);
+    mocks.revision.mockRejectedValueOnce(new Error('revision', { cause: overloaded }));
+    const resolve = vi.fn(async () => new Response('<html>Try again</html>', {
+      status: 503, headers: { 'Content-Type': 'text/html', 'Cache-Control': 'public' },
+    }));
+    const response = await handle({ event, resolve } as never);
+    expect(response.status).toBe(503);
+    expect(response.headers.get('Cache-Control')).toContain('no-store');
+    expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
+    expect(response.headers.get('CDN-Cache-Control')).toBe('no-store');
+    expect(response.headers.get('Retry-After')).toBe('10');
+    expect(response.headers.get('X-Cache')).toBe('BYPASS');
+    expect(await response.text()).toBe('<html>Try again</html>');
+    expect(cached.bodyUsed).toBe(true);
+    expect(event.locals).toMatchObject({ discoveryUnavailable: true, user: null });
+    expect(mocks.revision).toHaveBeenCalledOnce();
+    expect(mocks.createAuth).not.toHaveBeenCalled();
+    expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+    expect(mocks.refreshCachedResponse).not.toHaveBeenCalled();
+  });
+
+  it('discards a public hint and refuses even a successful render when visibility cannot be checked', async () => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ ...skill, waitUntil: () => {} });
+    const cached = new Response('old data', { headers: { 'X-Skillscat-Html-Build': 'test-build:license:0' } });
+    mocks.peekCachedResponse.mockResolvedValueOnce(cached);
+    mocks.getCurrentSkillVisibility.mockRejectedValueOnce(overloaded);
+    const response = await handle({ event, resolve: htmlResolve('do not expose') } as never);
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe('Service Unavailable');
+    expect(cached.bodyUsed).toBe(true);
+    expect(mocks.getCurrentSkillVisibility).toHaveBeenCalledOnce();
+    expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+  });
+
+  it('returns a JSON error for a credentialed navigation without retrying as a guest', async () => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ ...skill, waitUntil: () => {}, cookie: 'sc_auth_hint=1' });
+    event.isDataRequest = true;
+    mocks.getCurrentSkillVisibility.mockRejectedValueOnce(overloaded);
+    const resolve = htmlResolve();
+    const response = await handle({ event, resolve } as never);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toBe('Service Unavailable');
+    expect(response.headers.get('Retry-After')).toBe('10');
+    expect(response.headers.get('Cache-Control')).toContain('no-store');
+    expect(resolve).not.toHaveBeenCalled();
+    expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
+  });
+
+  it('does not turn an unexpected error into an outage', async () => {
+    const { handle } = await import('../src/hooks.server');
+    const event = discoveryEvent({ ...skill, waitUntil: () => {} });
+    mocks.revision.mockRejectedValueOnce(new Error('missing column'));
+    await expect(handle({ event, resolve: htmlResolve() } as never)).rejects.toThrow('missing column');
+  });
+});
+
+describe('typed page errors during client navigation', () => {
+  it.each([
+    ['/org/acme', '/org/[slug]', '503'],
+    ['/skills/acme/demo', '/skills/[owner]/[...name]', '503'],
+    ['/category/testing', '/category/[slug]', '404'],
+    ['/u/example', '/u/[username]', '404'],
+  ])('keeps the SvelteKit data stream for %s while setting the document status', async (pathname, routeId, status) => {
+    const { handle } = await import('../src/hooks.server');
+    for (const isDataRequest of [true, false]) {
+      const event = discoveryEvent({ pathname, routeId, waitUntil: () => {} });
+      event.isDataRequest = isDataRequest;
+      const body = isDataRequest ? '{"type":"data","nodes":[]}' : '<html>Error</html>';
+      const resolve = vi.fn(async () => new Response(body, {
+        headers: {
+          'Content-Type': isDataRequest ? 'application/json' : 'text/html',
+          'X-Skillscat-Status-Override': status,
+          ...(status === '503' && { 'Retry-After': '10' }),
+        },
+      }));
+      const response = await handle({ event, resolve } as never);
+      expect(response.status).toBe(isDataRequest ? 200 : Number(status));
+      expect(response.headers.has('X-Skillscat-Status-Override')).toBe(false);
+      if (isDataRequest) {
+        expect(response.headers.get('Cache-Control')).toContain('no-store');
+        expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
+      }
+      if (status === '503') expect(response.headers.get('Retry-After')).toBe('10');
+      expect(await response.text()).toBe(body);
+      expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getCategoryBySlug, type Category } from '$lib/constants/categories';
@@ -22,7 +23,7 @@ function parsePage(raw: string | null): number {
   return parsed;
 }
 
-export const load: PageServerLoad = async ({ params, url, platform, setHeaders, locals, request }) => {
+export const load: PageServerLoad = withDiscoveryAvailability(async ({ params, url, platform, setHeaders, locals, request }) => {
   setPublicPageCache({
     setHeaders,
     request,
@@ -48,24 +49,20 @@ export const load: PageServerLoad = async ({ params, url, platform, setHeaders, 
       let isDynamic = false;
 
       if (!category && env.DB) {
-        try {
-          const dbCategory = await env.DB.prepare(`
-            SELECT slug, name, description, type
-            FROM categories
-            WHERE slug = ?
-          `).bind(params.slug).first<DynamicCategory>();
+        const dbCategory = await env.DB.prepare(`
+          SELECT slug, name, description, type
+          FROM categories
+          WHERE slug = ?
+        `).bind(params.slug).first<DynamicCategory>();
 
-          if (dbCategory) {
-            category = {
-              slug: dbCategory.slug,
-              name: dbCategory.name,
-              description: dbCategory.description || 'AI-suggested category',
-              keywords: []
-            };
-            isDynamic = true;
-          }
-        } catch {
-          // Database not available or query failed
+        if (dbCategory) {
+          category = {
+            slug: dbCategory.slug,
+            name: dbCategory.name,
+            description: dbCategory.description || 'AI-suggested category',
+            keywords: []
+          };
+          isDynamic = true;
         }
       }
 
@@ -120,4 +117,4 @@ export const load: PageServerLoad = async ({ params, url, platform, setHeaders, 
   }
 
   return data;
-};
+});

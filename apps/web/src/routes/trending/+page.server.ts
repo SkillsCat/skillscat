@@ -1,3 +1,4 @@
+import { withDiscoveryAvailability } from '$lib/server/db/shared/discovery-load';
 import { getCatalogPageCacheKey } from '$lib/server/cache/keys';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
@@ -13,7 +14,7 @@ function parsePage(raw: string | null): number {
   return parsed;
 }
 
-export const load: PageServerLoad = async ({ url, platform, setHeaders, locals, request }) => {
+export const load: PageServerLoad = withDiscoveryAvailability(async ({ url, platform, setHeaders, locals, request }) => {
   setPublicPageCache({
     setHeaders,
     request,
@@ -64,4 +65,4 @@ export const load: PageServerLoad = async ({ url, platform, setHeaders, locals, 
       baseUrl: '/trending',
     },
   };
-};
+});

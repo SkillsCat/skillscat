@@ -1,3 +1,4 @@
+import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
 import { discoveryCdnCacheControl, getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { stripSeoLocale, isLocalizedPublicPath, isCatalanEditorialPath, getPathLocale, localizeHref } from '$lib/seo/locale-path';
 import type { AuthEnv } from '$lib/server/auth';
@@ -164,7 +165,7 @@ function cloneResponseWithoutHeader(response: Response, key: string): Response {
   });
 }
 
-function applyResponseSecurityHeaders(pathname: string, response: Response): Response {
+function applyResponseSecurityHeaders(pathname: string, response: Response, isDataRequest = false): Response {
   const statusOverride = response.headers.get(STATUS_OVERRIDE_HEADER);
   const needsApiCacheControl = pathname.startsWith('/api/') && !response.headers.has('Cache-Control');
   const robotsTag = getXRobotsTagForPath(pathname);
@@ -180,8 +181,17 @@ function applyResponseSecurityHeaders(pathname: string, response: Response): Res
 
   if (statusOverride) {
     headers.delete(STATUS_OVERRIDE_HEADER);
+    // A page load can successfully serialize its own 404/503 view. A
+    // non-2xx transport status would make SvelteKit discard that data and
+    // issue a second request for a generic error boundary instead.
+    if (isDataRequest) {
+      headers.set('Cache-Control', 'no-store');
+      headers.set('CDN-Cache-Control', 'no-store');
+      headers.set(PUBLIC_HTML_CDN_CACHE_HEADER, 'no-store');
+    }
     const parsedStatus = Number.parseInt(statusOverride, 10);
     if (
+      !isDataRequest &&
       Number.isInteger(parsedStatus) &&
       parsedStatus >= 400 &&
       parsedStatus <= 599 &&
@@ -607,6 +617,18 @@ async function discoveryHtmlBuild(event: Parameters<Handle>[0]['event']): Promis
   return version + ':license:' + await getLicenseDiscoveryRevision(event.platform?.env?.DB, event.request);
 }
 
+async function readDiscoveryHtml(event: Parameters<Handle>[0]['event'], key: string) {
+  const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
+  const cached = peekCachedResponse(key, { waitUntil, allowLegacyFallback: false });
+  try {
+    return await Promise.all([cached, discoveryHtmlBuild(event)]);
+  } catch (cause) {
+    // The Cache API stream can arrive after D1 rejected the revision read.
+    void cached.then(response => response?.body?.cancel()).catch(() => undefined);
+    throw cause;
+  }
+}
+
 async function maybeRespondWithCachedSkillHtml(
   event: Parameters<Handle>[0]['event'],
   render: () => Promise<Response>,
@@ -624,9 +646,7 @@ async function maybeRespondWithCachedSkillHtml(
   const cacheKey = getSkillHtmlCacheKey(event.locals.locale, slug);
   const startedAt = performance.now();
   // The v5 HTML keys were introduced after Cache API namespacing.
-  const [cachedHtml, build] = await Promise.all([
-    peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false }), discoveryHtmlBuild(event),
-  ]);
+  const [cachedHtml, build] = await readDiscoveryHtml(event, cacheKey);
   const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, build) : 'MISS';
   if (!cachedHtml || status === 'MISS') {
     void cachedHtml?.body?.cancel().catch(() => undefined);
@@ -634,9 +654,14 @@ async function maybeRespondWithCachedSkillHtml(
   }
   // Anonymous misses use the detail loader's own access check. Credentialed
   // hits were checked above. Never treat a stale public hint as authorization.
-  if (anonymousDetailRead && await loadSkillVisibility(event, slug, visibility) !== 'public') {
-    void cachedHtml.body?.cancel().catch(() => undefined);
-    return null;
+  if (anonymousDetailRead) {
+    let authorized = false;
+    try {
+      authorized = await loadSkillVisibility(event, slug, visibility) === 'public';
+    } finally {
+      if (!authorized) void cachedHtml.body?.cancel().catch(() => undefined);
+    }
+    if (!authorized) return null;
   }
 
   if (status === 'STALE' && waitUntil) {
@@ -680,9 +705,7 @@ async function maybeRespondWithCachedDiscoveryHtml(
 
   const waitUntil = event.platform?.context?.waitUntil?.bind(event.platform.context);
   const startedAt = performance.now();
-  const [cachedHtml, build] = await Promise.all([
-    peekCachedResponse(cacheKey, { waitUntil, allowLegacyFallback: false }), discoveryHtmlBuild(event),
-  ]);
+  const [cachedHtml, build] = await readDiscoveryHtml(event, cacheKey);
   const status = cachedHtml ? getPublicHtmlCacheStatus(cachedHtml, build) : 'MISS';
   if (!cachedHtml || status === 'MISS') {
     void cachedHtml?.body?.cancel().catch(() => undefined);
@@ -1098,14 +1121,27 @@ const baseHandle: Handle = async ({ event, resolve }) => {
 
   const anonymousDetailRead = isAnonymousSkillDetailRead(event);
   const skillSlug = isSkillRouteRequest(event) ? getSkillSlugFromPathname(pathname) : null;
-  const cachedSkillResponse = await maybeRespondWithCachedSkillHtml(event, renderPublicHtml, skillSlug, anonymousDetailRead);
-  if (cachedSkillResponse) {
-    return applyResponseSecurityHeaders(event.url.pathname, cachedSkillResponse);
-  }
-
-  const cachedDiscoveryResponse = await maybeRespondWithCachedDiscoveryHtml(event, renderPublicHtml);
-  if (cachedDiscoveryResponse) {
-    return applyResponseSecurityHeaders(event.url.pathname, cachedDiscoveryResponse);
+  let shouldSkipAuthForSharedSkill = false;
+  try {
+    const cached = await maybeRespondWithCachedSkillHtml(event, renderPublicHtml, skillSlug, anonymousDetailRead)
+      ?? await maybeRespondWithCachedDiscoveryHtml(event, renderPublicHtml);
+    if (cached) return applyResponseSecurityHeaders(event.url.pathname, cached);
+    shouldSkipAuthForSharedSkill = Boolean(skillSlug && (anonymousDetailRead
+      || await resolveSkillPageVisibility(event, skillSlug) === 'public'));
+  } catch (cause) {
+    if (!isD1Overloaded(cause) || !DISCOVERY_ROUTE_IDS.has(event.route.id ?? '')) throw cause;
+    console.warn('D1 overloaded during discovery access check');
+    event.locals.discoveryUnavailable = true;
+    // A navigation may not rerun the page load. Use SvelteKit's HTTP error
+    // format directly so even an invalidation cannot expose a cached result.
+    if (event.isDataRequest) {
+      return Response.json('Service Unavailable', { status: 503 });
+    }
+    // withDiscoveryAvailability stops the loader before it can fetch data.
+    const failure = await renderPublicHtml();
+    if (failure.status === 503) return failure;
+    void failure.body?.cancel().catch(() => undefined);
+    return new Response('Service Unavailable', { status: 503 });
   }
 
   if (env?.DB) {
@@ -1120,8 +1156,6 @@ const baseHandle: Handle = async ({ event, resolve }) => {
   }
 
   const shouldSkipAuthForHome = isHomeRouteRequest(event);
-  const shouldSkipAuthForSharedSkill = skillSlug && (anonymousDetailRead
-    || await resolveSkillPageVisibility(event, skillSlug) === 'public');
   const shouldSkipAuthForPublicDiscovery = isPublicDiscoveryRouteRequest(event);
 
   // During build or if env is not available, skip auth
@@ -1151,7 +1185,7 @@ const baseHandle: Handle = async ({ event, resolve }) => {
         ? cloneResponseWithoutHeader(response, PUBLIC_SKILL_HTML_CACHE_HEADER)
         : response;
 
-    return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse);
+    return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse, event.isDataRequest);
   }
 
   const [{ createAuth, linkAuthorToUser }, { svelteKitHandler }] = await loadAuthModules();
@@ -1274,7 +1308,7 @@ const baseHandle: Handle = async ({ event, resolve }) => {
       ? cloneResponseWithoutHeader(response, PUBLIC_SKILL_HTML_CACHE_HEADER)
       : response;
 
-  return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse);
+  return applyResponseSecurityHeaders(event.url.pathname, optimizedResponse, event.isDataRequest);
 };
 
 /**
@@ -1405,6 +1439,17 @@ export const handle: Handle = async (input) => {
   // Settings HTML and SvelteKit data both carry user-scoped data. Keep
   // browsers and intermediaries from retaining it after a grant is revoked.
   const route = input.event.route?.id ?? '';
+  if (input.event.locals.discoveryUnavailable) {
+    return cloneResponseWithHeaders(response, {
+      'Cache-Control': 'private, no-store',
+      'CDN-Cache-Control': 'no-store',
+      [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store',
+      'Content-Language': input.event.locals.htmlLang,
+      'Retry-After': String(D1_RETRY_AFTER_SECONDS),
+      'X-Cache': 'BYPASS',
+      'X-Robots-Tag': NO_INDEX_VALUE,
+    });
+  }
   const privatePage = route === '/user' || route.startsWith('/user/')
     || route === '/org/[slug]/settings' || route.startsWith('/org/[slug]/settings/')
     || route === '/bookmarks';
