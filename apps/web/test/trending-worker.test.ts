@@ -134,7 +134,8 @@ function createRepoMetricsDb() {
     CREATE TABLE skills (
       license_status TEXT, license_label TEXT, license_checked_at INTEGER,
       license_checked_head TEXT, license_next_check_at INTEGER,
-      first_published_at INTEGER, created_at INTEGER,
+      first_published_at INTEGER, created_at INTEGER, updated_at INTEGER,
+      access_count_30d INTEGER DEFAULT 0, download_count_30d INTEGER DEFAULT 0, download_count_90d INTEGER DEFAULT 0,
       id TEXT PRIMARY KEY NOT NULL,
       repo_owner TEXT,
       repo_name TEXT,

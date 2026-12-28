@@ -2,7 +2,7 @@ import type { GitHubGraphQLRepoData, SkillRecord } from '../types';
 
 const SKILL_REFRESH_SELECT_COLUMNS = `
   id, source_type, repo_owner, repo_name, license_status, license_label, license_checked_at, license_checked_head, license_next_check_at, stars, forks, star_snapshots, indexed_at, first_published_at, created_at, last_commit_at,
-  tier, last_accessed_at, access_count_7d, download_count_7d, next_update_at`;
+  tier, last_accessed_at, access_count_7d, access_count_30d, download_count_7d, download_count_30d, download_count_90d, updated_at, next_update_at`;
 
 export function getSkillRefreshSelectColumns(): string {
   return SKILL_REFRESH_SELECT_COLUMNS;

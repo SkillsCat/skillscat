@@ -47,7 +47,7 @@ import {
   graphqlBatchRepoMetadata,
 } from '../src/lib/server/github-client/queries';
 import { buildRecentActivitySortSql, getNonlinearStarScore, buildTopRatedSortScoreSql } from '../src/lib/server/ranking';
-import { buildMarkSearchDirtyStatements } from '../src/lib/server/ranking/search-precompute';
+import { prepareTrendingSearchScores, type SearchMetrics } from './shared/trending/search-score';
 import {
   buildSecurityAnalysisMessage,
   markSkillSecurityPremiumDue,
@@ -257,6 +257,7 @@ async function batchFetchGitHubRepos(
 }
 
 interface SkillRefreshUpdate {
+  searchMetrics?: SearchMetrics;
   changedLicenseHead?: string;
   id: string;
   stars: number;
@@ -368,6 +369,10 @@ function buildSkillRefreshUpdate(
 
   return {
     changedLicenseHead: changedLicenseHead(skill, ghData),
+    searchMetrics: {
+      download_count_30d: skill.download_count_30d, download_count_90d: skill.download_count_90d,
+      access_count_30d: skill.access_count_30d, last_commit_at: skill.last_commit_at, updated_at: skill.updated_at,
+    },
     id: skill.id,
     stars: repoMetrics.stars,
     forks: repoMetrics.forks,
@@ -486,13 +491,13 @@ export async function applySkillRefreshUpdates(
       UPDATE skills
       SET star_snapshots = ?,
           trending_score = ?, tier = ?, next_update_at = ?
-      WHERE id = ?
+      WHERE id = ? AND tier <> 'archived'
     `);
 
     for (let i = 0; i < allUpdates.length; i += D1_SKILL_UPDATE_BATCH_SIZE) {
       const chunk = allUpdates.slice(i, i + D1_SKILL_UPDATE_BATCH_SIZE);
       // A later tier or API call may fail. Never advance next_update_at
-      // without scheduling the matching search score refresh.
+      // without publishing the matching score or queuing a retry.
       await env.DB.batch([
         ...chunk.flatMap(u => {
           const score = statement.bind(u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id);
@@ -501,7 +506,7 @@ export async function applySkillRefreshUpdates(
               AND license_checked_head IS NOT NULL AND license_checked_head <> ? AND license_next_check_at > ?
           `).bind(u.id, u.changedLicenseHead, Date.now())] : [score];
         }),
-        ...buildMarkSearchDirtyStatements(env.DB, chunk.map(u => u.id)),
+        prepareTrendingSearchScores(env.DB, chunk),
       ]);
     }
   }
@@ -562,7 +567,7 @@ async function updateMarkedSkills(
   const skills = await env.DB.prepare(`
     SELECT ${SKILL_REFRESH_SELECT_COLUMNS}
     FROM skills INDEXED BY skills_next_update_idx
-    WHERE visibility = 'public'
+    WHERE visibility = 'public' AND github_hidden_visibility IS NULL AND tier <> 'archived'
       AND next_update_at < 0
     ORDER BY next_update_at DESC
     LIMIT 100

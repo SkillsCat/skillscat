@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createMigratedDb } from './helpers/migrated-db';
 import { createSkill, syncRepoMetricsForGithubSkills } from '../workers/indexing';
 import { getSkillBySlug } from '../src/lib/server/db/business/detail';
-import { applySkillRefreshUpdates } from '../workers/trending';
+import { applySkillRefreshUpdates, loadRepoSiblingRefreshUpdates } from '../workers/trending';
+import { computeSearchScore } from '../src/lib/server/ranking/search-precompute';
 import { findDivergentGithubRepos } from '../workers/shared/trending/repo-metrics-repair';
 
 describe('GitHub repository metrics', () => {
@@ -63,6 +64,50 @@ describe('GitHub repository metrics', () => {
       expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skills WHERE stars=42 AND forks=8').get()?.n).toBe(610);
       expect(sqlite.prepare("SELECT tier,download_count_7d FROM skills WHERE id='s610'").get())
         .toEqual({ tier: 'archived', download_count_7d: 610 });
+    } finally { sqlite.close(); }
+  });
+
+  it('refreshes live search scores without delaying builds, retries or the scheduled full review', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const env = { DB: db } as Parameters<typeof applySkillRefreshUpdates>[0];
+    try {
+      const now = Date.now();
+      const deadline = now + 120_000;
+      for (const id of ['clean','edit','due','retry','raced','new','withdrawn','archiving']) {
+        sqlite.prepare(`INSERT INTO skills(id,name,slug,repo_owner,repo_name,skill_path,tier,stars,download_count_30d,
+          download_count_90d,access_count_30d,last_commit_at) VALUES (?,'Tool',?,'example','repo',?,'warm',150,21,32,10,?)`)
+          .run(id,'example/'+id,id,now-10_000);
+        if (id === 'new') continue;
+        sqlite.prepare(`INSERT INTO skill_search_state(skill_id,dirty,precomputed_at,algo_version,score,fail_count,next_update_at,updated_at)
+          VALUES (?,?,?,'v1:doc',0,?,?,1)`)
+          .run(id, ['due','edit','retry'].includes(id) ? 1 : 0, id === 'edit' ? null : 1, id==='retry'?1:0,
+            id==='due'||id==='edit' ? 10 : deadline);
+      }
+      const candidates = await loadRepoSiblingRefreshUpdates(db, [{ owner: 'example', name: 'repo', stars: 150, forks: 3, pushedAt: null }], []);
+      sqlite.exec(`UPDATE skills SET download_count_30d=100 WHERE id='raced';
+        UPDATE skills SET visibility='private' WHERE id='withdrawn';
+        UPDATE skills SET tier='archived' WHERE id='archiving';`);
+      await applySkillRefreshUpdates(env, candidates, []);
+      const state = sqlite.prepare(`SELECT score,dirty,next_update_at AS due,precomputed_at AS computed,fail_count AS failures
+        FROM skill_search_state WHERE skill_id=?`);
+      const score = computeSearchScore({
+        stars:150, trendingScore:candidates.find(u => u.id==='clean')!.score, tier:'warm',
+        downloadCount30d:21, downloadCount90d:32, accessCount30d:10,lastCommitAt:now-10_000,updatedAt:now,
+      });
+      expect(score).toBeGreaterThan(0);
+      expect(state.get('clean')).toEqual({ score, dirty:0, due:deadline, computed:1, failures:0 });
+      expect(state.get('due')).toMatchObject({ score, dirty:1, due:10 });
+      expect(state.get('edit')).toMatchObject({ score, dirty:1, due:10, computed:null });
+      expect(state.get('retry')).toMatchObject({ score, dirty:1, due:deadline, failures:1 });
+      expect(state.get('raced')).toMatchObject({ score:0, dirty:1 });
+      expect(state.get('withdrawn')).toMatchObject({ score:0, dirty:0 });
+      expect(state.get('archiving')).toMatchObject({ score:0, dirty:0 });
+      expect(sqlite.prepare("SELECT tier FROM skills WHERE id='archiving'").get()).toEqual({tier:'archived'});
+      expect(state.get('new')).toMatchObject({ score, dirty:1, computed:null });
+      const q = queries.find(item => item.sql.includes('INSERT INTO skill_search_state'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(r => r.detail).join('\n');
+      expect(plan).toContain('id=?');
+      expect(plan).not.toMatch(/SCAN (?:s|skills|skill_search_state)\b/);
     } finally { sqlite.close(); }
   });
 
