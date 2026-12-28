@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
   import { localizeCategory } from '$lib/i18n/categories';
@@ -35,7 +35,7 @@
   import {
     addSearchHistoryEntry,
     filterSearchHistory,
-    loadSearchHistory,
+    watchSearchHistory,
     saveSearchHistory
   } from '$lib/search-history';
 
@@ -99,6 +99,9 @@
   const messages = $derived(i18n.messages());
   const effectivePlaceholder = $derived(placeholder || messages.nav.searchSkills);
 
+  const listId = $props.id();
+  let composing = $state(false);
+  let activeSlug = $state<string | null>(null);
   let isFocused = $state(false);
   let isFetchingSuggestions = $state(false);
   let searchFormEl: HTMLFormElement;
@@ -138,12 +141,11 @@
     const nextEntries = addSearchHistoryEntry(queryHistory, query);
     if (nextEntries === queryHistory) return;
 
-    queryHistory = nextEntries;
     saveSearchHistory(nextEntries);
   }
 
   const visibleQueryHistory = $derived(() => {
-    if (!showHistory || !isFocused || !showSuggestions) return [];
+    if (!showHistory || !isFocused || !showSuggestions || composing) return [];
     return filterSearchHistory(queryHistory, value);
   });
 
@@ -168,9 +170,7 @@
     };
 
     updateSuggestionLimit();
-    if (showHistory) {
-      queryHistory = loadSearchHistory();
-    }
+    const stopHistory = showHistory ? watchSearchHistory(entries => { queryHistory = entries; }) : undefined;
 
     if (autofocus) {
       requestAnimationFrame(() => {
@@ -187,6 +187,7 @@
     window.addEventListener('resize', updateSuggestionLimit);
 
     return () => {
+      stopHistory?.();
       if (suggestionsLayoutFrame) cancelAnimationFrame(suggestionsLayoutFrame);
       window.removeEventListener('resize', updateSuggestionLimit);
     };
@@ -220,7 +221,7 @@
 
   // Filter category suggestions based on input
   const categorySuggestions = $derived(() => {
-    if (!value.trim() || !isFocused || !showSuggestions) return [];
+    if (!value.trim() || !isFocused || !showSuggestions || composing) return [];
 
     const query = value.toLowerCase();
     return CATEGORIES
@@ -232,11 +233,9 @@
       .slice(0, suggestionLimit);
   });
 
-  const hasSuggestionItems = $derived(() => (
-    suggestionMode === 'skills'
-      ? skillSuggestions.length > 0
-      : categorySuggestions().length > 0
-  ));
+  const items = $derived(suggestionMode === 'skills' ? skillSuggestions : categorySuggestions());
+  const activeIndex = $derived(activeSlug === null ? -1 : items.findIndex(item => item.slug === activeSlug));
+  const hasSuggestionItems = $derived(() => items.length > 0);
 
   const showSuggestionLoading = $derived(() => (
     suggestionMode === 'skills'
@@ -261,7 +260,7 @@
     }
 
     const query = value.trim();
-    if (!query || query.length < 2 || !isFocused || !showSuggestions) {
+    if (!query || query.length < 2 || !isFocused || !showSuggestions || composing) {
       skillSuggestions = [];
       isFetchingSuggestions = false;
       return;
@@ -337,7 +336,7 @@
           if (oldestKey) suggestionCache.delete(oldestKey);
         }
       } catch (error) {
-        if ((error as DOMException).name !== 'AbortError') {
+        if (!disposed && (error as DOMException).name !== 'AbortError') {
           skillSuggestions = [];
         }
       } finally {
@@ -365,17 +364,52 @@
 
   function handleSubmit(e: Event) {
     e.preventDefault();
-    commitSearch();
+    if (!composing) commitSelection();
+  }
+
+  function commitSelection() {
+    const selected = items[activeIndex];
+    activeSlug = null;
+    if (!selected) commitSearch();
+    else if ('repoOwner' in selected) selectSkillSuggestion(selected);
+    else selectCategorySuggestion(selected);
+  }
+
+  function dismissSuggestions() {
+    activeSlug = null;
+    isFocused = false;
+  }
+
+  function handleFocusOut(event: FocusEvent) {
+    // Tabbing to clear/history controls must not remove them mid-interaction.
+    if (!(event.relatedTarget instanceof Node && searchFormEl.contains(event.relatedTarget))) {
+      dismissSuggestions();
+    } else {
+      activeSlug = null;
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    // Some IMEs deliver the composition-ending Enter with keyCode 229.
+    if (e.defaultPrevented || composing || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
-      commitSearch();
+      commitSelection();
     } else if (e.key === 'Escape') {
-      isFocused = false;
-      inputElement?.blur();
+      if (hasDropdownItems()) e.preventDefault();
+      dismissSuggestions();
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      isFocused = true;
+      const next = activeIndex < 0
+        ? e.key === 'ArrowDown' ? 0 : items.length - 1
+        : activeIndex + (e.key === 'ArrowDown' ? 1 : -1);
+      if (!items[next]) return;
+      e.preventDefault();
+      activeSlug = items[next].slug;
+      document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } else if (['Home', 'End', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      activeSlug = null;
     }
   }
 
@@ -412,14 +446,22 @@
     onSearch?.(query);
   }
 
-  function clearQueryHistory() {
-    queryHistory = [];
-    saveSearchHistory([]);
+  async function closeHistoryDialog() {
     showClearHistoryDialog = false;
+    // The trigger lives inside the dropdown and unmounts on focusout.
+    await tick();
+    inputElement?.focus({ preventScroll: true });
+  }
+
+  function clearQueryHistory() {
+    saveSearchHistory([]);
+    void closeHistoryDialog();
   }
 
   function clearSearch() {
+    activeSlug = null;
     value = '';
+    isFocused = true;
     inputElement?.focus();
   }
 
@@ -490,7 +532,7 @@
   });
 </script>
 
-<form bind:this={searchFormEl} onsubmit={handleSubmit} class="search-form {className}">
+<form bind:this={searchFormEl} onsubmit={handleSubmit} onfocusout={handleFocusOut} class="search-form {className}">
   <!-- Search Input -->
   <div class="search-input-wrapper">
     <div class="search-icon">
@@ -500,10 +542,20 @@
     <input
       bind:this={inputElement}
       type="search"
+      name="q"
+      enterkeyhint="search"
+      role="combobox"
+      aria-label={effectivePlaceholder}
+      aria-autocomplete="list"
+      aria-expanded={hasSuggestionItems()}
+      aria-controls={hasSuggestionItems() ? listId : undefined}
+      aria-activedescendant={activeIndex < 0 ? undefined : `${listId}-${activeIndex}`}
       bind:value
       onkeydown={handleKeydown}
+      oninput={() => { activeSlug = null; isFocused = true; }}
+      oncompositionstart={() => { composing = true; activeSlug = null; }}
+      oncompositionend={() => { composing = false; }}
       onfocus={() => { isFocused = true; }}
-      onblur={() => { setTimeout(() => { isFocused = false; }, 200); }}
       placeholder={effectivePlaceholder}
       class="search-input"
       autocomplete="off"
@@ -536,7 +588,9 @@
             <span class="history-title">{messages.searchBox.recentSearches}</span>
             <button
               type="button"
+              onmousedown={event => event.preventDefault()}
               class="history-clear-btn"
+              aria-haspopup="dialog"
               aria-label={messages.searchBox.clearSearchHistory}
               onclick={() => showClearHistoryDialog = true}
             >
@@ -549,6 +603,7 @@
               <button
                 type="button"
                 onclick={() => selectHistoryQuery(historyQuery)}
+                onmousedown={event => event.preventDefault()}
                 class="history-chip"
               >
                 {historyQuery}
@@ -561,62 +616,62 @@
           {/if}
         {/if}
 
-        {#if suggestionMode === 'skills'}
-          {#if showSuggestionLoading() && skillSuggestions.length === 0}
-            <div class="suggestion-loading" role="status" aria-live="polite">
-              <span class="loading-spinner"></span>
-              <span>{messages.common.loading}</span>
-            </div>
-          {/if}
-
-          {#each skillSuggestions as skill (skill.id)}
-            <button
-              type="button"
-              onclick={() => selectSkillSuggestion(skill)}
-              class="suggestion-item"
-            >
-              <span class="suggestion-avatar">
-                <Avatar
-                  src={skill.authorAvatar}
-                  fallback={skill.repoOwner || skill.name}
-                  alt={skill.repoOwner || skill.name}
-                  size="sm"
-                  shape="circle"
-                  useGithubFallback
-                />
-              </span>
-              <span class="suggestion-content">
-                <span class="suggestion-name">{skill.name}</span>
-                <span class="suggestion-meta-row">
-                  <span class="suggestion-author">
-                    {i18n.t(messages.searchBox.suggestionByRepo, {
-                      owner: skill.repoOwner,
-                      repo: skill.repoName ? `/${skill.repoName}` : '',
-                    })}
+        {#if showSuggestionLoading() && skillSuggestions.length === 0}
+          <div class="suggestion-loading" role="status" aria-live="polite">
+            <span class="loading-spinner"></span>
+            <span>{messages.common.loading}</span>
+          </div>
+        {/if}
+        {#if hasSuggestionItems()}
+          <div role="listbox" id={listId} aria-label={effectivePlaceholder}>
+            {#each items as item, index (item.slug)}
+              <button
+                type="button"
+                onclick={() => 'repoOwner' in item ? selectSkillSuggestion(item) : selectCategorySuggestion(item)}
+                role="option"
+                tabindex="-1"
+                id="{listId}-{index}"
+                aria-selected={activeIndex === index}
+                onmousedown={event => event.preventDefault()}
+                class="suggestion-item"
+              >
+                {#if 'repoOwner' in item}
+                  <span class="suggestion-avatar">
+                    <Avatar
+                      src={item.authorAvatar}
+                      fallback={item.repoOwner || item.name}
+                      alt={item.repoOwner || item.name}
+                      size="sm"
+                      shape="circle"
+                      useGithubFallback
+                    />
                   </span>
-                  <span class="suggestion-stars">
-                    <HugeiconsIcon icon={StarIcon} size={12} strokeWidth={2} />
-                    {formatStars(skill.stars)}
+                  <span class="suggestion-content">
+                    <span class="suggestion-name">{item.name}</span>
+                    <span class="suggestion-meta-row">
+                      <span class="suggestion-author">
+                        {i18n.t(messages.searchBox.suggestionByRepo, {
+                          owner: item.repoOwner,
+                          repo: item.repoName ? `/${item.repoName}` : '',
+                        })}
+                      </span>
+                      <span class="suggestion-stars">
+                        <HugeiconsIcon icon={StarIcon} size={12} strokeWidth={2} />
+                        {formatStars(item.stars)}
+                      </span>
+                    </span>
                   </span>
-                </span>
-              </span>
-            </button>
-          {/each}
-        {:else}
-          {#each categorySuggestions() as category (category.slug)}
-            <button
-              type="button"
-              onclick={() => selectCategorySuggestion(category)}
-              class="suggestion-item"
-            >
-              <span class="suggestion-icon">
-                <HugeiconsIcon icon={categoryIcons[category.slug]} size={18} strokeWidth={2} />
-              </span>
-              <span class="suggestion-name">
-                {category.name}
-              </span>
-            </button>
-          {/each}
+                {:else}
+                  <span class="suggestion-icon">
+                    <HugeiconsIcon icon={categoryIcons[item.slug]} size={18} strokeWidth={2} />
+                  </span>
+                  <span class="suggestion-name">
+                    {item.name}
+                  </span>
+                {/if}
+              </button>
+            {/each}
+          </div>
         {/if}
       </div>
     </div>
@@ -630,7 +685,7 @@
   confirmText={messages.searchBox.clearAll}
   cancelText={messages.common.cancel}
   onConfirm={clearQueryHistory}
-  onCancel={() => showClearHistoryDialog = false}
+  onCancel={closeHistoryDialog}
   danger={true}
 />
 
@@ -781,6 +836,9 @@
   }
 
   .suggestions-list {
+    max-height: min(32rem, 55dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 0.5rem;
   }
 
@@ -886,6 +944,12 @@
     transition: all 0.15s ease;
   }
 
+  .suggestion-item[aria-selected="true"] {
+    background: var(--primary-subtle);
+    outline: 2px solid var(--foreground);
+    outline-offset: -2px;
+  }
+
   .suggestion-item:hover {
     background: var(--primary-subtle);
   }
@@ -910,6 +974,7 @@
   }
 
   .suggestion-name {
+    overflow-wrap: anywhere;
     font-size: 0.875rem;
     font-weight: 500;
     color: var(--foreground);
@@ -936,7 +1001,7 @@
     gap: 0.5rem;
     min-width: 0;
     font-size: 0.75rem;
-    color: var(--fg-subtle);
+    color: var(--muted-foreground);
   }
 
   .suggestion-author {
@@ -953,16 +1018,12 @@
     flex-shrink: 0;
   }
 
-  .suggestion-item:hover .suggestion-stars {
-    color: var(--primary);
+  .suggestion-item:is(:hover, [aria-selected="true"]) .suggestion-meta-row {
+    color: var(--foreground);
   }
 
-  .suggestion-item:hover .suggestion-author {
-    color: var(--fg);
-  }
-
-  .suggestion-item:hover .suggestion-name {
-    color: var(--primary);
+  @media (pointer: coarse) {
+    .search-input { font-size: 1rem; }
   }
 
   @keyframes search-spin {

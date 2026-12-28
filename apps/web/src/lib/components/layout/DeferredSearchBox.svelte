@@ -115,7 +115,7 @@
   }
 
   function handleFallbackKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Enter' || event.isComposing || composing) {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || composing) {
       return;
     }
 
@@ -159,6 +159,8 @@
 
       <input
         type="search"
+        name="q"
+        enterkeyhint="search"
         bind:this={fallbackInput}
         bind:value
         oninput={scheduleSearchUpgrade}
