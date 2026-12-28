@@ -398,6 +398,55 @@ describe('classifyByKeywords', () => {
 });
 
 describe('loadSkillMdForClassification', () => {
+  it.each([
+    'skills/Demo/Repo/.tools/check/skill.md',
+    'skills/demo/repo/.tools/check/skill.md',
+    'skills/github/Demo/Repo/p:.tools%2Fcheck/skill.md',
+  ])('loads a verified lowercase GitHub file from %s', async (key) => {
+    const { computeSha256Hex } = await import('../src/lib/server/skill/dedup');
+    const valid = '# Current version';
+    const metadata = {
+      source_type: 'github', repo_owner: 'Demo', repo_name: 'Repo', skill_path: '.tools/check',
+      slug: 'demo/check', readme: null, sourceHash: await computeSha256Hex(valid),
+    };
+    const get = vi.fn(async (path: string) => path === key
+      ? { text: async () => valid, customMetadata: { skillId: 'current', sourceType: 'github' } }
+      : null);
+    const env = { DB: {} as D1Database, R2: { get } as unknown as R2Bucket };
+    const loaded = await loadSkillMdForClassification(env, 'current', 'skills/Other/Repo/skill.md', metadata);
+    expect(loaded).toBe(valid);
+    expect(get).not.toHaveBeenCalledWith('skills/Other/Repo/skill.md');
+    expect(new Set(get.mock.calls.map(([path]) => path)).size).toBe(get.mock.calls.length);
+    expect(get.mock.calls.length).toBeLessThanOrEqual(6);
+  });
+
+  it('requires an exact file revision and matching provenance for legacy lowercase content', async () => {
+    const { computeSha256Hex } = await import('../src/lib/server/skill/dedup');
+    const content = '# Current version';
+    const key = 'skills/demo/repo/skill.md';
+    const metadata = {
+      source_type: 'github', repo_owner: 'Demo', repo_name: 'Repo', skill_path: null,
+      slug: 'demo/repo', readme: null, sourceHash: await computeSha256Hex(content),
+    };
+    let payload = content;
+    let provenance: Record<string, string> = { uploadedAt: 'today' };
+    const get = vi.fn(async (path: string) => path === key
+      ? { text: async () => payload, customMetadata: provenance }
+      : null);
+    const env = { DB: {} as D1Database, R2: { get } as unknown as R2Bucket };
+    const load = (sourceHash: string) => loadSkillMdForClassification(env, 'current', key, { ...metadata, sourceHash });
+    expect(await load('commit-only')).toBeNull();
+    expect(get).not.toHaveBeenCalledWith(key);
+    expect(await load(metadata.sourceHash)).toBeNull();
+    provenance = { skillId: 'different' };
+    expect(await load(metadata.sourceHash)).toBeNull();
+    provenance = { skillId: 'current' };
+    payload = 'stale';
+    expect(await load(metadata.sourceHash)).toBeNull();
+    payload = content;
+    expect(await load(metadata.sourceHash)).toBe(content);
+  });
+
   it('checks the revision before preferring a canonical key over a current fallback', async () => {
     const { computeSha256Hex } = await import('../src/lib/server/skill/dedup');
     const valid = '# Current version';

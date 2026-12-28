@@ -267,10 +267,10 @@ async function readClassificationSource(
   const keys = new Set(candidateKeys);
   if (legacyRoot) keys.add(skillMdPath);
   const expected = skill.legacyMarkdownHash ?? skill.sourceHash;
-  // The GitHub indexer also accepts the lowercase filename. Only probe the
-  // alternate spelling when an exact file digest can prove its identity.
-  if (skill.source_type === 'github' && candidateKeys[0] && expected && /^[0-9a-f]{64}$/i.test(expected)) {
-    keys.add(candidateKeys[0].replace(/SKILL\.md$/, 'skill.md'));
+  // Legacy GitHub prefixes can also hold a lowercase skill.md. Derive
+  // alternate keys only from the current row and require a full file hash.
+  if (skill.source_type === 'github' && expected && /^[0-9a-f]{64}$/i.test(expected)) {
+    for (const key of candidateKeys) keys.add(key.replace(/SKILL\.md$/, 'skill.md'));
   }
 
   let mismatch = false;
