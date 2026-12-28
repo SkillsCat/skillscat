@@ -94,6 +94,21 @@ describe('private skill download route', () => {
     expect(mocks.enqueueSkillMetric).not.toHaveBeenCalled();
   });
 
+  it.each(['public:skill-private', 'private:replaced'])('rejects a stale download target %s before metrics', async target => {
+    const storage = platform();
+    const { GET } = await import('../src/routes/api/skills/[slug]/download/+server');
+    await expect(GET({
+      params: { slug: 'acme/private-skill' },
+      platform: storage.value,
+      request: new Request('https://skills.cat/api/skills/acme%2Fprivate-skill/download', {
+        headers: { 'X-SkillsCat-Target': target },
+      }),
+      locals: {},
+    } as never)).rejects.toMatchObject({ status: 409 });
+    expect(storage.get).not.toHaveBeenCalled();
+    expect(mocks.enqueueSkillMetric).not.toHaveBeenCalled();
+  });
+
   it('serves an authorized private archive without shared binary caching', async () => {
     const storage = platform('# Private archive');
     const { GET } = await import('../src/routes/api/skills/[slug]/download/+server');

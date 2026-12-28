@@ -152,7 +152,7 @@ const en = {
   userSkills: {
     privateTab: 'Private',
     privateTitle: 'Private library',
-    privateDescription: 'Your private skills, skills from your organizations and skills shared with you. Sign in to the CLI to install them.',
+    privateDescription: 'Private skills from your account, your organizations and people sharing with you. Sign in with CLI 0.3.0 or later, or open a skill to download its ZIP.',
     privateEmptyTitle: 'No private skills yet',
     privateEmptyDescription: 'Publish a private skill or ask a teammate to share one with your verified email address.',
     personal: 'Personal',
@@ -494,7 +494,7 @@ const zhCN = {
   userSkills: {
     privateTab: '私有',
     privateTitle: '私有技能库',
-    privateDescription: '这里汇集个人、所在组织和他人分享给你的私有技能。安装前请先登录 CLI。',
+    privateDescription: '这里汇集个人、所在组织和他人分享给你的私有技能。登录 CLI 0.3.0 或更高版本安装，或打开技能详情下载 ZIP。',
     privateEmptyTitle: '还没有私有技能',
     privateEmptyDescription: '可以发布私有技能，也可以请同事通过你已验证的邮箱分享技能。',
     personal: '个人',
@@ -832,7 +832,7 @@ const ja = {
   userSkills: {
     privateTab: '非公開',
     privateTitle: '非公開ライブラリ',
-    privateDescription: '自分の非公開スキル、所属組織のスキル、共有されたスキルです。インストールには CLI へのログインが必要です。',
+    privateDescription: '自分と所属組織の非公開スキル、および共有されたスキルです。CLI 0.3.0 以降でログインしてインストールするか、詳細ページから ZIP をダウンロードできます。',
     privateEmptyTitle: '非公開スキルはまだありません',
     privateEmptyDescription: 'スキルを非公開で登録するか、チームメイトに確認済みメールアドレスへの共有を依頼してください。',
     personal: '個人',
@@ -1171,7 +1171,7 @@ const ko = {
   userSkills: {
     privateTab: '비공개',
     privateTitle: '비공개 라이브러리',
-    privateDescription: '내 비공개 스킬, 소속 조직 및 공유받은 스킬입니다. 설치하려면 CLI에 로그인하세요.',
+    privateDescription: '나와 소속 조직의 비공개 스킬 및 공유받은 스킬입니다. CLI 0.3.0 이상에서 로그인해 설치하거나 상세 페이지에서 ZIP 파일을 다운로드하세요.',
     privateEmptyTitle: '비공개 스킬이 없습니다',
     privateEmptyDescription: '비공개 스킬을 게시하거나 팀원에게 인증된 이메일 주소로 공유를 요청하세요.',
     personal: '개인',
@@ -1508,7 +1508,7 @@ const ca = {
   userSkills: {
     privateTab: 'Privats',
     privateTitle: 'Biblioteca privada',
-    privateDescription: 'Aquí hi ha els skills privats propis, els de les teves organitzacions i els que t’han compartit. Inicia la sessió a la CLI per instal·lar-los.',
+    privateDescription: 'Skills privats propis, de les teves organitzacions i compartits amb tu. Inicia la sessió amb la CLI 0.3.0 o posterior, o obre la fitxa per baixar el ZIP.',
     privateEmptyTitle: 'Encara no tens skills privats',
     privateEmptyDescription: 'Pots publicar un skill privat o demanar que te’n comparteixin un amb l’adreça electrònica verificada.',
     personal: 'Personal',

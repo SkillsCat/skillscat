@@ -121,6 +121,12 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
     throw error(resolved.status, resolved.error || 'Skill not found');
   }
   const skill = resolved.skill;
+  // A slug on a stale detail page can now identify a different publication.
+  // Resolve authorization first, then reject the stale target before R2 or metrics.
+  const target = request.headers.get('X-SkillsCat-Target');
+  if (target !== null && target !== `${skill.visibility}:${encodeURIComponent(skill.id)}`) {
+    throw error(409, 'Skill changed. Reload the page before downloading.');
+  }
 
   let zipBuffer: Uint8Array;
   let cacheStatus: 'HIT' | 'MISS' | 'BYPASS' = 'BYPASS';

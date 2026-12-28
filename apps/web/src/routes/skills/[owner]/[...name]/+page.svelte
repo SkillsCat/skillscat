@@ -1,6 +1,6 @@
 <script lang="ts">
   import { rightsCopy } from '$lib/i18n/rights';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
   import SEO from '$lib/components/common/SEO.svelte';
   import ReadmeBody from '$lib/components/skill/ReadmeBody.svelte';
@@ -563,7 +563,6 @@
       .replace(/'/g, '&#39;');
   }
 
-  const encodedApiSkillSlug = $derived(data.skill ? encodeURIComponent(data.skill.slug) : '');
 
   type InstallOption =
     | {
@@ -627,58 +626,70 @@
     }
   });
 
-  // Download state
   let isDownloading = $state(false);
   let downloadSuccess = $state(false);
+  let supportsFolder = $state(false);
+  let unavailableId = $state<string | null>(null);
+  let accessNotice = $state<HTMLDivElement>();
+  let pendingDownload: AbortController | undefined;
+  let resetDownload: ReturnType<typeof setTimeout> | undefined;
+  onMount(() => { supportsFolder = 'showDirectoryPicker' in window; });
 
-  function trackSuccessfulInstall(): void {
-    if (!data.skill) return;
+  $effect(() => {
+    data.skill?.id;
+    data.skill?.visibility;
+    accountChanged;
+    unavailableId = null;
+    isDownloading = false;
+    downloadSuccess = false;
+    return () => {
+      pendingDownload?.abort();
+      clearTimeout(resetDownload);
+    };
+  });
 
-    void fetch(`/api/skills/${encodedApiSkillSlug}/track-install`, {
-      method: 'POST',
-      keepalive: true,
-    }).catch(() => {
-      // Tracking should not block a successful install UX.
-    });
-  }
-
-  // Download skill files
-  async function handleDownload() {
-    if (!data.skill || isDownloading) return;
+  async function handleDownload(archiveOnly = false) {
+    const skill = data.skill;
+    if (!skill || accountChanged || isDownloading) return;
+    const controller = new AbortController();
+    pendingDownload = controller;
     isDownloading = true;
-
+    downloadSuccess = false;
+    clearTimeout(resetDownload);
     try {
       const { downloadSkill } = await import('$lib/skill-download-client');
-      const outcome = await downloadSkill({
-        skill: data.skill,
-        encodedApiSkillSlug,
-        tooManyRequestsMessage: copy.tooManyRequests,
-        downloadFailedMessage: copy.downloadFailed,
-      });
-
+      const outcome = await downloadSkill({ skill, archiveOnly, signal: controller.signal });
+      if (controller.signal.aborted) return;
       if (outcome === 'installed') {
-        trackSuccessfulInstall();
+        void fetch(`/api/skills/${encodeURIComponent(skill.slug)}/track-install`, {
+          method: 'POST', keepalive: true,
+        }).catch(() => {});
         downloadSuccess = true;
-        toast(i18n.t(copy.installedSuccess, { name: data.skill.name }), 'success', { celebrate: true });
-        setTimeout(() => downloadSuccess = false, 3000);
-        return;
-      }
-
-      if (outcome === 'rate_limited') {
+        toast(i18n.t(copy.installedSuccess, { name: skill.name }), 'success', { celebrate: true });
+        resetDownload = setTimeout(() => downloadSuccess = false, 3000);
+      } else if (outcome === 'rate_limited') {
         toast(copy.tooManyRequests, 'warning');
+      } else if (outcome === 'unavailable') {
+        if (skill.visibility !== 'public') {
+          unavailableId = skill.id;
+          await tick();
+          accessNotice?.focus();
+        } else {
+          toast(copy.downloadUnavailable, 'warning');
+        }
+      } else if (outcome === 'exists') {
+        toast(copy.folderExists, 'warning');
+      } else if (outcome === 'failed') {
+        toast(copy.downloadFailed, 'error');
       }
-    } catch (err) {
-      console.error('Failed to load download client:', err);
-      fallbackDownload();
+    } catch {
+      if (!controller.signal.aborted) toast(copy.downloadFailed, 'error');
     } finally {
-      isDownloading = false;
+      if (pendingDownload === controller) {
+        isDownloading = false;
+        pendingDownload = undefined;
+      }
     }
-  }
-
-  // Fallback to zip download
-  function fallbackDownload() {
-    if (!data.skill) return;
-    window.location.href = `/api/skills/${encodedApiSkillSlug}/download`;
   }
 
   // Binary file extensions that cannot be previewed
@@ -794,7 +805,7 @@
         highlighted.push(`<span class="cmd-action">${escapeHtml(part)}</span>`);
       } else if (part.includes('/')) {
         // owner/repo format
-        highlighted.push(`<span class="cmd-repo">${escapeHtml(part)}</span>`);
+        highlighted.push(`<span class="cmd-repo">${escapeHtml(part).replaceAll('/', '/<wbr>')}</span>`);
       } else {
         highlighted.push(`<span class="cmd-default">${escapeHtml(part)}</span>`);
       }
@@ -953,7 +964,19 @@
   />
 {/if}
 
-{#if !accountChanged && data.skill}
+{#if data.skill && data.skill.id === unavailableId}
+  <div bind:this={accessNotice} tabindex="-1" role="region" aria-label={copy.accessChanged}>
+    <ErrorState
+      title={copy.accessChanged}
+      message={copy.downloadUnavailable}
+      fullPage
+      primaryActionText={messages.common.tryAgain}
+      primaryActionClick={retryCurrentPage}
+      secondaryActionText={messages.common.browseSkills}
+      secondaryActionHref={i18n.href('/trending')}
+    />
+  </div>
+{:else if !accountChanged && data.skill}
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 skill-detail-container">
     <!-- Breadcrumb -->
     <nav class="breadcrumb">
@@ -979,7 +1002,7 @@
     {#snippet renderActionButtons()}
       {@const githubUrl = data.skill?.githubUrl}
       <div class="action-buttons">
-        <button onclick={handleDownload} class="download-btn action-btn" disabled={isDownloading}>
+        <button onclick={() => handleDownload(data.skill?.visibility === 'private')} class="download-btn action-btn" disabled={isDownloading}>
           {#if downloadSuccess}
             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
@@ -990,12 +1013,12 @@
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
             </svg>
-            {copy.installing}
+            {data.skill?.visibility === 'private' ? copy.preparingFiles : copy.installing}
           {:else}
             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
             </svg>
-            {messages.common.download}
+            {messages.common.download}{data.skill?.visibility === 'private' ? ' ZIP' : ''}
           {/if}
         </button>
         {#if githubUrl}
@@ -1016,10 +1039,11 @@
     {#snippet renderInstallCard()}
       <h2 class="font-semibold text-fg mb-4">{messages.common.install}</h2>
 
-      <div class="cli-switcher">
+      <div class="cli-switcher" role="group" aria-label={messages.common.install}>
         {#each installOptions as option (option.id)}
           <button
             class="cli-switcher-btn"
+            aria-pressed={selectedInstallMethod === option.id}
             class:active={selectedInstallMethod === option.id}
             onclick={() => selectedInstallMethod = option.id}
           >
@@ -1051,6 +1075,14 @@
         <p class="command-description">
           {currentInstallOption.description}
         </p>
+      {/if}
+      {#if supportsFolder && data.skill?.visibility === 'private'}
+        <button
+          class="mt-1 min-h-11 text-sm text-fg underline underline-offset-4 disabled:opacity-60"
+          type="button"
+          disabled={isDownloading}
+          onclick={() => handleDownload()}
+        >{copy.saveToFolder}</button>
       {/if}
     {/snippet}
 
@@ -1505,7 +1537,7 @@
                   {copy.privateSkillDescription}
                 </p>
                 <code class="block mt-2 text-xs bg-yellow-100 dark:bg-yellow-900/40 px-2 py-1 rounded">
-                  skillscat login
+                  npx skillscat login
                 </code>
               </div>
             </div>
@@ -2124,7 +2156,7 @@
     padding: 0.875rem 1.25rem;
     font-size: 0.9375rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--on-orange);
     background-color: var(--primary);
     border: none;
     border-radius: var(--radius-full);
@@ -2274,6 +2306,7 @@
   }
 
   .cli-switcher-btn {
+    min-height: 2.375rem;
     position: relative;
     z-index: 1;
     flex: 1;
@@ -2300,7 +2333,18 @@
   }
 
   .cli-switcher-btn.active {
-    color: white;
+    color: var(--on-orange);
+  }
+
+  .cli-switcher-btn:focus-visible,
+  .download-btn:focus-visible {
+    outline: 2px solid var(--fg);
+    outline-offset: 3px;
+  }
+
+  @media (forced-colors: active) {
+    .cli-switcher-btn.active { box-shadow: none; border: 2px solid Highlight; }
+    .cli-switcher-btn:focus-visible { outline-color: CanvasText; }
   }
 
   .cli-switcher-indicator {
@@ -2348,21 +2392,14 @@
     max-width: 100%;
     color: var(--fg);
     font-size: 0.8125rem;
-    overflow-x: auto;
-    white-space: nowrap;
-    line-height: 1.5;
-    /* Hide scrollbar */
-    scrollbar-width: none;
-    -ms-overflow-style: none;
-  }
-
-  .command-text::-webkit-scrollbar {
-    display: none;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    line-height: 1.6;
   }
 
   /* Command syntax highlighting */
   .command-text :global(.cmd-npx) {
-    color: var(--accent);
+    color: var(--primary-text);
     font-weight: 600;
   }
 
@@ -2372,7 +2409,7 @@
   }
 
   .command-text :global(.cmd-action) {
-    color: var(--primary);
+    color: var(--primary-text);
     font-weight: 600;
   }
 
@@ -2382,6 +2419,7 @@
 
   .command-text :global(.cmd-default) {
     color: var(--fg);
+    white-space: nowrap;
   }
 
   .prompt-box {
@@ -2838,6 +2876,7 @@
 
     .download-btn,
     .github-btn {
+      min-height: 2.75rem;
       padding: 0.6875rem 0.5rem;
       font-size: 0.75rem;
       gap: 0.375rem;
