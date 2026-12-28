@@ -383,7 +383,7 @@ describe('detectReclassificationNeeded', () => {
       DB: {
         prepare: (sql: string) => ({
           bind: (...args: unknown[]) => {
-            if (sql.includes('SELECT id, repo_owner, repo_name, skill_path, stars, tier, classification_method')) {
+            if (sql.includes('SELECT id, repo_owner, repo_name, skill_path, stars, tier,') && sql.includes('AS sourceHash')) {
               expect(args).toEqual(['skill-hot', 'skill-warm', 'skill-star-hot', 1000]);
               return {
                 all: async () => ({
@@ -395,7 +395,7 @@ describe('detectReclassificationNeeded', () => {
                       skill_path: null,
                       stars: 12,
                       tier: 'hot',
-                      classification_method: 'keyword',
+                      sourceHash: 'revision',
                     },
                     {
                       id: 'skill-star-hot',
@@ -404,7 +404,7 @@ describe('detectReclassificationNeeded', () => {
                       skill_path: 'skills/alpha',
                       stars: 1200,
                       tier: 'warm',
-                      classification_method: 'keyword',
+                      sourceHash: 'revision',
                     },
                   ],
                 }),
@@ -429,6 +429,7 @@ describe('detectReclassificationNeeded', () => {
       {
         type: 'classify',
         skillId: 'skill-hot',
+        sourceHash: 'revision',
         repoOwner: 'owner',
         repoName: 'repo-hot',
         skillMdPath: 'skills/github/owner/repo-hot/_root_/SKILL.md',
@@ -439,6 +440,7 @@ describe('detectReclassificationNeeded', () => {
       {
         type: 'classify',
         skillId: 'skill-star-hot',
+        sourceHash: 'revision',
         repoOwner: 'owner',
         repoName: 'repo-star-hot',
         skillMdPath: 'skills/github/owner/repo-star-hot/p:skills%2Falpha/SKILL.md',
@@ -457,7 +459,7 @@ describe('detectReclassificationNeeded', () => {
       DB: {
         prepare: (sql: string) => ({
           bind: (...args: unknown[]) => {
-            if (sql.includes('SELECT id, repo_owner, repo_name, skill_path, stars, tier, classification_method')) {
+            if (sql.includes('SELECT id, repo_owner, repo_name, skill_path, stars, tier,') && sql.includes('AS sourceHash')) {
               bindCalls.push(args);
               return {
                 all: async () => ({ results: [] }),

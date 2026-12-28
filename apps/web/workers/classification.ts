@@ -1,3 +1,4 @@
+import { LEGACY_MARKDOWN_HASH_SQL } from '../src/lib/server/skill/markdown-hash';
 import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { readSkillObject } from '../src/lib/server/skill/r2-object';
 import { sanitizeSummary, parseLocalizedSummaries, SUMMARY_GENERATION_VERSION, type SummaryLocale } from '../src/lib/seo/summary';
@@ -143,6 +144,8 @@ interface ClassificationSkillStorageLocation {
   readme: string | null;
   tier?: SkillTier | null;
   sourceHash?: string;
+  legacyMarkdownHash?: string | null;
+  hasKeywordCategories?: number;
 }
 
 interface ClassificationSkillStorageRow extends ClassificationSkillStorageLocation {
@@ -159,6 +162,12 @@ interface ClassificationBatchMetricStats {
   keyword: number;
 }
 
+const STORAGE_REVISION = `COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash,
+      ${LEGACY_MARKDOWN_HASH_SQL} AS legacyMarkdownHash,
+      CASE WHEN classification_method = 'keyword' AND EXISTS (
+        SELECT 1 FROM skill_categories WHERE skill_id = skills.id
+      ) THEN 1 ELSE 0 END AS hasKeywordCategories`;
+
 async function loadClassificationSkillStorageLocations(
   env: Pick<ClassificationEnv, 'DB'>,
   skillIds: string[]
@@ -170,7 +179,7 @@ async function loadClassificationSkillStorageLocations(
   const placeholders = skillIds.map(() => '?').join(',');
   const result = await env.DB.prepare(`
     SELECT id, slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
-      COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
+      ${STORAGE_REVISION}
     FROM skills
     WHERE id IN (${placeholders})
   `)
@@ -189,6 +198,8 @@ async function loadClassificationSkillStorageLocations(
         readme: row.readme,
         tier: row.tier,
         sourceHash: row.sourceHash,
+        legacyMarkdownHash: row.legacyMarkdownHash,
+        hasKeywordCategories: row.hasKeywordCategories,
       } satisfies ClassificationSkillStorageLocation,
     ])
   );
@@ -212,7 +223,7 @@ async function loadSingleStorageLocation(
 ): Promise<ClassificationSkillStorageLocation | null> {
   return db.prepare(`
     SELECT slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
-      COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
+      ${STORAGE_REVISION}
     FROM skills WHERE id = ? LIMIT 1
   `).bind(skillId).first<ClassificationSkillStorageLocation>();
 }
@@ -235,6 +246,12 @@ export async function loadSkillMdForClassification(
     return null;
   }
 
+  return (await readClassificationSource(env.R2, skillId, skillMdPath, skill)).content;
+}
+
+async function readClassificationSource(
+  r2: R2Bucket, skillId: string, skillMdPath: string, skill: ClassificationSkillStorageLocation
+): Promise<{ content: string | null; mismatch: boolean }> {
   const candidateKeys = skill.source_type === 'upload'
     ? [buildUploadSkillR2Key(skill.slug, 'SKILL.md')].filter(Boolean)
     : (
@@ -247,15 +264,27 @@ export async function loadSkillMdForClassification(
   // suggested key that still belongs to the current D1 location.
   const legacyRoot = skill.source_type === 'github' && !skill.skill_path && skill.repo_owner && skill.repo_name
     && skillMdPath === `skills/github/${skill.repo_owner}/${skill.repo_name}/SKILL.md`;
-  const keys = candidateKeys.includes(skillMdPath) || legacyRoot ? new Set([skillMdPath, ...candidateKeys]) : candidateKeys;
-  for (const candidateKey of keys) {
-    const object = await readSkillObject(env.R2, candidateKey, skill.source_type, skillId);
-    if (object) {
-      return object.text();
-    }
+  const keys = new Set(candidateKeys);
+  if (legacyRoot) keys.add(skillMdPath);
+  const expected = skill.legacyMarkdownHash ?? skill.sourceHash;
+  // The GitHub indexer also accepts the lowercase filename. Only probe the
+  // alternate spelling when an exact file digest can prove its identity.
+  if (skill.source_type === 'github' && candidateKeys[0] && expected && /^[0-9a-f]{64}$/i.test(expected)) {
+    keys.add(candidateKeys[0].replace(/SKILL\.md$/, 'skill.md'));
   }
 
-  return skill.readme;
+  let mismatch = false;
+  for (const key of keys) {
+    const object = await readSkillObject(r2, key, skill.source_type, skillId);
+    if (!object) continue;
+    const content = await object.text();
+    if (await matchesSourceContent(content, expected)) return { content, mismatch: false };
+    mismatch = true;
+  }
+  if (skill.readme && await matchesSourceContent(skill.readme, expected)) {
+    return { content: skill.readme, mismatch: false };
+  }
+  return { content: null, mismatch: mismatch || Boolean(skill.readme) };
 }
 
 function buildClassificationPrompt(skillMdContent: string, tags?: string[]): string {
@@ -463,11 +492,12 @@ export async function ensureSkillSummary(
       ? {
         description: params.preloadedSummaryState.description,
         sourceHash: params.preloadedSummaryState.sourceHash,
+        legacyMarkdownHash: params.preloadedSkill?.legacyMarkdownHash,
       }
-      : await env.DB.prepare(`SELECT description,
+      : await env.DB.prepare(`SELECT description, ${LEGACY_MARKDOWN_HASH_SQL} AS legacyMarkdownHash,
           COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
           FROM skills WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL LIMIT 1`)
-          .bind(params.skillId).first<{ description: string | null; sourceHash: string }>();
+          .bind(params.skillId).first<{ description: string | null; sourceHash: string; legacyMarkdownHash?: string | null }>();
     if (!row || (params.sourceHash && params.sourceHash !== row.sourceHash)) return null;
 
     const localizationRows = params.preloadedSummaryState?.localizations
@@ -500,12 +530,13 @@ export async function ensureSkillSummary(
     if (!summaries.en && !summaries['zh-CN'] && params.allowGeneration !== false) {
       const content = params.skillMdContent ?? (params.skillMdPath
         ? await loadSkillMdForClassification(env, params.skillId, params.skillMdPath, params.preloadedSkill) : null);
-      if (content && await matchesSourceContent(content, row.sourceHash)) {
+      if (content && await matchesSourceContent(content, row.legacyMarkdownHash ?? row.sourceHash)) {
         // The batch may have waited on R2 or previous generations. Verify the exact public revision before sending text.
         const beforeRequest = guardModelInput(() => env.DB.prepare(`SELECT 1 FROM skills
           WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
-            AND COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) = ? LIMIT 1`)
-          .bind(params.skillId, row.sourceHash).first());
+            AND COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) = ?
+            ${row.legacyMarkdownHash ? `AND ${LEGACY_MARKDOWN_HASH_SQL} = ?` : ''} LIMIT 1`)
+          .bind(params.skillId, row.sourceHash, ...(row.legacyMarkdownHash ? [row.legacyMarkdownHash] : [])).first());
         summaries = await generateFreeLocalizedSummaries(content, row.description, env, beforeRequest);
       }
     }
@@ -579,12 +610,12 @@ async function loadSummaryBackfillCandidates(
   const result = await env.DB.prepare(`
     WITH candidates AS MATERIALIZED (
       SELECT rowid, id, slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
-        description, visibility, indexed_at, last_accessed_at,
+        description, visibility, indexed_at, last_accessed_at, ${LEGACY_MARKDOWN_HASH_SQL} AS legacyMarkdownHash,
         COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
       FROM skills WHERE rowid < ? ORDER BY rowid DESC LIMIT ?
     )
     SELECT c.rowid, c.id, c.slug, c.source_type, c.repo_owner, c.repo_name,
-      c.skill_path, c.readme, c.tier, c.description, c.sourceHash,
+      c.skill_path, c.readme, c.tier, c.description, c.sourceHash, c.legacyMarkdownHash,
       l.summary AS zhSummary, l.source_hash AS zhSourceHash,
       l.generation_version AS zhGenerationVersion, l.next_attempt_at AS zhNextAttemptAt,
       en.summary AS enSummary, en.source_hash AS enSourceHash,
@@ -683,6 +714,8 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
         skill_path: candidate.skill_path,
         readme: candidate.readme,
         tier: candidate.tier,
+        sourceHash: candidate.sourceHash,
+        legacyMarkdownHash: candidate.legacyMarkdownHash,
       },
       preloadedSummaryState: {
         description: candidate.description,
@@ -1002,7 +1035,17 @@ async function processMessage(
   const resolvedTier = normalizeSkillTier(message.tier) ?? normalizeSkillTier(storage?.tier);
   const requestedMethod = determineClassificationMethod(stars, resolvedTier);
   // Get SKILL.md content
-  const skillMdContent = await loadSkillMdForClassification(env, skillId, skillMdPath, storage);
+  if (!storage) return null;
+  const { content: skillMdContent, mismatch } = await readClassificationSource(env.R2, skillId, skillMdPath, storage);
+  if (mismatch) {
+    // An optional upgrade must not fill the dead-letter queue with the same
+    // immutable old file. Keep the existing categories until the next refresh.
+    if (isReclassification && storage.source_type === 'github' && storage.hasKeywordCategories) {
+      log.info('Reclassification deferred: no stored copy matches the indexed revision');
+      return null;
+    }
+    throw new Error('Stored SKILL.md does not match the current revision');
+  }
   if (!skillMdContent) {
     log.error(`SKILL.md not found for ${skillId}`);
     return null;
@@ -1011,12 +1054,14 @@ async function processMessage(
 
   // A queued or preloaded skill may have become private while waiting on R2.
   const readPublicSource = () => env.DB.prepare(`SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills
-    WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL LIMIT 1`)
-    .bind(skillId).first<{ sourceHash: string }>();
+    WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
+      ${storage.legacyMarkdownHash ? `AND ${LEGACY_MARKDOWN_HASH_SQL} = ?` : ''} LIMIT 1`)
+    .bind(skillId, ...(storage.legacyMarkdownHash ? [storage.legacyMarkdownHash] : [])).first<{ sourceHash: string }>();
   const generationSource = requestedMethod === 'ai' ? await readPublicSource() : null;
+  if (requestedMethod === 'ai' && storage.legacyMarkdownHash && !generationSource) return null;
   if (generationSource && storage?.sourceHash && storage.sourceHash !== generationSource.sourceHash) return null;
   const sourceHash = generationSource?.sourceHash ?? storage?.sourceHash;
-  if (!await matchesSourceContent(skillMdContent, sourceHash)) {
+  if (!storage.sourceHash && !await matchesSourceContent(skillMdContent, sourceHash)) {
     throw new Error('Stored SKILL.md does not match the current revision');
   }
   let method = requestedMethod === 'ai' && !generationSource ? 'keyword' : requestedMethod;

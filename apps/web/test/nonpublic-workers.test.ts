@@ -217,6 +217,69 @@ describe('non-public content stays local in background workers', () => {
     } finally { sqlite.close(); }
   });
 
+  it.each(['match', 'wrong-bundle', 'changed-file', 'upload'] as const)(
+    'checks both hashes for legacy GitHub classifications (%s)', async variant => {
+      const { sqlite, env, batch, message, get } = setup('public');
+      const revision = 'b'.repeat(64);
+      const fullHash = await computeSha256Hex('Notes for reviewing a project.');
+      sqlite.prepare(`UPDATE skills SET source_type=?,repo_owner='team',repo_name='one',
+        content_hash=?,classification_method='keyword' WHERE id='one'`).run(variant === 'upload' ? 'upload' : 'github', revision);
+      sqlite.exec("INSERT INTO skill_categories(skill_id,category_slug) VALUES ('one','testing')");
+      sqlite.prepare(`INSERT INTO content_hashes(id, skill_id, hash_type, hash_value, created_at)
+        VALUES ('c','one','combined',?,1), ('f','one','full',?,1)`)
+        .run(variant === 'wrong-bundle' ? 'a'.repeat(64) : revision, fullHash);
+      Object.assign(message.body, { sourceHash: revision });
+      if (variant === 'changed-file') {
+        const original = get.getMockImplementation()!;
+        get.mockImplementationOnce(async () => {
+          sqlite.prepare("UPDATE content_hashes SET hash_value=? WHERE hash_type='full'").run('e'.repeat(64));
+          return original();
+        });
+      }
+      const external = vi.fn(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+        categories: ['git'], confidence: 1,
+      }) } }] }));
+      vi.stubGlobal('fetch', external);
+      try {
+        await classification.queue(batch, env, {} as never);
+        expect(external).toHaveBeenCalledTimes(variant === 'match' ? 1 : 0);
+        expect(sqlite.prepare('SELECT category_slug FROM skill_categories').all())
+          .toEqual([{ category_slug: variant === 'match' ? 'git' : 'testing' }]);
+        expect(sqlite.prepare('SELECT content_hash FROM skills').get()).toEqual({ content_hash: revision });
+        if (variant === 'upload') expect(message.retry).toHaveBeenCalledOnce();
+        else expect(message.ack).toHaveBeenCalledOnce();
+      } finally { sqlite.close(); }
+    }
+  );
+
+  it('keeps existing keyword categories without retrying an optional upgrade on an obsolete GitHub copy', async () => {
+    const { sqlite, env, batch, message, request } = setup('public');
+    try {
+      sqlite.prepare(`UPDATE skills SET source_type='github',repo_owner='team',repo_name='one',
+        content_hash=?,classification_method='keyword' WHERE id='one'`).run('d'.repeat(64));
+      sqlite.exec("INSERT INTO skill_categories(skill_id,category_slug) VALUES ('one','testing')");
+      await classification.queue(batch, env, {} as never);
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(message.retry).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(sqlite.prepare('SELECT category_slug FROM skill_categories').all()).toEqual([{ category_slug: 'testing' }]);
+      expect(sqlite.prepare('SELECT classification_method FROM skills').get()).toEqual({ classification_method: 'keyword' });
+    } finally { sqlite.close(); }
+  });
+
+  it('still retries transient object storage failures during an optional upgrade', async () => {
+    const { sqlite, env, batch, message, request, get } = setup('public');
+    try {
+      sqlite.exec(`UPDATE skills SET source_type='github', repo_owner='team', repo_name='one', classification_method='keyword';
+        INSERT INTO skill_categories(skill_id,category_slug) VALUES ('one','testing')`);
+      get.mockRejectedValueOnce(new Error('temporary R2 outage'));
+      await classification.queue(batch, env, {} as never);
+      expect(message.retry).toHaveBeenCalledOnce();
+      expect(message.ack).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
   it.each(['private', 'updated'])('leaves the previous categories intact if the skill becomes %s at commit time', async change => {
     const { sqlite, db, env, batch, message } = setup('public');
     sqlite.exec("INSERT INTO skill_categories VALUES ('one','old');");

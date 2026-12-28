@@ -32,6 +32,8 @@ function database() {
     first_published_at INTEGER, created_at INTEGER, indexed_at INTEGER, last_commit_at INTEGER, updated_at INTEGER,
     classification_method TEXT
   );
+  CREATE TABLE content_hashes(skill_id TEXT, hash_type TEXT, hash_value TEXT);
+  CREATE UNIQUE INDEX content_hashes_unique_idx ON content_hashes(skill_id, hash_type);
   CREATE TABLE category_public_stats(category_slug TEXT PRIMARY KEY);
   CREATE TABLE authors (username TEXT, avatar_url TEXT);
   CREATE INDEX authors_username_idx ON authors(username);
@@ -127,6 +129,25 @@ describe('discovery quality and cost', () => {
     expect(r2.get).not.toHaveBeenCalled();
     sqlite.close();
   });
+  it('checks legacy multi-file content against the matching SKILL.md hash only', async () => {
+    const { computeSha256Hex } = await import('../src/lib/server/skill/dedup');
+    const { sqlite, db } = database();
+    try {
+      const hash = await computeSha256Hex(stub);
+      const revision = 'c'.repeat(64);
+      for (const id of ['matched', 'changed']) {
+        sqlite.prepare(`INSERT INTO skills(id,slug,source_type,repo_owner,repo_name,readme,content_hash)
+          VALUES (?, ?, 'github','acme','tools',?,?)`).run(id, 'acme/' + id, stub, revision);
+        sqlite.prepare(`INSERT INTO content_hashes(skill_id, hash_type, hash_value) VALUES (?,'full',?), (?,'combined',?)`)
+          .run(id, hash, id, id === 'matched' ? revision : 'd'.repeat(64));
+      }
+      expect(await backfillSkillQuality({ DB: db, R2: {} as R2Bucket }, 1000)).toBe(2);
+      const check = sqlite.prepare('SELECT quality_status, quality_reason FROM skills WHERE id = ?');
+      expect(check.get('matched')).toMatchObject({ quality_status: assessSkillQuality(stub, []).status });
+      expect(check.get('changed')).toMatchObject({ quality_status: 'pending', quality_reason: 'content_hash_mismatch' });
+    } finally { sqlite.close(); }
+  });
+
   it('backs off missing content and prevents stale cached text from approving a newer version', async () => {
     const { sqlite, db } = database();
     sqlite.exec(`INSERT INTO skills(id, slug, content_hash) VALUES ('missing', 'owner/missing', NULL), ('stale', 'owner/stale', 'different-hash')`);

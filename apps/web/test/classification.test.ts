@@ -398,6 +398,28 @@ describe('classifyByKeywords', () => {
 });
 
 describe('loadSkillMdForClassification', () => {
+  it('checks the revision before preferring a canonical key over a current fallback', async () => {
+    const { computeSha256Hex } = await import('../src/lib/server/skill/dedup');
+    const valid = '# Current version';
+    const canonical = 'skills/github/Demo/Repo/_root_/SKILL.md';
+    const legacy = 'skills/Demo/Repo/SKILL.md';
+    const metadata = {
+      source_type: 'github', repo_owner: 'Demo', repo_name: 'Repo', skill_path: null,
+      slug: 'demo/repo', readme: null, sourceHash: await computeSha256Hex(valid),
+    };
+    const files = new Map([[canonical, 'old'], [legacy, valid]]);
+    const env = { DB: {} as D1Database, R2: {
+      get: async (key: string) => files.has(key) ? { text: async () => files.get(key) } : null,
+    } as unknown as R2Bucket };
+    const load = (readme: string | null = null) => loadSkillMdForClassification(env, 'example', canonical, { ...metadata, readme });
+    expect(await load()).toBe(valid);
+    files.delete(legacy);
+    expect(await load(valid)).toBe(valid);
+    expect(await load('wrong')).toBeNull();
+    files.set('skills/github/Demo/Repo/_root_/skill.md', valid);
+    expect(await load()).toBe(valid);
+  });
+
   it('falls back to legacy GitHub cache keys when the canonical key is missing', async () => {
     const legacyKey = 'skills/Demo/Repo/.claude/SKILL.md';
     const r2Get = vi.fn(async (key: string) => {

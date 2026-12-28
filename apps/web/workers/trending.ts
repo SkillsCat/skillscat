@@ -847,14 +847,15 @@ export async function detectReclassificationNeeded(
     skill_path: string | null;
     stars: number;
     tier: SkillTier;
-    classification_method: string;
+    sourceHash: string;
   }> = [];
 
   for (let i = 0; i < uniqueSkillIds.length; i += D1_SAFE_IN_CLAUSE_BATCH_SIZE) {
     const chunk = uniqueSkillIds.slice(i, i + D1_SAFE_IN_CLAUSE_BATCH_SIZE);
     const placeholders = chunk.map(() => '?').join(',');
     const result = await env.DB.prepare(`
-      SELECT id, repo_owner, repo_name, skill_path, stars, tier, classification_method
+      SELECT id, repo_owner, repo_name, skill_path, stars, tier,
+        COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
       FROM skills
       WHERE id IN (${placeholders})
         AND classification_method = 'keyword'
@@ -870,7 +871,7 @@ export async function detectReclassificationNeeded(
         skill_path: string | null;
         stars: number;
         tier: SkillTier;
-        classification_method: string;
+        sourceHash: string;
       }>();
 
     skills.push(...(result.results || []));
@@ -894,6 +895,7 @@ export async function detectReclassificationNeeded(
     const message: ClassificationMessage & { stars: number; tier: SkillTier; isReclassification: boolean } = {
       type: 'classify',
       skillId: skill.id,
+      sourceHash: skill.sourceHash,
       repoOwner: skill.repo_owner,
       repoName: skill.repo_name,
       skillMdPath,
