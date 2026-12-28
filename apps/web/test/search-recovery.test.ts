@@ -129,6 +129,52 @@ describe('search indexing under backlog', () => {
     } finally { sqlite.close(); }
   });
 
+  it('repairs due popular and ordinary documents even when fingerprints still match', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills(id,name,slug) VALUES ('t','Tangerine','acme/tangerine'),('p','Pear','acme/pear'),
+          ('ordinary','Orange','acme/orange'),('retry','Mango','acme/mango'),('future','Plum','acme/plum'),
+          ('normal','Melon','acme/melon'),('short','A','a/b');
+        UPDATE skills SET quality_status='eligible',trending_score=200 WHERE id IN ('t','future','retry','normal');
+        UPDATE skills SET tier='hot' WHERE id='p';
+      `);
+      await markSearchDirtyBatch(db, ['t', 'p', 'ordinary', 'retry', 'future', 'normal', 'short'], 1);
+      expect((await worker(db, 10)).succeeded).toBe(7);
+      sqlite.exec(`
+        DELETE FROM skill_search_terms WHERE skill_id IN ('t','ordinary','retry');
+        DELETE FROM skill_search_prefixes WHERE skill_id IN ('p','future');
+        UPDATE skill_search_state SET next_update_at=500, dirty=1;
+        UPDATE skill_search_state SET next_update_at=1 WHERE skill_id IN ('ordinary', 'short');
+        UPDATE skill_search_state SET next_update_at=9999999999999 WHERE skill_id IN ('future','retry');
+        UPDATE skill_search_state SET fail_count=2 WHERE skill_id='retry';
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+          INSERT INTO skills(id,name,slug,indexed_at) SELECT 'old'||i,'Job '||i,'org/old'||i,i FROM n;
+        INSERT INTO skill_search_state(skill_id,dirty,next_update_at,precomputed_at,algo_version)
+          SELECT id,0,2,1,'older' FROM skills WHERE id LIKE 'old%';
+      `);
+      queries.length = 0;
+      expect(await worker(db, 12)).toMatchObject({ attempted: 12, succeeded: 12, failed: 0, skipped: 0 });
+      const present = (table: 'terms' | 'prefixes', id: string) => sqlite.prepare(
+        `SELECT 1 FROM skill_search_${table} WHERE skill_id=? LIMIT 1`
+      ).get(id);
+      expect(present('terms', 't')).toBeTruthy();
+      expect(present('terms', 'ordinary')).toBeTruthy();
+      expect(present('prefixes', 'p')).toBeTruthy();
+      expect(present('terms', 'retry')).toBeUndefined();
+      expect(present('prefixes', 'future')).toBeUndefined();
+      expect(present('terms', 'short')).toBeUndefined();
+      expect(sqlite.prepare("SELECT next_update_at FROM skill_search_state WHERE skill_id='normal'").get()?.next_update_at).toBe(500);
+      expect(sqlite.prepare("SELECT fail_count,next_update_at FROM skill_search_state WHERE skill_id='retry'").get())
+        .toMatchObject({ fail_count: 2, next_update_at: 9999999999999 });
+      const q = queries.find(item => item.sql.includes('WITH work AS'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(r => r.detail).join('\n');
+      expect(plan).not.toMatch(/SCAN skill_search_(terms|prefixes)\b/);
+      expect(plan).toMatch(/SEARCH skill_search_terms .*\(skill_id=\?\)/);
+      expect(plan).toMatch(/SEARCH skill_search_prefixes .*\(skill_id=\?\)/);
+    } finally { sqlite.close(); }
+  });
+
   it('interleaves initial builds, overdue records and a newer burst of edits', async () => {
     const { db, sqlite } = createMigratedDb();
     try {

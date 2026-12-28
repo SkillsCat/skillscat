@@ -251,6 +251,8 @@ describe('search precompute tokenization & content fingerprinting', () => {
       await markSearchDirtyBatch(db, ['s1', 's2', 's3'], Date.now() - 500);
 
       queries.length = 0;
+      const changes = () => Number(sqlite.prepare('SELECT total_changes() AS count').get()?.count);
+      const beforeRefresh = changes();
       const normalizeSpy = vi.spyOn(String.prototype, 'normalize');
       let thirdRun;
       try {
@@ -261,11 +263,14 @@ describe('search precompute tokenization & content fingerprinting', () => {
       }
 
       expect(thirdRun).toMatchObject({ attempted: 3, succeeded: 3, failed: 0, skipped: 0 });
-      expect(
-        queries.filter(
-          (q) => q.sql.includes('skill_search_terms') || q.sql.includes('skill_search_prefixes')
-        )
-      ).toHaveLength(0);
+      // The single candidate query checks for missing entries by skill ID.
+      // Healthy documents only update their three state rows, with no
+      // additional lookups, tokenization or writes to either posting table.
+      const postingQueries = queries.filter(q => /skill_search_(terms|prefixes)/.test(q.sql));
+      expect(postingQueries).toHaveLength(1);
+      expect(postingQueries[0].sql).toContain('WITH work AS');
+      expect(postingQueries[0].sql).not.toMatch(/\b(?:INSERT|UPDATE|DELETE)\b/i);
+      expect(changes() - beforeRefresh).toBe(3);
 
       const statesAfterThird = sqlite
         .prepare('SELECT skill_id, dirty, algo_version, score FROM skill_search_state ORDER BY skill_id')

@@ -104,6 +104,7 @@ interface SearchPrecomputeCandidate {
   last_commit_at: number | null;
   updated_at: number | null;
   algo_version: string | null;
+  missing_entries: number;
 }
 
 interface SitemapRefreshResult {
@@ -162,6 +163,18 @@ function buildRecommendRefreshUrl(appOrigin: string, slug: string): string | nul
 }
 
 
+// A saved fingerprint does not guarantee both posting tables survived.
+// Probe by skill ID, stopping at the first entry in each table.
+function missingSearchEntries(id: 'c.id' | 'ss.skill_id') {
+  return `(NOT EXISTS (SELECT 1 FROM skill_search_terms WHERE skill_id = ${id})
+    OR NOT EXISTS (SELECT 1 FROM skill_search_prefixes WHERE skill_id = ${id}))`;
+}
+
+function expectsSearchEntries(slug: string) {
+  // Single-character words can intentionally produce an empty index.
+  return /[\p{L}\p{N}]{2}/u.test(slug);
+}
+
 /** Walk one bounded slice per UTC day. Only advance after D1 commits. */
 export async function seedMissingPrecomputeState(
   env: SearchPrecomputeEnv, kind: 'search' | 'recommend', scanLimit: number, writeLimit: number, now: number
@@ -184,8 +197,7 @@ export async function seedMissingPrecomputeState(
   // off the hourly metrics path and never bypass a failed document's backoff.
   const needsRepair = kind === 'search' ? `CASE
     WHEN c.eligible AND state.precomputed_at IS NOT NULL AND state.fail_count = 0 THEN
-      NOT EXISTS (SELECT 1 FROM skill_search_terms WHERE skill_id = c.id)
-      OR NOT EXISTS (SELECT 1 FROM skill_search_prefixes WHERE skill_id = c.id)
+      ${missingSearchEntries('c.id')}
     ELSE 0 END` : '0';
   const rows = await env.DB.prepare(`
     WITH candidates AS MATERIALIZED (
@@ -203,8 +215,7 @@ export async function seedMissingPrecomputeState(
   let nextCursor = 0;
   for (const row of rows.results) {
     if (row.eligible && row.revision === null) missing.push(row.id);
-    // Single-character words can intentionally produce an empty index.
-    else if (row.repair && row.revision !== null && /[\p{L}\p{N}]{2}/u.test(row.slug)) {
+    else if (row.repair && row.revision !== null && expectsSearchEntries(row.slug)) {
       damaged.push([row.id, row.revision]);
     }
     nextCursor = row.position;
@@ -698,7 +709,7 @@ function parseJsonStringArray(value: string | null | undefined): string[] {
 // those jobs. Overlapping windows still count only once towards the limit.
 const CATALOG_FILTER = `visibility = 'public' AND quality_status = 'eligible'
   AND license_status NOT IN ('restricted', 'unavailable')`;
-const FIRST_BUILD_WINDOWS = [
+const PRIORITY_WINDOWS = [
   {
     index: 'skills_catalog_trending_idx',
     filter: CATALOG_FILTER,
@@ -723,10 +734,10 @@ const FIRST_BUILD_WINDOWS = [
   },
 ] as const;
 
-function firstBuildWindowsSql(limit: number): string {
+function priorityWindowsSql(limit: number): string {
   // Limit each ordered index walk before joining, even when
   // almost every entry already has a document or is waiting for a retry.
-  return FIRST_BUILD_WINDOWS.map(({ index, filter, order, first, spacing }) => `
+  return PRIORITY_WINDOWS.map(({ index, filter, order, first, spacing }) => `
     SELECT ss.skill_id, ${first} + ${spacing} *
       (row_number() OVER (ORDER BY ss.next_update_at, ss.skill_id) - 1) AS slot
     FROM (
@@ -737,8 +748,11 @@ function firstBuildWindowsSql(limit: number): string {
     CROSS JOIN skill_search_state ss ON ss.skill_id = listed.id
     WHERE listed.tier <> 'archived' AND listed.github_hidden_visibility IS NULL
       AND listed.license_status NOT IN ('restricted','unavailable')
-      AND ss.dirty = 1 AND ss.precomputed_at IS NULL AND ss.algo_version IS NULL
       AND ss.next_update_at <= ?
+      AND CASE
+        WHEN ss.precomputed_at IS NULL THEN ss.dirty = 1 AND ss.algo_version IS NULL
+        WHEN ss.fail_count = 0 THEN ${missingSearchEntries('ss.skill_id')}
+        ELSE 0 END
   `).join(' UNION ALL ');
 }
 
@@ -815,7 +829,7 @@ export async function processSearchPrecomputeBatch(
           ORDER BY skill_id LIMIT ${limit}
         )
         UNION ALL
-        SELECT skill_id, slot FROM (${firstBuildWindowsSql(limit)})
+        SELECT skill_id, slot FROM (${priorityWindowsSql(limit)})
       ),
       state_candidates AS MATERIALIZED (
         SELECT skill_id, MIN(slot) AS slot FROM work
@@ -840,7 +854,9 @@ export async function processSearchPrecomputeBatch(
           s.access_count_30d,
           s.last_commit_at,
           s.updated_at,
-          ss.algo_version
+          ss.algo_version,
+          CASE WHEN ss.algo_version IS NOT NULL
+            THEN ${missingSearchEntries('ss.skill_id')} ELSE 0 END AS missing_entries
         FROM state_candidates c
         JOIN skills s ON s.id = c.skill_id
         JOIN skill_search_state ss ON ss.skill_id = s.id
@@ -860,7 +876,7 @@ export async function processSearchPrecomputeBatch(
       FROM ranked_candidates rc
       ORDER BY rc.slot, rc.id
     `)
-      .bind(now, now, now, ...FIRST_BUILD_WINDOWS.map(() => now), limit)
+      .bind(now, now, now, ...PRIORITY_WINDOWS.map(() => now), limit)
       .all<SearchPrecomputeCandidate>();
   } catch (err) {
     throw new Error('Search precompute query failed. Check pending D1 migrations.', { cause: err });
@@ -982,7 +998,7 @@ export async function processSearchPrecomputeBatch(
         skillId: candidate.id, revision: candidate.revision,
         tier: candidate.tier, algoVersion: docVersion, score,
       };
-      if (candidate.algo_version !== docVersion) {
+      if (candidate.algo_version !== docVersion || (candidate.missing_entries && expectsSearchEntries(candidate.slug))) {
         write.document = buildSearchTermAndPrefixEntries({
           name: candidate.name,
           slug: candidate.slug,
