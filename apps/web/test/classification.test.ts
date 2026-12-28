@@ -69,6 +69,51 @@ describe('classification model helpers', () => {
     }
   });
 
+  it('keeps the existing retry as a compatibility path when the free model exhausts its budget', async () => {
+    const { kv } = createMemoryKv();
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ choices: [{ finish_reason: 'length', message: { content: '', reasoning: 'fixture-reasoning' } }] }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"categories":["automation"],"confidence":0}' } }] }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter:free', OPENROUTER_API_KEY: 'fixture' } as never);
+      expect(result).toMatchObject({ categories: ['automation'], confidence: 0 });
+      expect(request).toHaveBeenCalledTimes(2);
+      const bodies = request.mock.calls.map(([,init]) => JSON.parse(String(init?.body)));
+      expect(bodies[0]).toMatchObject({ reasoning: { enabled: false }, model: 'openrouter/free', max_tokens: 500 });
+      expect(bodies[1]).not.toHaveProperty('reasoning');
+      const log = errors.mock.calls.flat().map(String).join(' ');
+      expect(log).toContain('output limit');
+      expect(log).not.toContain('fixture-reasoning');
+    } finally { request.mockRestore(); errors.mockRestore(); }
+  });
+
+  it('records a real keyword fallback when no model returned usable categories', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ choices: [{ message: { content: '{"categories":[]}' } }] }));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ack = vi.fn();
+    const writeDataPoint = vi.fn();
+    try {
+      sqlite.exec(`INSERT INTO skills(id, name, slug, readme, tier, content_hash, source_type)
+        VALUES ('s', 'Helper', 'owner/helper', '# Git commit helper', 'hot', 'test', 'github');`);
+      await classificationWorker.queue({ messages: [{
+        id: 'm', ack, retry: vi.fn(), body: { type: 'classify', skillId: 's', skillSlug: 'owner/helper',
+          repoOwner: 'owner', repoName: 'helper', skillMdPath: 'path/SKILL.md', stars: 1500, isReclassification: true },
+      }] } as never, {
+        DB: db, KV: kv, R2: { get: async () => null }, AI_MODEL: 'vendor/model:free',
+        OPENROUTER_API_KEY: 'fixture', INDEXNOW_ENABLED: '0', CLASSIFICATION_ANALYTICS: { writeDataPoint },
+      } as never, {} as never);
+      expect(ack).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledTimes(3);
+      for (const [,init] of request.mock.calls) expect(JSON.parse(String(init?.body))).not.toHaveProperty('reasoning');
+      expect(sqlite.prepare('SELECT classification_method FROM skills').get()).toEqual({ classification_method: 'keyword' });
+      expect(writeDataPoint.mock.calls[0][0].doubles).toEqual([1, 1, 0, 0, 0, 0, 1]);
+    } finally { sqlite.close(); request.mockRestore(); errors.mockRestore(); }
+  });
+
   it('keeps explicitly configured model candidates ordered and deduplicated', () => {
     expect(getFreeModelCandidates({
       DB: {} as never,
@@ -215,6 +260,9 @@ describe('classification model helpers', () => {
       'openrouter/free',
       'deepseek/deepseek-v4.1-flash-1214',
     ]);
+    expect(requestBodies[0]).toMatchObject({ reasoning: { enabled: false }, max_tokens: 500 });
+    expect(requestBodies[1]).not.toHaveProperty('reasoning');
+    expect(requestBodies[2]).not.toHaveProperty('reasoning');
     expect(requestBodies[0]?.response_format).toBeUndefined();
     expect(requestBodies[1]?.response_format).toBeUndefined();
     expect(requestBodies[2]?.response_format).toEqual({ type: 'json_object' });
@@ -1233,6 +1281,9 @@ describe('validated bilingual introduction generation', () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ en, 'zh-CN': zh }) } }] })));
     try {
       expect(await ensureSkillSummary(env, { skillId: 'skill-1', skillSlug: 'owner/audit', skillMdContent: 'source' })).toBe(en);
+      expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({
+        model: 'openrouter/free', max_tokens: 220, reasoning: { enabled: false },
+      });
       expect(sqlite.prepare('SELECT summary FROM skills').get()).toMatchObject({ summary: en });
       expect(sqlite.prepare('SELECT COUNT(*) AS count FROM skill_localizations').get()).toMatchObject({ count: 2 });
       await ensureSkillSummary(env, { skillId: 'skill-1', skillMdContent: 'source' });

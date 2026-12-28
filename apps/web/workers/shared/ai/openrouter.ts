@@ -118,6 +118,9 @@ export async function readOpenRouterChat(response: Response, model: string) {
   }
   if (payload.choices[0]?.finish_reason === 'error') throw new Error('OpenRouter generation failed');
   const content = extractOpenRouterTextContent(payload);
+  if (!content && payload.choices[0]?.finish_reason === 'length') {
+    throw new Error('OpenRouter returned no content before the output limit');
+  }
   if (!content) throw new Error('OpenRouter returned no content');
   return { content, usage: payload.usage };
 }

@@ -35,6 +35,7 @@ import {
 export { classifyByKeywords, determineClassificationMethod };
 import {
   DEFAULT_OPENROUTER_PAID_MODEL,
+  OPENROUTER_FREE_ROUTER_MODEL,
   getDefaultOpenRouterFreeModel,
   getOpenRouterJsonGenerationOptions,
   getOpenRouterFreePauseUntil,
@@ -112,6 +113,7 @@ async function invalidateSkillCaches(
 
 // Extended classification result with optional suggested category
 interface ExtendedClassificationResult extends ClassificationResult {
+  usedKeywordFallback?: true;
   summaries?: Partial<Record<SummaryLocale, string>>;
   suggestedCategory?: {
     slug: string;
@@ -329,6 +331,15 @@ export function sanitizeSkillSummary(raw: string | null | undefined): string | n
   return sanitizeSummary(raw);
 }
 
+// Short JSON completions from the free router can exhaust the entire output
+// budget on reasoning. Leave explicitly selected models and the existing
+// classification retry untouched for providers with mandatory reasoning.
+function shortFreeOutputOptions(model: string, retry = false) {
+  return !retry && normalizeOpenRouterModelId(model) === OPENROUTER_FREE_ROUTER_MODEL
+    ? { reasoning: { enabled: false } }
+    : {};
+}
+
 /**
  * Read the raw model response for bilingual introduction repair. The prompt
  * requests JSON; parsing and validation happen before anything is persisted.
@@ -356,6 +367,7 @@ async function callOpenRouterText(
         },
       ],
       ...getOpenRouterProviderRouting(model),
+      ...shortFreeOutputOptions(model),
       temperature: 0.3,
       max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     }),
@@ -681,8 +693,9 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
 async function callOpenRouter(
   prompt: string,
   model: string,
-  apiKey: string
-): Promise<ClassificationResult> {
+  apiKey: string,
+  retry = false
+): Promise<ExtendedClassificationResult> {
   const response = await fetch(OPENROUTER_API_URL, {
     signal: AbortSignal.timeout(15000),
     method: 'POST',
@@ -701,6 +714,7 @@ async function callOpenRouter(
         },
       ],
       ...getOpenRouterJsonGenerationOptions(model, 'classification'),
+      ...shortFreeOutputOptions(model, retry),
       ...getOpenRouterProviderRouting(model),
       max_tokens: 500,
     }),
@@ -722,12 +736,10 @@ function parseClassificationResult(content: string): ExtendedClassificationResul
   } catch {
     throw new Error('OpenRouter returned invalid classification JSON');
   }
-  const categories = canonicalizeCategorySlugs(result.categories || []).slice(0, 3);
-
-  // Ensure at least one category
-  if (categories.length === 0) {
-    categories.push('productivity');
+  if (!Array.isArray(result.categories) || result.categories.some(value => typeof value !== 'string')) {
+    throw new Error('OpenRouter returned invalid classification categories');
   }
+  const categories = canonicalizeCategorySlugs(result.categories).slice(0, 3);
 
   // Parse suggested category if present
   let suggestedCategory: ExtendedClassificationResult['suggestedCategory'] | undefined;
@@ -768,10 +780,12 @@ function parseClassificationResult(content: string): ExtendedClassificationResul
     }
   }
 
+  if (!categories.length) throw new Error('OpenRouter returned no usable classification categories');
   return {
     categories,
-    confidence: Math.min(1, Math.max(0, result.confidence || 0.5)),
-    reasoning: result.reasoning,
+    confidence: typeof result.confidence === 'number' && Number.isFinite(result.confidence)
+      ? Math.min(1, Math.max(0, result.confidence)) : 0.5,
+    reasoning: typeof result.reasoning === 'string' ? result.reasoning : undefined,
     suggestedCategory,
     summaries: parseLocalizedSummaries(result.summaries),
   };
@@ -830,7 +844,7 @@ export async function classifyWithAI(
             : `[OpenRouter] Trying free classification model: ${attempt.model}`
         );
         await beforeRequest?.();
-        return await callOpenRouter(prompt, attempt.model, env.OPENROUTER_API_KEY);
+        return await callOpenRouter(prompt, attempt.model, env.OPENROUTER_API_KEY, attempt.retry);
       } catch (error) {
         if (error instanceof ModelInputUnavailable) throw error;
         console.error(
@@ -882,7 +896,7 @@ export async function classifyWithAI(
   } else {
     console.log('[Fallback] All AI providers failed, using keyword classification');
   }
-  return classifyByKeywords(skillMdContent, tags);
+  return { ...classifyByKeywords(skillMdContent, tags), usedKeywordFallback: true };
 }
 
 async function saveClassification(
@@ -995,7 +1009,7 @@ async function processMessage(
   if (generationSource && preloadedSkill?.sourceHash && preloadedSkill.sourceHash !== generationSource.sourceHash) {
     return null;
   }
-  const method = requestedMethod === 'ai' && !generationSource ? 'keyword' : requestedMethod;
+  let method = requestedMethod === 'ai' && !generationSource ? 'keyword' : requestedMethod;
   let result: ExtendedClassificationResult;
 
   if (method === 'ai' && generationSource) {
@@ -1004,6 +1018,7 @@ async function processMessage(
     try {
       result = await classifyWithAI(skillMdContent, env, tags, checkRevision);
       await checkRevision();
+      if (result.usedKeywordFallback) method = 'keyword';
     } catch (error) {
       if (!(error instanceof ModelInputUnavailable)) throw error;
       if (error.cause) throw error.cause;
@@ -1017,7 +1032,7 @@ async function processMessage(
   log.log(
     `Result for ${skillId}:`,
     result.categories,
-    `(confidence: ${result.confidence}, method: ${method}, reasoning: ${result.reasoning}${result.suggestedCategory ? `, suggested: ${result.suggestedCategory.slug}` : ''})`
+    `(confidence: ${result.confidence}, method: ${method})`
   );
 
   try {
