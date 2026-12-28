@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMigratedDb } from './helpers/migrated-db';
 
 const mocks = vi.hoisted(() => ({
   getAuthContext: vi.fn(),
@@ -61,6 +62,7 @@ interface PreparedStatement {
 }
 
 interface UploadDbOptions {
+  profile?: { name: string; username?: string };
   org?: {
     id: string;
     slug: string;
@@ -87,8 +89,8 @@ function createUploadDb(options: UploadDbOptions = {}) {
           sql,
           bindings,
           first: async <T>() => {
-            if (sql.includes('SELECT name FROM user')) {
-              return { name: 'Alice' } as T;
+            if (sql.includes('SELECT u.name') && sql.includes('FROM authors')) {
+              return (options.profile ?? { name: 'Alice' }) as T;
             }
             if (sql.includes('FROM organizations')) {
               return (options.org ?? null) as T | null;
@@ -106,6 +108,7 @@ function createUploadDb(options: UploadDbOptions = {}) {
               insertedSkills.push(bindings);
               return { meta: { changes: 1 } };
             }
+            if (sql.includes('INSERT INTO skill_search_state')) return { meta: { changes: 1 } };
             if (sql.includes('DELETE FROM skills')) {
               deletedSkillIds.push(bindings[0]);
               return { meta: { changes: 1 } };
@@ -149,6 +152,18 @@ function createUploadDb(options: UploadDbOptions = {}) {
   };
 }
 
+function createVerifiedOrganization() {
+  const { sqlite, db } = createMigratedDb();
+  sqlite.exec(`
+    INSERT INTO user(id, name, email, email_verified, created_at, updated_at) VALUES
+      ('owner','Ann','ann@example.org',1,1,1), ('user-1','Alice','alice@example.org',1,1,1);
+    INSERT INTO organizations(id,name,slug,display_name,owner_id,github_org_id,verified_at,updated_at)
+      VALUES ('org-1','acme','acme','Acme','owner',42,1,10);
+    INSERT INTO org_members(org_id,user_id,role) VALUES ('org-1','owner','owner'),('org-1','user-1','member');
+  `);
+  return { sqlite, db };
+}
+
 function orgPrincipal(orgId = 'org-1') {
   return {
     userId: null,
@@ -187,9 +202,10 @@ function uploadRequest(content: string, fields: Record<string, string> = {}) {
   });
 }
 
-function createR2(putImplementation: () => Promise<void> = async () => {}) {
+function createR2(putImplementation: () => Promise<void | null> = async () => {}) {
   return {
     put: vi.fn(putImplementation),
+    head: vi.fn(async () => null),
     delete: vi.fn(async () => {}),
   };
 }
@@ -209,6 +225,52 @@ afterEach(() => {
 });
 
 describe('private skill upload', () => {
+  it.each([
+    [{ name: '李 / 王', username: 'linked-user' }, /^linked-user\/skill-[a-f0-9]{16}$/],
+    [{ name: 'Alice Smith' }, /^user-[a-f0-9]{16}\/skill-[a-f0-9]{16}$/],
+    [{ name: 'Alice' }, /^Alice\/skill-[a-f0-9]{16}$/],
+  ] as const)('uses the same installable slug for preview and publishing with %j', async (profile, pattern) => {
+    mocks.getAuthContext.mockResolvedValue(userPrincipal());
+    const { db, insertedSkills } = createUploadDb({ profile });
+    const platform = { env: { DB: db, R2: createR2() } };
+    const content = '---\nname: 审核文档\n---\n# 审核文档\n\n核对文档是否齐全以及格式是否一致。';
+    const preview = await import('../src/routes/api/skills/upload/preview/+server');
+    const { POST } = await import('../src/routes/api/skills/upload/+server');
+    const response = await preview.POST({
+      locals: {}, platform,
+      request: new Request('https://skills.cat/api/skills/upload/preview', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content }),
+      }),
+    } as never);
+    const result = await response.json() as { preview: { slug: string } };
+    expect(result.preview.slug).toMatch(pattern);
+    expect(result).toMatchObject({ preview: { ownerType: 'user', name: '审核文档' }, canPublishPublic: false });
+
+    await expect(POST({
+      locals: {}, platform, request: uploadRequest(content, { expected_slug: 'previous/preview' }),
+    } as never)).rejects.toMatchObject({ status: 409 });
+    expect(insertedSkills).toHaveLength(0);
+    expect(platform.env.R2.put).not.toHaveBeenCalled();
+
+    const saved = await POST({
+      locals: {}, platform, request: uploadRequest(content, { expected_slug: result.preview.slug }),
+    } as never);
+    expect(await saved.json()).toMatchObject({ slug: result.preview.slug, name: '审核文档' });
+    expect(insertedSkills).toHaveLength(1);
+  });
+
+  it.each([null, { content: '# Preview', org: 7 }, { content: '# Preview', name: {} }])(
+    'rejects malformed preview fields before computing a slug (%j)', async payload => {
+      const { POST } = await import('../src/routes/api/skills/upload/preview/+server');
+      await expect(POST({
+        locals: {}, platform: { env: { DB: {} } },
+        request: new Request('https://skills.cat/api/skills/upload/preview', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+        }),
+      } as never)).rejects.toMatchObject({ status: 400 });
+    }
+  );
+
   it('returns 400 when metadata fields are uploaded as files', async () => {
     const form = new FormData();
     form.set('skill_md', '# Valid Skill\n\nValid private content.');
@@ -223,6 +285,40 @@ describe('private skill upload', () => {
         body: form,
       }),
     } as never)).rejects.toMatchObject({ status: 400 });
+  });
+
+  it.each(['removed', 'unverified', 'member', 'team token'])('checks the organization at insert time (%s)', async (change) => {
+    const { sqlite, db } = createVerifiedOrganization();
+    const r2 = createR2();
+    const { POST } = await import('../src/routes/api/skills/upload/+server');
+    try {
+      if (change !== 'team token') mocks.getAuthContext.mockResolvedValue(userPrincipal());
+      mocks.findSkillsByExactHashGroup.mockImplementationOnce(async () => {
+        if (change === 'removed') sqlite.exec("DELETE FROM org_members WHERE user_id='user-1'");
+        if (change === 'unverified') sqlite.exec("UPDATE organizations SET verified_at=NULL WHERE id='org-1'");
+        return [];
+      });
+      const result = POST({
+        locals: {},
+        platform: { env: { DB: db, R2: r2 } },
+        request: uploadRequest('# Team skill\n\nTest publishing.', {
+          org: 'acme', visibility: change === 'unverified' ? 'public' : 'private',
+        }),
+      } as never);
+      const skill = () => sqlite.prepare("SELECT org_id, owner_id FROM skills WHERE org_id='org-1' LIMIT 1").get();
+      if (change === 'removed' || change === 'unverified') {
+        await expect(result).rejects.toMatchObject({ status: 403 });
+        expect(skill()).toBeUndefined();
+        expect(sqlite.prepare("SELECT updated_at FROM organizations WHERE id='org-1'").get()).toMatchObject({ updated_at: 10 });
+        expect(r2.put).not.toHaveBeenCalled();
+        expect(mocks.storeSkillHashes).not.toHaveBeenCalled();
+        expect(mocks.queueSecurityAnalysis).not.toHaveBeenCalled();
+      } else {
+        expect((await result).ok).toBe(true);
+        expect(skill()).toMatchObject({ org_id: 'org-1', owner_id: change === 'member' ? 'user-1' : null });
+        expect(r2.put).toHaveBeenCalledOnce();
+      }
+    } finally { sqlite.close(); }
   });
 
   it('stores an org-token upload under the organization and persists normalized categories', async () => {
@@ -284,6 +380,10 @@ describe('private skill upload', () => {
       'skills/acme/bundle-skill/templates/prompt.txt',
     ]);
     expect(JSON.parse(String(insertedSkills[0][8]))).toMatchObject({
+      files: [
+        { path: 'SKILL.md', sha: expect.any(String), type: 'text' },
+        { path: 'templates/prompt.txt', sha: expect.any(String), type: 'text' },
+      ],
       fileTree: expect.arrayContaining([
         expect.objectContaining({ name: 'SKILL.md', type: 'file' }),
         expect.objectContaining({ name: 'templates', type: 'directory' }),
@@ -298,6 +398,25 @@ describe('private skill upload', () => {
         bundleManifestHash: expect.any(String),
       })
     );
+  });
+
+  it('rolls back only the newly stored objects on a path conflict', async () => {
+    const { db, deletedSkillIds } = createUploadDb({
+      org: { id: 'org-1', slug: 'acme', github_org_id: null, verified_at: null },
+    });
+    const r2 = createR2();
+    r2.put.mockResolvedValueOnce(undefined).mockResolvedValueOnce(null);
+    const form = new FormData();
+    form.set('skill_md', '# Bundle Skill\n\nPrivate bundle content.');
+    form.append('files', new File(['keep existing'], 'templates/prompt.txt', { type: 'text/plain' }));
+    const { POST } = await import('../src/routes/api/skills/upload/+server');
+    await expect(POST({
+      locals: {},
+      platform: { env: { DB: db, R2: r2 } },
+      request: new Request('https://skills.cat/api/skills/upload', { method: 'POST', body: form }),
+    } as never)).rejects.toMatchObject({ status: 409 });
+    expect(r2.delete).toHaveBeenCalledExactlyOnceWith('skills/acme/bundle-skill/SKILL.md');
+    expect(deletedSkillIds).toHaveLength(1);
   });
 
   it('rejects public personal uploads', async () => {
@@ -327,33 +446,28 @@ describe('private skill upload', () => {
     expect(insertedSkills).toHaveLength(0);
   });
 
-  it('allows public uploads for a verified GitHub organization', async () => {
-    const { db, insertedSkills } = createUploadDb({
-      org: { id: 'org-1', slug: 'acme', github_org_id: 123, verified_at: 1 },
-    });
+  it.each([
+    { content: '# Org Skill\n\nPublic content.', status: 'unknown', label: null },
+    { content: '---\nname: Private terms\nlicense: Proprietary\n---\n# Instructions\n\nA shared skill.', status: 'restricted', label: 'Proprietary' },
+  ])('persists the $status license on verified public organization uploads', async ({ content, status, label }) => {
+    const { db, sqlite } = createVerifiedOrganization();
     const { POST } = await import('../src/routes/api/skills/upload/+server');
-
-    const response = await POST({
-      locals: {},
-      platform: { env: { DB: db, R2: createR2() } },
-      request: uploadRequest('# Org Skill\n\nPublic content.', { visibility: 'public' }),
-    } as never);
-
-    expect(response.status).toBe(200);
-    expect(insertedSkills[0][4]).toBe('public');
-    expect(insertedSkills[0].slice(-4, -1)).toEqual(['unknown', null, 'SKILL.md']);
-    expect(mocks.invalidateCache).toHaveBeenCalled();
-  });
-
-  it('persists an explicit license independently of upload visibility', async () => {
-    const { db, insertedSkills } = createUploadDb({ org: { id: 'org-1', slug: 'acme', github_org_id: 123, verified_at: 1 } });
-    const { POST } = await import('../src/routes/api/skills/upload/+server');
-    const response = await POST({
-      locals: {}, platform: { env: { DB: db, R2: createR2() } },
-      request: uploadRequest('---\nname: Private terms\nlicense: Proprietary\n---\n# Instructions\n\nA shared skill.', { visibility: 'public' }),
-    } as never);
-    expect(response.status).toBe(200);
-    expect(insertedSkills[0].slice(-4, -1)).toEqual(['restricted', 'Proprietary', 'SKILL.md']);
+    try {
+      const response = await POST({
+        locals: {},
+        platform: { env: { DB: db, R2: createR2() } },
+        request: uploadRequest(content, { visibility: 'public' }),
+      } as never);
+      expect(response.status).toBe(200);
+      const skill = sqlite.prepare(`
+        SELECT visibility, license_status, license_label, license_source
+        FROM skills WHERE org_id = 'org-1' LIMIT 1
+      `).get();
+      expect(skill).toMatchObject({
+        visibility: 'public', license_status: status, license_label: label, license_source: 'SKILL.md',
+      });
+      expect(mocks.invalidateCache).toHaveBeenCalled();
+    } finally { sqlite.close(); }
   });
 
   it('rolls back the skill when hash metadata storage fails', async () => {
@@ -390,7 +504,8 @@ describe('private skill upload', () => {
     } as never)).rejects.toMatchObject({ status: 500 });
 
     expect(deletedSkillIds).toHaveLength(1);
-    expect(r2.delete).toHaveBeenCalled();
+    expect(r2.head).toHaveBeenCalled();
+    expect(r2.delete).not.toHaveBeenCalled();
   });
 });
 
@@ -416,9 +531,13 @@ describe('private skill upload preview', () => {
       preview: {
         name: 'CLI Override',
         slug: 'acme/cli-override',
+        ownerType: 'org',
         categories: ['dev-tools', 'ai-ml'],
       },
       suggestedVisibility: 'private',
+      slugTaken: false,
+      canPublishPublic: false,
+      canPublishPrivate: true,
     });
   });
 });

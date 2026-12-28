@@ -11,22 +11,13 @@ import {
 } from '$lib/server/skill/upload-bundle';
 import { normalizeExtractedSkillTitle, stripYamlInlineComment } from '$lib/server/skill/title';
 import {
+  generateUploadSlug,
   normalizeUploadedCategorySlugs,
+  resolveUploadOwner,
   resolveUploadedSkillName,
 } from '$lib/server/skill/upload-metadata';
 
 const MAX_PREVIEW_BODY_BYTES = (MAX_UPLOAD_BUNDLE_TOTAL_BYTES * 2) + (256 * 1024);
-
-/**
- * Generate a slug from username/org and skill name
- */
-function generateSlug(owner: string, name: string): string {
-  const safeName = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-  return `${owner}/${safeName}`;
-}
 
 interface SkillFrontmatter {
   name?: string;
@@ -211,8 +202,12 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     files?: unknown;
   };
 
+  if (!payload || typeof payload !== 'object'
+      || (payload.org != null && typeof payload.org !== 'string')
+      || (payload.name != null && typeof payload.name !== 'string')) {
+    throw error(400, 'Expected a preview object with text fields');
+  }
   const skillMdContent = payload.content;
-  let orgSlug = payload.org;
 
   if (!skillMdContent || typeof skillMdContent !== 'string') {
     throw error(400, 'content field is required');
@@ -224,67 +219,15 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     throw error(400, validation.error!);
   }
 
-  // Get username for slug
-  const user = auth.userId
-    ? await db.prepare(`
-        SELECT name FROM user WHERE id = ?
-      `)
-      .bind(auth.userId)
-      .first<{ name: string }>()
-    : null;
-
-  const username = user?.name || auth.userId?.slice(0, 8) || null;
-
-  // Determine owner context
-  let slugOwner = username;
-
-  // Check if org is connected to GitHub (to determine default visibility)
-  let orgConnectedToGithub = false;
-
-  if (auth.orgId || orgSlug) {
-    const org = auth.orgId
-      ? await db.prepare(`
-          SELECT id, slug, github_org_id, verified_at FROM organizations WHERE id = ?
-        `)
-        .bind(auth.orgId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>()
-      : await db.prepare(`
-          SELECT o.id, o.slug, o.github_org_id, o.verified_at FROM organizations o
-          INNER JOIN org_members om ON o.id = om.org_id
-          WHERE o.slug = ? COLLATE NOCASE AND om.user_id = ?
-        `)
-        .bind(orgSlug, auth.userId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>();
-
-    if (!org) {
-      throw error(403, 'You are not a member of this organization');
-    }
-
-    if (auth.orgId && orgSlug && org.slug.toLowerCase() !== orgSlug.toLowerCase()) {
-      throw error(403, 'Organization token does not match the requested organization');
-    }
-
-    slugOwner = org.slug;
-    orgSlug = org.slug;
-    orgConnectedToGithub = org.github_org_id !== null && org.verified_at !== null;
-  }
-
-  if (!slugOwner) {
-    throw error(400, 'Unable to determine skill owner');
-  }
-
-  // Determine suggested visibility
-  // - Org connected to GitHub: default public
-  // - Org not connected: default private
-  // - Personal: default private
-  const suggestedVisibility = orgSlug && orgConnectedToGithub ? 'public' : 'private';
+  const { slugOwner, orgSlug, orgVerifiedWithGithub } = await resolveUploadOwner(db, auth, payload.org);
+  const suggestedVisibility = orgVerifiedWithGithub ? 'public' : 'private';
 
   // Generate preview slug
   const skillName = resolveUploadedSkillName(payload.name, validation.name);
   if (!skillName) {
     throw error(400, 'Skill name must be 200 characters or less and contain a letter or number');
   }
-  const slug = generateSlug(slugOwner, skillName);
+  const slug = await generateUploadSlug(slugOwner, skillName);
 
   // Check for duplicate slug and existing public version
   const existingSkill = await db.prepare(`
@@ -294,8 +237,8 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     .first<{ id: string; visibility: string }>();
 
   const warnings: string[] = [];
-  let canPublishPrivate = true;
-  let canPublishPublic = true;
+  let canPublishPrivate = !existingSkill;
+  let canPublishPublic = orgVerifiedWithGithub;
 
   if (existingSkill) {
     warnings.push(`A skill with slug ${slug} already exists. Publishing will fail.`);
@@ -328,7 +271,9 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
       description: validation.description || null,
       categories: validation.categories || [],
       owner: slugOwner,
+      ownerType: orgSlug ? 'org' : 'user',
     },
+    slugTaken: Boolean(existingSkill),
     suggestedVisibility,
     canPublishPrivate,
     canPublishPublic,

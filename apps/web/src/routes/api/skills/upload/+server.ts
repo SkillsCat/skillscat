@@ -1,3 +1,4 @@
+import { markSearchDirty } from '$lib/server/ranking/search-precompute';
 import { assessUploadLicense } from '$lib/server/skill/license';
 import { json, error } from '@sveltejs/kit';
 import { assessSkillQuality } from '$lib/server/skill/quality';
@@ -7,6 +8,7 @@ import { invalidateCache } from '$lib/server/cache';
 import {
   getOrgPageSnapshotCacheKey,
   getSkillPageCacheInvalidationKeys,
+  getSkillFilesCacheKey,
   getSkillSourceCacheKey,
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
 } from '$lib/server/cache/keys';
@@ -24,7 +26,9 @@ import {
 } from '$lib/server/skill/upload-bundle';
 import { normalizeExtractedSkillTitle, stripYamlInlineComment } from '$lib/server/skill/title';
 import {
+  generateUploadSlug,
   normalizeUploadedCategorySlugs,
+  resolveUploadOwner,
   resolveUploadedSkillName,
 } from '$lib/server/skill/upload-metadata';
 import { buildSecurityContentFingerprint } from '$lib/server/security';
@@ -40,17 +44,6 @@ import {
 } from '$lib/server/seo/indexnow';
 import { buildTouchOrganizationStatement } from '$lib/server/org/mutations';
 import { invalidateOpenClawSkillCaches } from '$lib/server/openclaw/cache';
-
-/**
- * Generate a slug from username/org and skill name
- */
-function generateSlug(owner: string, name: string): string {
-  const safeName = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-  return `${owner}/${safeName}`;
-}
 
 interface SkillFrontmatter {
   name?: string;
@@ -191,7 +184,6 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
 
   // Get content from query params (base64 encoded)
   const contentBase64 = url.searchParams.get('content');
-  let orgSlug = url.searchParams.get('org');
   const nameOverride = url.searchParams.get('name');
 
   if (!contentBase64) {
@@ -217,63 +209,15 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
     throw error(400, validation.error!);
   }
 
-  // Get username for slug
-  const user = auth.userId
-    ? await db.prepare(`
-        SELECT name FROM user WHERE id = ?
-      `)
-      .bind(auth.userId)
-      .first<{ name: string }>()
-    : null;
-
-  const username = user?.name || auth.userId?.slice(0, 8) || 'user';
-
-  // Determine owner context
-  let slugOwner = username;
-
-  // Check if org is connected to GitHub (to determine default visibility)
-  let orgConnectedToGithub = false;
-
-  if (auth.orgId || orgSlug) {
-    const org = auth.orgId
-      ? await db.prepare(`
-          SELECT id, slug, github_org_id, verified_at FROM organizations WHERE id = ?
-        `)
-        .bind(auth.orgId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>()
-      : await db.prepare(`
-          SELECT o.id, o.slug, o.github_org_id, o.verified_at FROM organizations o
-          INNER JOIN org_members om ON o.id = om.org_id
-          WHERE o.slug = ? COLLATE NOCASE AND om.user_id = ?
-        `)
-        .bind(orgSlug, auth.userId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>();
-
-    if (!org) {
-      throw error(403, 'You are not a member of this organization');
-    }
-
-    if (auth.orgId && orgSlug && org.slug.toLowerCase() !== orgSlug.toLowerCase()) {
-      throw error(403, 'Organization token does not match the requested organization');
-    }
-
-    slugOwner = org.slug;
-    orgSlug = org.slug;
-    orgConnectedToGithub = org.github_org_id !== null && org.verified_at !== null;
-  }
-
-  // Determine suggested visibility
-  // - Org connected to GitHub: default public
-  // - Org not connected: default private
-  // - Personal: default private
-  const suggestedVisibility = orgSlug && orgConnectedToGithub ? 'public' : 'private';
+  const { slugOwner, orgSlug, orgVerifiedWithGithub } = await resolveUploadOwner(db, auth, url.searchParams.get('org'));
+  const suggestedVisibility = orgVerifiedWithGithub ? 'public' : 'private';
 
   // Generate preview slug
   const skillName = resolveUploadedSkillName(nameOverride, validation.name);
   if (!skillName) {
     throw error(400, 'Skill name must be 200 characters or less and contain a letter or number');
   }
-  const slug = generateSlug(slugOwner, skillName);
+  const slug = await generateUploadSlug(slugOwner, skillName);
 
   // Check for duplicate slug and existing public version
   const existingSkill = await db.prepare(`
@@ -283,7 +227,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
     .first<{ id: string; visibility: string }>();
 
   const warnings: string[] = [];
-  let canPublishPrivate = true;
+  let canPublishPrivate = !existingSkill;
 
   if (existingSkill) {
     warnings.push(`A skill with slug ${slug} already exists. Publishing will fail.`);
@@ -297,7 +241,7 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
   const [existingPublicByHash] = await findSkillsByExactHashGroup(
     db,
     hashes.fullHash,
-    hashes.bundleExactHash!,
+    hashes.bundleExactHash,
     {
       visibility: 'public',
       limit: 1,
@@ -317,9 +261,12 @@ export const GET: RequestHandler = async ({ locals, platform, request, url }) =>
       description: validation.description || null,
       categories: validation.categories || [],
       owner: slugOwner,
+      ownerType: orgSlug ? 'org' : 'user',
     },
+    slugTaken: Boolean(existingSkill),
     suggestedVisibility,
     canPublishPrivate,
+    canPublishPublic: orgVerifiedWithGithub && canPublishPrivate,
     warnings,
   });
 };
@@ -351,7 +298,8 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   const skillMdFile = formData.get('skill_md');
   const name = readOptionalFormText(formData, 'name');
   const description = readOptionalFormText(formData, 'description');
-  let orgSlug = readOptionalFormText(formData, 'org');
+  const requestedOrg = readOptionalFormText(formData, 'org');
+  const expectedSlug = readOptionalFormText(formData, 'expected_slug');
   const visibility = readOptionalFormText(formData, 'visibility') || 'private';
 
   // Validate visibility
@@ -376,55 +324,11 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     throw error(400, validation.error!);
   }
 
-  // Get username for slug
-  const user = auth.userId
-    ? await db.prepare(`
-        SELECT name FROM user WHERE id = ?
-      `)
-      .bind(auth.userId)
-      .first<{ name: string }>()
-    : null;
+  const { slugOwner, orgSlug, orgId, isPrivateOrg, orgVerifiedWithGithub } = await resolveUploadOwner(db, auth, requestedOrg);
 
-  const username = user?.name || auth.userId?.slice(0, 8) || null;
-
-  // Determine owner context (user or org)
-  let orgId: string | null = null;
-  let slugOwner = username;
-  let orgVerifiedWithGithub = false;
-
-  if (auth.orgId || orgSlug) {
-    const org = auth.orgId
-      ? await db.prepare(`
-          SELECT id, slug, github_org_id, verified_at FROM organizations WHERE id = ?
-        `)
-        .bind(auth.orgId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>()
-      : await db.prepare(`
-          SELECT o.id, o.slug, o.github_org_id, o.verified_at FROM organizations o
-          INNER JOIN org_members om ON o.id = om.org_id
-          WHERE o.slug = ? COLLATE NOCASE AND om.user_id = ?
-        `)
-        .bind(orgSlug, auth.userId)
-        .first<{ id: string; slug: string; github_org_id: number | null; verified_at: number | null }>();
-
-    if (!org) {
-      throw error(403, 'You are not a member of this organization');
-    }
-
-    if (auth.orgId && orgSlug && org.slug.toLowerCase() !== orgSlug.toLowerCase()) {
-      throw error(403, 'Organization token does not match the requested organization');
-    }
-
-    orgId = org.id;
-    slugOwner = org.slug;
-    orgSlug = org.slug;
-    orgVerifiedWithGithub = org.github_org_id !== null && org.verified_at !== null;
+  if (isPrivateOrg && visibility !== 'private') {
+    throw error(403, 'Skills in private organizations must remain private');
   }
-
-  if (!slugOwner) {
-    throw error(400, 'Unable to determine skill owner');
-  }
-
   if (visibility === 'public' && !orgVerifiedWithGithub) {
     throw error(403, 'Public uploads require a verified GitHub organization');
   }
@@ -435,7 +339,11 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   if (!skillName) {
     throw error(400, 'Skill name must be 200 characters or less and contain a letter or number');
   }
-  const slug = generateSlug(slugOwner, skillName);
+  const slug = await generateUploadSlug(slugOwner, skillName);
+
+  if (expectedSlug && slug !== expectedSlug) {
+    throw error(409, 'The owner or name has changed. Preview the skill again before publishing.');
+  }
 
   // Check for duplicate slug
   const existingSlug = await db.prepare(`
@@ -462,11 +370,11 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   if (r2Files.some((file) => !file.key)) {
     throw error(400, 'Invalid skill slug');
   }
-  const fileStructure = JSON.stringify(buildUploadBundleFileTree(bundleFiles));
+  const fileStructure = JSON.stringify({ ...buildUploadBundleFileTree(bundleFiles), files: bundleMetadata.manifestFiles });
   const [existingPublicByHash] = await findSkillsByExactHashGroup(
     db,
     hashes.fullHash,
-    hashes.bundleExactHash!,
+    hashes.bundleExactHash,
     {
       visibility: 'public',
       limit: 1,
@@ -484,13 +392,26 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   // Insert skill into database
   const now = Date.now();
   try {
+    // Membership and verification may change while hashing the bundle. Run the
+    // final check in the INSERT so a stale preview cannot authorize a write.
+    const organizationGuard = orgId ? `
+      FROM organizations o
+      WHERE o.id = ? AND o.slug = ?
+        AND (o.id = ? OR EXISTS (
+          SELECT 1 FROM org_members WHERE org_id = o.id AND user_id = ?
+        ))
+        AND (? = 'private' OR o.visibility = 'public')
+        AND (? <> 'public' OR (o.github_org_id IS NOT NULL AND o.verified_at IS NOT NULL))
+    ` : '';
     const insertSkillStatement = db.prepare(`
       INSERT INTO skills (
         id, name, slug, description, visibility, owner_id, org_id,
         source_type, readme, file_structure, content_hash, created_at, updated_at, indexed_at,
         quality_status, quality_reason, quality_version, quality_next_review_at,
         license_status, license_label, license_source, license_checked_at, license_next_check_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, 'upload', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL
+      ${organizationGuard}
     `)
       .bind(
         skillId,
@@ -510,13 +431,17 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
         quality.reason,
         quality.version,
         quality.status === 'pending' ? now + 86_400_000 : 0,
-        license.status, license.label, license.source, now
+        license.status, license.label, license.source, now,
+        ...(orgId ? [orgId, orgSlug, auth.orgId, auth.userId, visibility, visibility] : [])
       );
     if (orgId) {
-      await db.batch([
+      const [inserted] = await db.batch([
         insertSkillStatement,
-        buildTouchOrganizationStatement(db, orgId, now),
+        buildTouchOrganizationStatement(db, orgId, now, skillId),
       ]);
+      if (!inserted.meta.changes) {
+        throw error(403, 'Organization access or verification changed. Check your permissions before publishing again.');
+      }
     } else {
       await insertSkillStatement.run();
     }
@@ -537,6 +462,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
         ON CONFLICT(skill_id, category_slug) DO NOTHING
       `).bind(skillId, categorySlug)));
     }
+    if (visibility === 'public') await markSearchDirty(db, skillId, now);
   } catch (metadataError) {
     console.error(`Failed to store upload metadata for skill ${skillId}:`, metadataError);
     try {
@@ -552,6 +478,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
   try {
     const uploadedAt = new Date().toISOString();
     const writes = await Promise.allSettled(r2Files.map((file) => r2.put(file.key!, file.content, {
+      onlyIf: { etagDoesNotMatch: '*' },
       httpMetadata: {
         contentType: file.path.toLowerCase().endsWith('.md')
           ? 'text/markdown; charset=utf-8'
@@ -563,8 +490,21 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
         uploadedAt,
       },
     })));
-    if (writes.some((result) => result.status === 'rejected')) {
-      await Promise.allSettled(r2Files.map((file) => r2.delete(file.key!)));
+    if (writes.some((result) => result.status === 'rejected' || result.value === null)) {
+      // A failed precondition means the object belongs to another upload or
+      // an old repository snapshot. Never delete that object during rollback.
+      await Promise.allSettled(writes.map(async (result, index) => {
+        const key = r2Files[index].key!;
+        if (result.status === 'fulfilled') {
+          if (result.value !== null) await r2.delete(key);
+        } else if ((await r2.head(key))?.customMetadata?.skillId === skillId) {
+          // A transport error may arrive after R2 persisted the write.
+          await r2.delete(key);
+        }
+      }));
+      if (writes.some((result) => result.status === 'fulfilled' && result.value === null)) {
+        throw error(409, 'A stored file already uses this path. Choose a different skill name.');
+      }
       throw new Error('One or more bundle files could not be stored');
     }
   } catch (err) {
@@ -575,6 +515,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     } catch (rollbackErr) {
       console.error(`Rollback failed for uploaded skill ${skillId}:`, rollbackErr);
     }
+    if (err && typeof err === 'object' && 'status' in err && err.status === 409) throw err;
     throw error(500, 'Failed to store skill content');
   }
 
@@ -597,6 +538,7 @@ export const POST: RequestHandler = async ({ locals, platform, request }) => {
     try {
       await Promise.all([
         ...PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
+        getSkillFilesCacheKey(slug),
         getSkillSourceCacheKey(slug),
         ...(orgSlug ? [getOrgPageSnapshotCacheKey(orgSlug)] : []),
         ...getSkillPageCacheInvalidationKeys(slug),

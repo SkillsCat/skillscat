@@ -55,7 +55,7 @@ export async function resolveOpenClawOwnerContext(
       .prepare(`
         SELECT id, slug, github_org_id, verified_at
         FROM organizations
-        WHERE id = ?
+        WHERE id = ? AND visibility = 'public'
         LIMIT 1
       `)
       .bind(orgId)
@@ -86,7 +86,7 @@ export async function resolveOpenClawOwnerContext(
     .prepare(`
       SELECT o.id, o.slug, o.github_org_id, o.verified_at
       FROM organizations o
-      INNER JOIN org_members om ON o.id = om.org_id
+      INNER JOIN org_members om ON o.id = om.org_id AND o.visibility = 'public'
       WHERE o.slug = ? COLLATE NOCASE AND om.user_id = ?
       LIMIT 1
     `)

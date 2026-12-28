@@ -1,7 +1,8 @@
 export function buildTouchOrganizationStatement(
   db: D1Database,
   orgId: string,
-  now = Date.now()
+  now = Date.now(),
+  requiredSkillId?: string
 ): D1PreparedStatement {
   return db.prepare(`
     UPDATE organizations
@@ -10,7 +11,8 @@ export function buildTouchOrganizationStatement(
       ELSE ?
     END
     WHERE id = ?
-  `).bind(now, now, orgId);
+    ${requiredSkillId ? 'AND EXISTS (SELECT 1 FROM skills WHERE id = ? AND org_id = organizations.id)' : ''}
+  `).bind(now, now, orgId, ...(requiredSkillId ? [requiredSkillId] : []));
 }
 
 export async function touchOrganizationUpdatedAt(
