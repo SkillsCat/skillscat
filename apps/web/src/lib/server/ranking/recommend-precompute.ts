@@ -196,21 +196,23 @@ export async function markRecommendDirty(
 export function buildMarkRecommendDirtyStatement(
   db: D1Database,
   skillId: string,
-  now: number
+  now: number,
+  expected?: { sql: string; values: Array<string | number | null> }
 ): D1PreparedStatement {
   return db.prepare(`
     INSERT INTO skill_recommend_state (
       skill_id, dirty, next_update_at, precomputed_at, algo_version,
       fail_count, last_error_at, last_fallback_at, created_at, updated_at
     )
-    VALUES (?, 1, ?, NULL, NULL, 0, NULL, NULL, ?, ?)
+    SELECT ?, 1, ?, NULL, NULL, 0, NULL, NULL, ?, ?
+    ${expected ? `WHERE EXISTS (SELECT 1 FROM skills WHERE id = ? AND (${expected.sql}))` : ''}
     ON CONFLICT(skill_id) DO UPDATE SET
       dirty = 1,
       next_update_at = CASE WHEN skill_recommend_state.fail_count > 0 AND skill_recommend_state.next_update_at > excluded.next_update_at
         THEN skill_recommend_state.next_update_at ELSE excluded.next_update_at END,
       updated_at = excluded.updated_at
   `)
-    .bind(skillId, now, now, now);
+    .bind(skillId, now, now, now, ...(expected ? [skillId, ...expected.values] : []));
 }
 
 export async function upsertRecommendStateSuccess(

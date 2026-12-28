@@ -413,29 +413,28 @@ export interface PersistSkillClassificationOptions {
   skipPreviousCategoriesRead?: boolean;
   skipMarkRecommendDirty?: boolean;
   skipMarkSearchDirty?: boolean;
-  onLog?: (message: string) => void;
-  onError?: (message: string, error: unknown) => void;
+  sourceHash?: string;
+  requirePublic?: boolean;
 }
 
 export async function runStatementsBatchedOrSequential(
   db: D1Database,
   statements: D1PreparedStatement[]
-): Promise<void> {
-  if (statements.length === 0) return;
-  if (typeof db.batch === 'function') {
-    await db.batch(statements);
-    return;
-  }
-  for (const statement of statements) {
-    await statement.run();
-  }
+): Promise<D1Result[]> {
+  if (statements.length === 0) return [];
+  if (typeof db.batch === 'function') return db.batch(statements);
+  const results: D1Result[] = [];
+  for (const statement of statements) results.push(await statement.run());
+  return results;
 }
+
+const CURRENT_SOURCE = 'COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) = ?';
 
 // Compare both sets inside the same batch as the membership replacement.
 // Replaying a message contributes zero to the counters. A full snapshot can
 // cost hundreds of thousands of reads, so the hourly worker refreshes ranks.
 function requestCategoryRefresh(
-  db: D1Database, skillId: string, nextSlugs: string[], now: number
+  db: D1Database, skillId: string, nextSlugs: string[], now: number, sourceHash?: string
 ): D1PreparedStatement {
   return db.prepare(`
     WITH previous AS MATERIALIZED (
@@ -450,6 +449,7 @@ function requestCategoryRefresh(
     WHERE EXISTS (
       SELECT 1 FROM skills WHERE id = ? AND visibility = 'public'
         AND github_hidden_visibility IS NULL AND license_status NOT IN ('restricted', 'unavailable')
+        ${sourceHash ? `AND ${CURRENT_SOURCE}` : ''}
     )
     ON CONFLICT (category_slug) DO UPDATE SET
       public_skill_count = CASE WHEN license_reviewed = 1 THEN MAX(0, public_skill_count
@@ -462,7 +462,7 @@ function requestCategoryRefresh(
        OR (license_reviewed = 1 AND
           (excluded.category_slug IN (SELECT category_slug FROM assigned))
           <> (excluded.category_slug IN (SELECT category_slug FROM previous)))
-  `).bind(skillId, JSON.stringify(nextSlugs), now, skillId);
+  `).bind(skillId, JSON.stringify(nextSlugs), now, skillId, ...(sourceHash ? [sourceHash] : []));
 }
 
 export async function persistSkillClassification(
@@ -480,74 +480,53 @@ export async function persistSkillClassification(
       .bind(skillId)
       .all<{ category_slug: string }>()).results || []).map((row) => row.category_slug);
 
+  // A new upload or visibility change can land between model completion and
+  // this batch. Guard all writes, including the proposed category itself.
+  const expected = options.sourceHash ? {
+    sql: CURRENT_SOURCE + (options.requirePublic ? " AND visibility = 'public' AND github_hidden_visibility IS NULL" : ''),
+    values: [options.sourceHash],
+  } : undefined;
+  const current = expected ? `EXISTS (SELECT 1 FROM skills WHERE id = ? AND ${expected.sql})` : '';
+  const check = expected ? [skillId, ...expected.values] : [];
   const assignedCategorySlugs = new Set<string>();
-  let suggestedSlugToAssign: string | null = null;
-
+  const writeStatements: D1PreparedStatement[] = [];
   if (result.suggestedCategory) {
     const { slug, name, description } = result.suggestedCategory;
     const categoryId = `cat_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-
-    try {
-      const existing = await db.prepare('SELECT id FROM categories WHERE slug = ?')
-        .bind(slug)
-        .first<{ id: string }>();
-
-      if (!existing) {
-        await db.prepare(`
-          INSERT INTO categories (id, slug, name, description, type, suggested_by_skill_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'ai-suggested', ?, ?, ?)
-        `)
-          .bind(categoryId, slug, name, description, skillId, now, now)
-          .run();
-
-        options.onLog?.(`Created new AI-suggested category: ${slug} (${name})`);
-      }
-
-      suggestedSlugToAssign = slug;
-    } catch (error) {
-      options.onError?.(`Failed to save suggested category ${slug}:`, error);
-    }
+    writeStatements.push(db.prepare(`
+      INSERT INTO categories (id, slug, name, description, type, suggested_by_skill_id, created_at, updated_at)
+      SELECT ?, ?, ?, ?, 'ai-suggested', ?, ?, ? ${current ? `WHERE ${current}` : ''}
+      ON CONFLICT(slug) DO NOTHING
+    `).bind(categoryId, slug, name, description, skillId, now, now, ...check));
+    assignedCategorySlugs.add(slug);
   }
-
-  const writeStatements: D1PreparedStatement[] = [
-    db.prepare('DELETE FROM skill_categories WHERE skill_id = ?').bind(skillId),
-  ];
-
-  if (suggestedSlugToAssign) {
-    writeStatements.push(
-      db.prepare(`
-        INSERT OR IGNORE INTO skill_categories (skill_id, category_slug)
-        VALUES (?, ?)
-      `).bind(skillId, suggestedSlugToAssign)
-    );
-    assignedCategorySlugs.add(suggestedSlugToAssign);
-  }
-
-  for (let i = 0; i < result.categories.length; i++) {
-    const categorySlug = result.categories[i];
-    if (assignedCategorySlugs.has(categorySlug)) continue;
-    writeStatements.push(
-      db.prepare(`
-        INSERT OR IGNORE INTO skill_categories (skill_id, category_slug)
-        VALUES (?, ?)
-      `).bind(skillId, categorySlug)
-    );
-    assignedCategorySlugs.add(categorySlug);
-  }
+  for (const categorySlug of result.categories) assignedCategorySlugs.add(categorySlug);
 
   writeStatements.push(
-    db.prepare('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')
-      .bind(method, updatedAt, skillId)
+    requestCategoryRefresh(db, skillId, [...assignedCategorySlugs], now, options.sourceHash),
+    db.prepare(`DELETE FROM skill_categories WHERE skill_id = ?${current ? ` AND ${current}` : ''}`)
+      .bind(skillId, ...check)
   );
+  for (const slug of assignedCategorySlugs) {
+    writeStatements.push(db.prepare(`
+      INSERT OR IGNORE INTO skill_categories (skill_id, category_slug)
+      SELECT ?, ? ${current ? `WHERE ${current}` : ''}
+    `).bind(skillId, slug, ...check));
+  }
 
-  writeStatements.unshift(requestCategoryRefresh(db, skillId, [...assignedCategorySlugs], now));
+  const update = writeStatements.length;
+  writeStatements.push(
+    db.prepare(`UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?${expected ? ` AND ${expected.sql}` : ''}`)
+      .bind(method, updatedAt, skillId, ...(expected?.values ?? []))
+  );
   if (!options.skipMarkRecommendDirty) {
-    writeStatements.push(buildMarkRecommendDirtyStatement(db, skillId, now));
+    writeStatements.push(buildMarkRecommendDirtyStatement(db, skillId, now, expected));
   }
   if (!options.skipMarkSearchDirty) {
-    writeStatements.push(buildMarkSearchDocumentDirtyStatement(db, skillId, now));
+    writeStatements.push(buildMarkSearchDocumentDirtyStatement(db, skillId, now, expected));
   }
-  await runStatementsBatchedOrSequential(db, writeStatements);
+  const results = await runStatementsBatchedOrSequential(db, writeStatements);
+  if (expected && results?.[update]?.meta?.changes === 0) return [];
 
   const affectedCategorySlugs = new Set<string>([
     ...previousCategorySlugs,

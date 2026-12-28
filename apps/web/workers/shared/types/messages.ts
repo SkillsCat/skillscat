@@ -28,6 +28,8 @@ export interface ClassificationMessage {
   repoOwner: string;
   repoName: string;
   skillMdPath: string;
+  /** Pins any queued hints to the indexed SKILL.md revision. */
+  sourceHash?: string;
   frontmatterCategories?: string[];
 }
 

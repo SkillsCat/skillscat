@@ -1,3 +1,4 @@
+import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { readSkillObject } from '../src/lib/server/skill/r2-object';
 import { sanitizeSummary, parseLocalizedSummaries, SUMMARY_GENERATION_VERSION, type SummaryLocale } from '../src/lib/seo/summary';
 import { persistSkillLocalizations, recordLocalizationFailure } from '../src/lib/server/seo/localizations';
@@ -198,11 +199,28 @@ function needsClassificationSkillStoragePreload(message: ClassificationMessageWi
     return false;
   }
 
-  if (message.isReclassification) {
+  if (message.isReclassification || message.sourceHash) {
     return true;
   }
 
   return tryDirectCategoryMatch(message.frontmatterCategories) === null;
+}
+
+async function loadSingleStorageLocation(
+  db: D1Database,
+  skillId: string
+): Promise<ClassificationSkillStorageLocation | null> {
+  return db.prepare(`
+    SELECT slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
+      COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash
+    FROM skills WHERE id = ? LIMIT 1
+  `).bind(skillId).first<ClassificationSkillStorageLocation>();
+}
+
+// Old records may use a commit ID or indexed timestamp. Only content hashes
+// can also verify bytes when R2 and D1 updates arrive out of order.
+async function matchesSourceContent(content: string, sourceHash?: string): Promise<boolean> {
+  return !sourceHash || !/^[0-9a-f]{64}$/i.test(sourceHash) || await computeSha256Hex(content) === sourceHash.toLowerCase();
 }
 
 export async function loadSkillMdForClassification(
@@ -211,16 +229,7 @@ export async function loadSkillMdForClassification(
   skillMdPath: string,
   preloadedSkill: ClassificationSkillStorageLocation | null | undefined = undefined
 ): Promise<string | null> {
-  const skill = preloadedSkill !== undefined
-    ? preloadedSkill
-    : await env.DB.prepare(`
-      SELECT slug, source_type, repo_owner, repo_name, skill_path, readme, tier
-      FROM skills
-      WHERE id = ?
-      LIMIT 1
-    `)
-      .bind(skillId)
-      .first<ClassificationSkillStorageLocation>();
+  const skill = preloadedSkill === undefined ? await loadSingleStorageLocation(env.DB, skillId) : preloadedSkill;
 
   if (!skill) {
     return null;
@@ -491,7 +500,7 @@ export async function ensureSkillSummary(
     if (!summaries.en && !summaries['zh-CN'] && params.allowGeneration !== false) {
       const content = params.skillMdContent ?? (params.skillMdPath
         ? await loadSkillMdForClassification(env, params.skillId, params.skillMdPath, params.preloadedSkill) : null);
-      if (content) {
+      if (content && await matchesSourceContent(content, row.sourceHash)) {
         // The batch may have waited on R2 or previous generations. Verify the exact public revision before sending text.
         const beforeRequest = guardModelInput(() => env.DB.prepare(`SELECT 1 FROM skills
           WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
@@ -904,12 +913,14 @@ async function saveClassification(
   result: ExtendedClassificationResult,
   method: ClassificationMethod,
   env: ClassificationEnv,
-  knownSlug?: string | null
+  knownSlug?: string | null,
+  sourceHash?: string,
+  requirePublic = false
 ): Promise<string[]> {
   const affectedCategorySlugs = await persistSkillClassification(env.DB, skillId, result, method, {
-    onLog: (message) => log.log(message),
-    onError: (message, error) => log.error(message, error),
+    sourceHash, requirePublic,
   });
+  if (!affectedCategorySlugs.length) return [];
 
   try {
     await invalidateSkillCaches(skillId, env, knownSlug);
@@ -958,15 +969,12 @@ async function processMessage(
   preloadedSkill: ClassificationSkillStorageLocation | null | undefined = undefined
 ): Promise<{ method: ClassificationMethod; affectedCategorySlugs: string[] } | null> {
   const { skillId, skillSlug, skillMdPath, stars = 0, tags = [], frontmatterCategories, isReclassification } = message;
-  const knownSlug = skillSlug || preloadedSkill?.slug || null;
-
+  // A failed bulk preload must still obtain the revision before reading R2.
+  const storage = preloadedSkill === undefined && needsClassificationSkillStoragePreload(message)
+    ? await loadSingleStorageLocation(env.DB, skillId) : preloadedSkill;
+  if (storage === null || (message.sourceHash && message.sourceHash !== storage?.sourceHash)) return null;
+  const knownSlug = storage?.slug || skillSlug || null;
   log.log(`Processing skill: ${skillId}${isReclassification ? ' [RECLASSIFICATION]' : ''}`);
-  if (tags.length > 0) {
-    log.log(`Tags from frontmatter: ${tags.join(', ')}`);
-  }
-  if (frontmatterCategories && frontmatterCategories.length > 0) {
-    log.log(`Frontmatter categories: ${frontmatterCategories.join(', ')}`);
-  }
 
   // For reclassification, skip direct match and force AI classification
   if (!isReclassification) {
@@ -977,7 +985,8 @@ async function processMessage(
 
       // Save classification and return early
       try {
-        const affectedCategorySlugs = await saveClassification(skillId, directMatch, 'direct', env, knownSlug);
+        const affectedCategorySlugs = await saveClassification(skillId, directMatch, 'direct', env, knownSlug, storage?.sourceHash);
+        if (!affectedCategorySlugs.length) return null;
         log.log(`Successfully saved direct classification for skill: ${skillId}, categories: ${directMatch.categories.join(', ')}`);
         // Best-effort summary generation; never blocks the ack.
         // Direct classification requires no model call; the bounded repair cron handles introductions.
@@ -990,13 +999,12 @@ async function processMessage(
   }
 
   // Determine classification method based on hot-worthiness.
-  const resolvedTier = normalizeSkillTier(message.tier) ?? normalizeSkillTier(preloadedSkill?.tier);
+  const resolvedTier = normalizeSkillTier(message.tier) ?? normalizeSkillTier(storage?.tier);
   const requestedMethod = determineClassificationMethod(stars, resolvedTier);
   // Get SKILL.md content
-  log.log(`Fetching SKILL.md from R2: ${skillMdPath}`);
-  const skillMdContent = await loadSkillMdForClassification(env, skillId, skillMdPath, preloadedSkill);
+  const skillMdContent = await loadSkillMdForClassification(env, skillId, skillMdPath, storage);
   if (!skillMdContent) {
-    log.error(`SKILL.md not found in R2: ${skillMdPath}`);
+    log.error(`SKILL.md not found for ${skillId}`);
     return null;
   }
   log.log(`SKILL.md content length: ${skillMdContent.length} chars`);
@@ -1006,8 +1014,10 @@ async function processMessage(
     WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL LIMIT 1`)
     .bind(skillId).first<{ sourceHash: string }>();
   const generationSource = requestedMethod === 'ai' ? await readPublicSource() : null;
-  if (generationSource && preloadedSkill?.sourceHash && preloadedSkill.sourceHash !== generationSource.sourceHash) {
-    return null;
+  if (generationSource && storage?.sourceHash && storage.sourceHash !== generationSource.sourceHash) return null;
+  const sourceHash = generationSource?.sourceHash ?? storage?.sourceHash;
+  if (!await matchesSourceContent(skillMdContent, sourceHash)) {
+    throw new Error('Stored SKILL.md does not match the current revision');
   }
   let method = requestedMethod === 'ai' && !generationSource ? 'keyword' : requestedMethod;
   let result: ExtendedClassificationResult;
@@ -1036,10 +1046,13 @@ async function processMessage(
   );
 
   try {
-    const affectedCategorySlugs = await saveClassification(skillId, result, method, env, knownSlug);
+    const affectedCategorySlugs = await saveClassification(
+      skillId, result, method, env, knownSlug, sourceHash, Boolean(generationSource)
+    );
+    if (!affectedCategorySlugs.length) return null;
     log.log(`Successfully saved classification for skill: ${skillId}, categories: ${result.categories.join(', ')}`);
     // Best-effort summary generation reusing the already-loaded SKILL.md; never blocks the ack.
-    await ensureSkillSummary(env, { skillId, skillSlug: knownSlug, skillMdContent, summaries: result.summaries, sourceHash: generationSource?.sourceHash, allowGeneration: false });
+    await ensureSkillSummary(env, { skillId, skillSlug: knownSlug, skillMdContent, summaries: result.summaries, sourceHash, allowGeneration: false });
     return { method, affectedCategorySlugs };
   } catch (saveError) {
     log.error(`Failed to save classification for ${skillId}:`, saveError);

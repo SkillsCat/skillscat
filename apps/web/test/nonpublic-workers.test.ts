@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import classification, { ensureSkillSummary } from '../workers/classification';
 import security, { SECURITY_MISSING_SEED_CURSOR_KEY } from '../workers/security-analysis';
@@ -142,6 +143,107 @@ describe('non-public content stays local in background workers', () => {
       } finally { sqlite.close(); }
     }
   );
+
+  it('accepts matching indexed content and replays the same suggestion without duplicating it', async () => {
+    const { sqlite, env, batch, message } = setup('public');
+    const sourceHash = await computeSha256Hex('Notes for reviewing a project.');
+    sqlite.prepare("UPDATE skills SET content_hash = ? WHERE id = 'one'").run(sourceHash);
+    Object.assign(message.body, { sourceHash });
+    const request = vi.fn(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      categories: ['git'], confidence: 1,
+      suggestedCategory: { slug: 'new-suggestion', name: 'Suggestion', description: 'Automatically suggested category' },
+    }) } }] }));
+    vi.stubGlobal('fetch', request);
+    try {
+      await classification.queue(batch, env, {} as never);
+      await classification.queue(batch, env, {} as never);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(message.ack).toHaveBeenCalledTimes(2);
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBe('ai');
+      expect(sqlite.prepare('SELECT category_slug FROM skill_categories ORDER BY category_slug').all())
+        .toEqual([{ category_slug: 'git' }, { category_slug: 'new-suggestion' }]);
+      expect(sqlite.prepare("SELECT COUNT(*) AS n FROM categories WHERE slug='new-suggestion'").get()).toEqual({ n: 1 });
+      for (const table of ['skill_search_state', 'skill_recommend_state']) {
+        expect(sqlite.prepare('SELECT dirty FROM ' + table).all()).toEqual([{ dirty: 1 }]);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('pins the revision before the individual R2 read when the bulk query fails', async () => {
+    const { sqlite, db, get, env, batch, message, request } = setup('public');
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, 'prepare').mockImplementation(sql => {
+      if (/FROM skills\s+WHERE id IN/.test(sql)) throw new Error('Temporary batch read failure');
+      return prepare(sql);
+    });
+    const original = get.getMockImplementation()!;
+    get.mockImplementationOnce(async () => {
+      sqlite.exec("UPDATE skills SET content_hash='rev2' WHERE id='one'");
+      return original();
+    });
+    try {
+      await classification.queue(batch, env, {} as never);
+      expect(get).toHaveBeenCalledOnce();
+      expect(request).not.toHaveBeenCalled();
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBeNull();
+    } finally { sqlite.close(); }
+  });
+
+  it('drops superseded category and tag hints before reading the latest file', async () => {
+    const { sqlite, get, env, batch, message, request } = setup('public');
+    Object.assign(message.body, { sourceHash: 'older', tags: ['stale-tag'] });
+    try {
+      await classification.queue(batch, env, {} as never);
+      expect(get).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+      expect(message.ack).toHaveBeenCalledOnce();
+    } finally { sqlite.close(); }
+  });
+
+  it.each(['classification', 'summary'])('rejects an R2 file that does not match the indexed %s input', async stage => {
+    const { sqlite, get, env, batch, message, request } = setup('public');
+    sqlite.prepare("UPDATE skills SET content_hash=? WHERE id='one'").run('f'.repeat(64));
+    try {
+      if (stage === 'classification') {
+        await classification.queue(batch, env, {} as never);
+        expect(message.retry).toHaveBeenCalledOnce();
+      } else {
+        await ensureSkillSummary(env, { skillId: 'one', skillMdPath: 'team/one/SKILL.md' });
+      }
+      expect(get).toHaveBeenCalledOnce();
+      expect(request).not.toHaveBeenCalled();
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBeNull();
+    } finally { sqlite.close(); }
+  });
+
+  it.each(['private', 'updated'])('leaves the previous categories intact if the skill becomes %s at commit time', async change => {
+    const { sqlite, db, env, batch, message } = setup('public');
+    sqlite.exec("INSERT INTO skill_categories VALUES ('one','old');");
+    const request = vi.fn(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      categories: ['git'], confidence: 1,
+      suggestedCategory: { slug: 'new-suggestion', name: 'Suggestion', description: 'Automatically suggested category' },
+    }) } }] }));
+    vi.stubGlobal('fetch', request);
+    const commit = db.batch.bind(db);
+    vi.spyOn(db, 'batch').mockImplementationOnce(async statements => {
+      sqlite.exec(change === 'private'
+        ? "UPDATE skills SET visibility='private' WHERE id='one'"
+        : "UPDATE skills SET content_hash='rev2' WHERE id='one'");
+      return commit(statements);
+    });
+    try {
+      await classification.queue(batch, env, {} as never);
+      expect(request).toHaveBeenCalledOnce();
+      expect(message.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBeNull();
+      expect(sqlite.prepare("SELECT category_slug FROM skill_categories WHERE skill_id='one'").all()).toEqual([{ category_slug: 'old' }]);
+      expect(sqlite.prepare("SELECT 1 FROM categories WHERE slug='new-suggestion'").get()).toBeUndefined();
+      for (const table of ['category_public_stats', 'skill_search_state', 'skill_recommend_state']) {
+        expect(sqlite.prepare('SELECT COUNT(*) AS n FROM ' + table).get()).toEqual({ n: 0 });
+      }
+    } finally { sqlite.close(); }
+  });
 
   it('does not publish a stale classification after a revision change in flight', async () => {
     const { sqlite, env, batch, message } = setup('public');

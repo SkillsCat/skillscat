@@ -4133,6 +4133,7 @@ async function processMessage(
         deterministicClassification.result,
         deterministicClassification.method,
         {
+          sourceHash: fullHash,
           updatedAt: mergedPersistenceMetadata.lastCommitAt ?? Date.now(),
           skipPreviousCategoriesRead: isBrandNewSkillRow,
           skipMarkRecommendDirty: true,
@@ -4195,6 +4196,7 @@ async function processMessage(
         repoOwner: canonicalRepoOwner,
         repoName: canonicalRepoName,
         skillMdPath: r2Path,
+        sourceHash: fullHash,
         stars: repo.stargazers_count,
         ...(normalizedExistingTier ? { tier: normalizedExistingTier } : {}),
       };
@@ -4207,7 +4209,7 @@ async function processMessage(
         classificationMessage.tags = tags;
       }
 
-      log.log(`Sending to classification queue: ${skillId}`, JSON.stringify(classificationMessage));
+      log.log(`Sending to classification queue: ${skillId}`);
       try {
         await env.CLASSIFICATION_QUEUE.send(classificationMessage);
         log.log(`Successfully sent to classification queue: ${skillId}`);

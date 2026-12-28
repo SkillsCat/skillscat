@@ -517,7 +517,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -533,7 +533,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: (method: string) => ({
                 run: async () => {
@@ -661,7 +661,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -680,7 +680,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -775,7 +775,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -791,7 +791,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: (method: string) => ({
                 run: async () => {
@@ -889,7 +889,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -905,7 +905,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1009,7 +1009,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1025,7 +1025,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1085,7 +1085,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1104,7 +1104,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: (method: string) => ({
                 run: async () => {
@@ -1173,7 +1173,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
+          if (sql.startsWith('DELETE FROM skill_categories WHERE skill_id = ?') || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1189,7 +1189,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?') {
+          if (sql.startsWith('UPDATE skills SET classification_method = ?, updated_at = ? WHERE id = ?')) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
