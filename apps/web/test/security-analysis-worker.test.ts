@@ -14,7 +14,7 @@ import securityAnalysisWorker, {
   buildAssessmentPrompt,
   buildFindingsPayload,
   getTierModelCandidates,
-  loadDueSkillIds,
+  loadDueSecurityBatch,
   parseAiAssessment,
   queueSecurityReindexBackfill,
   SECURITY_MISSING_SEED_CURSOR_KEY,
@@ -287,7 +287,7 @@ describe('security analysis worker helpers', () => {
       },
     };
 
-    expect(await loadDueSkillIds(db as never, 5_000, 10)).toEqual(['skill-dirty', 'skill-missing']);
+    expect((await loadDueSecurityBatch(db as never, 5_000, 10)).ids).toEqual(['skill-dirty', 'skill-missing']);
     expect(sqls[0]).toContain('INNER JOIN skills s ON s.id = ss.skill_id');
     expect(sqls[0]).toContain("ss.content_fingerprint IS NOT NULL");
     expect(sqls[0]).toContain("COALESCE(s.file_structure, '') != ''");
@@ -312,7 +312,10 @@ describe('security analysis worker helpers', () => {
       `);
 
       // Limit 1 stops at s3 (rowid 3) without skipping s4 (rowid 4).
-      expect(await loadDueSkillIds(db, 10_000, 1, kv)).toEqual(['s3']);
+      const first = await loadDueSecurityBatch(db, 10_000, 1, kv);
+      expect(first.ids).toEqual(['s3']);
+      expect(values.has(SECURITY_MISSING_SEED_CURSOR_KEY)).toBe(false);
+      await first.finishScan?.();
       expect(JSON.parse(values.get(SECURITY_MISSING_SEED_CURSOR_KEY)!)).toEqual({ lastRowId: 3 });
 
       const missingQuery = queries.find((entry) => entry.sql.includes('WITH candidates AS MATERIALIZED'))!;
@@ -320,7 +323,10 @@ describe('security analysis worker helpers', () => {
       expect(JSON.stringify(plan)).toContain('SEARCH s USING INTEGER PRIMARY KEY (rowid>?)');
 
       // Next tick resumes after rowid 3, finds s4, and hits end-of-table (< 500 rows), entering 24h cooldown.
-      expect(await loadDueSkillIds(db, 15_000, 5, kv)).toEqual(['s4']);
+      const next = await loadDueSecurityBatch(db, 15_000, 5, kv);
+      expect(next.ids).toEqual(['s4']);
+      expect(JSON.parse(values.get(SECURITY_MISSING_SEED_CURSOR_KEY)!)).toEqual({ lastRowId: 3 });
+      await next.finishScan?.();
       expect(JSON.parse(values.get(SECURITY_MISSING_SEED_CURSOR_KEY)!)).toEqual({
         lastRowId: 0,
         completedAt: 15_000,
@@ -328,7 +334,7 @@ describe('security analysis worker helpers', () => {
 
       // Within 24h cooldown, missing-seed scan is skipped completely.
       const beforeCooldownQueries = queries.length;
-      expect(await loadDueSkillIds(db, 15_000 + 3_600_000, 5, kv)).toEqual([]);
+      expect((await loadDueSecurityBatch(db, 15_000 + 3_600_000, 5, kv)).ids).toEqual([]);
       expect(queries.length - beforeCooldownQueries).toBe(1);
     } finally {
       sqlite.close();
@@ -691,6 +697,31 @@ describe('security analysis worker helpers', () => {
       skillId: 'skill-1',
       errorMessage: 'Security analysis blocked until indexed content is available for skill skill-1',
     }]);
+  });
+
+  it('does not start another indexing backfill once the cron has used its remaining time', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    let now = 1_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const send = vi.fn(async () => { now += 100; });
+    const env = { DB: db, KV: kv, R2: {}, INDEXING_QUEUE: { send } } as never;
+    try {
+      sqlite.exec(`
+        INSERT INTO skills(id, name, slug, repo_owner, repo_name, updated_at) VALUES
+          ('first', 'One', 'org/one', 'org', 'one', 2),
+          ('next', 'Two', 'org/two', 'org', 'two', 1)
+      `);
+      expect(await queueSecurityReindexBackfill(env, 5, now)).toBe(0);
+      expect(queries).toHaveLength(0);
+      expect(await queueSecurityReindexBackfill(env, 5, now + 100)).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await queueSecurityReindexBackfill(env, 5, now + 100)).toBe(1);
+      expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ repoName: 'two' }));
+    } finally {
+      clock.mockRestore();
+      sqlite.close();
+    }
   });
 
   it('queues one indexing backfill per missing-source github skill snapshot', async () => {

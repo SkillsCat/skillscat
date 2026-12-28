@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import classification, { ensureSkillSummary } from '../workers/classification';
-import security from '../workers/security-analysis';
+import security, { SECURITY_MISSING_SEED_CURSOR_KEY } from '../workers/security-analysis';
 import virusTotal, { loadPendingSkills, tryClaimVirusTotalWork } from '../workers/virustotal';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function setup(visibility: 'private' | 'unlisted' | 'public', hideDuringRead = false) {
   const { sqlite, db } = createMigratedDb();
-  const { kv } = createMemoryKv();
+  const { kv, values } = createMemoryKv();
   const content = 'Notes for reviewing a project.';
   sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,visibility,content_hash,readme,file_structure,tier)
     VALUES('one','One','team/one','upload',?,'rev1',?,?,'hot')`)
@@ -28,10 +28,41 @@ function setup(visibility: 'private' | 'unlisted' | 'public', hideDuringRead = f
     DB: db, R2: { get }, KV: kv, OPENROUTER_API_KEY: 'fixture', TYPESAFE_API_KEY: 'fixture',
     AI_MODEL: 'openrouter/free', SECURITY_DECISION_MODEL: 'fixture', INDEXNOW_ENABLED: '0',
   };
-  return { sqlite, db, request, get, message, batch: { messages: [message] } as never, env: env as never };
+  return { sqlite, db, values, request, get, message, batch: { messages: [message] } as never, env: env as never };
 }
 
 describe('non-public content stays local in background workers', () => {
+  it('finishes a slow security scan and resumes missing items next tick without an early cooldown', async () => {
+    const { sqlite, env, values, get, request } = setup('private');
+    const cursor = SECURITY_MISSING_SEED_CURSOR_KEY;
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      sqlite.exec(`
+        INSERT INTO skills(id,name,slug,source_type,visibility,content_hash,readme,file_structure,tier)
+        SELECT 'two','Two','team/two',source_type,visibility,'rev2',readme,file_structure,tier
+        FROM skills WHERE id='one'
+      `);
+      const read = get.getMockImplementation()!;
+      get.mockImplementationOnce(async () => {
+        now += 10 * 60 * 1000;
+        return read();
+      });
+
+      await security.scheduled({} as never, env, {} as never);
+      const completed = sqlite.prepare(`SELECT skill_id FROM skill_security_state WHERE dirty=0 ORDER BY skill_id`);
+      expect(completed.all()).toEqual([{ skill_id: 'one' }]);
+      expect(values.has(cursor)).toBe(false);
+
+      now += 60 * 60 * 1000;
+      await security.scheduled({} as never, env, {} as never);
+      expect(completed.all()).toEqual([{ skill_id: 'one' }, { skill_id: 'two' }]);
+      expect(JSON.parse(values.get(cursor)!)).toEqual({ lastRowId: 0, completedAt: now });
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(request).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
   it.each(['private', 'unlisted', 'public'] as const)('keeps the heuristic scan when a %s item is non-public by the end of the read', async (visibility) => {
     const { sqlite, get, request, env, batch, message } = setup(visibility, visibility === 'public');
     try {

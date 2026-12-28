@@ -89,6 +89,10 @@ const MAX_STABILITY_ROUNDS = 3;
 const DEFAULT_HEURISTIC_THRESHOLD = 4.5;
 const DEFAULT_STABILITY_ROUNDS = 2;
 const VT_MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
+// A cron invocation has 15 minutes of wall time. Leave room for the
+// in-flight item to finish without starting another slow external review.
+const SCHEDULED_REVIEW_BUDGET_MS = 10 * 60 * 1000;
+const SCHEDULED_BACKFILL_BUDGET_MS = 14 * 60 * 1000;
 const DEFAULT_REINDEX_BACKFILL_LIMIT = 25;
 const SECURITY_REINDEX_BACKFILL_TTL_SECONDS = 6 * 60 * 60;
 export const SECURITY_MISSING_SEED_CURSOR_KEY = 'security-analysis:missing-seed-cursor:v1';
@@ -1845,12 +1849,17 @@ interface SecurityMissingSeedCursor {
   completedAt?: number;
 }
 
-export async function loadDueSkillIds(
+interface DueSecurityBatch {
+  ids: string[];
+  finishScan?: () => Promise<void>;
+}
+
+export async function loadDueSecurityBatch(
   db: D1Database,
   now: number,
   limit: number,
   kv?: KVNamespace
-): Promise<string[]> {
+): Promise<DueSecurityBatch> {
   const existing = await db.prepare(`
     SELECT skill_id AS id
     FROM skill_security_state ss
@@ -1869,7 +1878,7 @@ export async function loadDueSkillIds(
 
   const ids = new Set((existing.results || []).map((row) => row.id));
   if (ids.size >= limit) {
-    return Array.from(ids);
+    return { ids: Array.from(ids) };
   }
 
   let cursor: SecurityMissingSeedCursor = { lastRowId: 0 };
@@ -1894,7 +1903,7 @@ export async function loadDueSkillIds(
   }
 
   if (cursor.completedAt !== undefined && now - cursor.completedAt < SECURITY_MISSING_SEED_COOLDOWN_MS) {
-    return Array.from(ids);
+    return { ids: Array.from(ids) };
   }
 
   const missingWindow = await db.prepare(`
@@ -1939,16 +1948,18 @@ export async function loadDueSkillIds(
     }
   }
 
+  const batch: DueSecurityBatch = { ids: Array.from(ids) };
   if (canUseKv && kv) {
+    // Selection is not a claim. Until every item is accounted for, keep
+    // this window eligible. Already handled rows have durable D1 state.
     const nextCursor: SecurityMissingSeedCursor = !reachedCap && rows.length < SECURITY_MISSING_SEED_SCAN_LIMIT
       ? { lastRowId: 0, completedAt: now }
       : { lastRowId: lastScannedRowId };
-    await kv.put(SECURITY_MISSING_SEED_CURSOR_KEY, JSON.stringify(nextCursor), {
+    batch.finishScan = () => kv.put(SECURITY_MISSING_SEED_CURSOR_KEY, JSON.stringify(nextCursor), {
       expirationTtl: SECURITY_MISSING_SEED_CURSOR_TTL_SECONDS,
     });
   }
-
-  return Array.from(ids);
+  return batch;
 }
 
 export async function loadSecurityReindexBackfillCandidates(
@@ -2004,9 +2015,10 @@ async function markSecurityReindexBackfillQueued(
 
 export async function queueSecurityReindexBackfill(
   env: SecurityAnalysisEnv,
-  limit: number = DEFAULT_REINDEX_BACKFILL_LIMIT
+  limit: number = DEFAULT_REINDEX_BACKFILL_LIMIT,
+  deadline: number = Infinity
 ): Promise<number> {
-  if (!env.INDEXING_QUEUE) {
+  if (!env.INDEXING_QUEUE || Date.now() >= deadline) {
     return 0;
   }
 
@@ -2015,6 +2027,7 @@ export async function queueSecurityReindexBackfill(
   const submittedAt = new Date().toISOString();
 
   for (const candidate of candidates) {
+    if (Date.now() >= deadline) break;
     const dedupeKey = getSecurityReindexBackfillKey(candidate);
     if (await wasSecurityReindexBackfillQueued(env, dedupeKey)) {
       continue;
@@ -2108,15 +2121,16 @@ export default {
   ): Promise<void> {
     const runtimeEnv = withMemoizedGitHubRateLimitEnv(env);
     const now = Date.now();
-    const dueSkillIds = await loadDueSkillIds(
+    const batch = await loadDueSecurityBatch(
       runtimeEnv.DB,
       now,
       10,
       getSecurityAnalysisStateStore(runtimeEnv)
     );
-    const preloadedSkillStates = await preloadSecuritySkillStates(runtimeEnv.DB, dueSkillIds);
-
-    for (const skillId of dueSkillIds) {
+    const preloadedSkillStates = await preloadSecuritySkillStates(runtimeEnv.DB, batch.ids);
+    let handled = 0;
+    for (const skillId of batch.ids) {
+      if (Date.now() - now >= SCHEDULED_REVIEW_BUDGET_MS) break;
       try {
         await processSecurityMessage({
           type: 'analyze_security',
@@ -2136,9 +2150,17 @@ export default {
           now: Date.now(),
         });
       }
+      handled += 1;
+    }
+    if (handled === batch.ids.length) {
+      await batch.finishScan?.();
+    } else {
+      log.log(`Security analysis time budget reached: handled=${handled} deferred=${batch.ids.length - handled}`);
     }
 
-    const reindexQueued = await queueSecurityReindexBackfill(runtimeEnv);
+    const reindexQueued = await queueSecurityReindexBackfill(
+      runtimeEnv, DEFAULT_REINDEX_BACKFILL_LIMIT, now + SCHEDULED_BACKFILL_BUDGET_MS
+    );
     if (reindexQueued > 0) {
       log.log(`Queued ${reindexQueued} indexing backfill tasks for security recovery`);
     }
