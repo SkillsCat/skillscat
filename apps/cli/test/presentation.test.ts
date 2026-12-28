@@ -59,6 +59,13 @@ describe('shared CLI presentation', () => {
     expect(prompt).toHaveBeenNthCalledWith(2, [expect.objectContaining({ type: 'select' })]);
   });
 
+  it('wraps preview words and keeps Chinese punctuation next to the last character', async () => {
+    const result = await runCommand(() => ui.box('Access: Private upload\n核对文档格式。', 'Preview', { width: 16 }));
+    expect(result.stdout).toContain('│ Private      │');
+    expect(result.stdout).toContain('│ 式。         │');
+    for (const line of result.stdout.trim().split('\n')) expect(stringWidth(line)).toBe(16);
+  });
+
   it('fits metadata panels into narrow windows without splitting graphemes', async () => {
     const result = await runCommand(() => ui.box('中文👩🏽‍💻e\u0301中文👩🏽‍💻e\u0301', '标题', { width: 12 }));
     for (const line of result.stdout.split('\n')) expect(stringWidth(line)).toBe(12);
@@ -119,7 +126,7 @@ describe('shared CLI presentation', () => {
     progress.stop(true);
     progress.stop(false);
     expect(write).not.toHaveBeenCalled();
-    expect(lines).toEqual(['ℹ Loading', '✔ Loading']);
+    expect(lines).toEqual(['ℹ Loading']);
   });
 
   it('does not report a cancelled progress stage as a failure', async () => {

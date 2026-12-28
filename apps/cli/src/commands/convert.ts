@@ -3,7 +3,7 @@ import { cpSync, existsSync, readdirSync, realpathSync } from 'node:fs';
 import pc from 'picocolors';
 import { assertSafeInstallationDirectory, replaceSkillDirectory } from '../utils/storage/skill-files';
 import { copyInstallationAgent } from '../utils/storage/db';
-import { error, info, success, warn } from '../utils/core/ui';
+import { countLabel, error, info, success, warn } from '../utils/core/ui';
 import { assertNotAgentBase, FALLBACK_AGENT_ID, getAgentBasePath, getAgentById } from '../utils/agents/agents';
 
 interface ConvertOptions {
@@ -89,7 +89,7 @@ export async function convert(targetAgentId: string, options: ConvertOptions): P
     if (copyFailures > 0) {
       process.exit(1);
     }
-    warn(`All ${sourceSkills.length} skill(s) already exist in ${targetAgent.name}.`);
+    warn(`${countLabel(sourceSkills.length, 'skill')} already ${sourceSkills.length === 1 ? 'exists' : 'exist'} in ${targetAgent.name}.`);
     console.log(pc.dim('Use `--force` to overwrite the target copy.'));
     return;
   }
@@ -101,19 +101,19 @@ export async function convert(targetAgentId: string, options: ConvertOptions): P
   });
 
   console.log();
-  success(`Copied ${copied} skill(s) from ${sourceAgent.name} to ${targetAgent.name}.`);
+  success(`Copied ${countLabel(copied, 'skill')} from ${sourceAgent.name} to ${targetAgent.name}.`);
   console.log(pc.dim(`${sourceBase} → ${targetBase}`));
 
   if (skipped > 0) {
-    info(`Skipped ${skipped} existing skill(s). Use --force to overwrite them.`);
+    info(`Skipped ${countLabel(skipped, 'existing skill')}. Use --force to overwrite them.`);
   }
 
   if (trackedUpdates > 0) {
-    console.log(pc.dim(`Updated ${trackedUpdates} tracked installation(s) so future updates also target ${targetAgent.name}.`));
+    console.log(pc.dim(`Updated ${countLabel(trackedUpdates, 'tracked installation')} so future updates also target ${targetAgent.name}.`));
   }
 
   if (copyFailures > 0) {
-    warn(`${copyFailures} skill(s) could not be copied.`);
+    warn(`${countLabel(copyFailures, 'skill')} could not be copied.`);
     process.exit(1);
   }
 }

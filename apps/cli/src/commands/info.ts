@@ -16,7 +16,7 @@ export async function info(source: string): Promise<void> {
   }
 
   const sourceLabel = `${repoSource.owner}/${repoSource.repo}`;
-  const infoSpinner = spinner(`Fetching info for ${sourceLabel}`);
+  const infoSpinner = spinner(`Fetching info for ${sourceLabel}`, { transient: true });
 
   let skills;
   try {

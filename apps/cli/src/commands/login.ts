@@ -1,4 +1,3 @@
-import pc from 'picocolors';
 import { setToken, setTokens, isAuthenticated, getPrincipal, getValidToken, getRegistryAuthUrl, getClientInfo, generateRandomState, generateCodeVerifier, computeCodeChallenge, initAuthSession, exchangeCodeForTokens, validateAccessToken } from '../utils/auth/auth';
 import { openUrlInBrowser } from '../utils/core/browser';
 import { startCallbackServer } from '../utils/auth/callback-server';
@@ -73,7 +72,7 @@ export async function login(options: LoginOptions): Promise<void> {
     callbackServer.close();
     error('Failed to initialize authorization session.');
     if (err instanceof Error) {
-      console.log(pc.dim(`Error: ${err.message}`));
+      error(err.message);
     }
     process.exit(1);
   }

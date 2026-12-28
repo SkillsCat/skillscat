@@ -1,4 +1,5 @@
 import pc from 'picocolors';
+import { terminalText } from './ui';
 import { getConfigDir, getAuthPath, getSettingsPath, getInstalledDbPath, getRegistryUrl } from '../config/config';
 
 let verboseEnabled = false;
@@ -22,7 +23,7 @@ export function isVerbose(): boolean {
  */
 export function verboseLog(message: string, ...args: unknown[]): void {
   if (!verboseEnabled) return;
-  console.error(pc.dim(`[verbose] ${message}`), ...args);
+  console.error(pc.dim(`[verbose] ${terminalText(message)}`), ...args);
 }
 
 /**
@@ -30,12 +31,12 @@ export function verboseLog(message: string, ...args: unknown[]): void {
  */
 export function verboseRequest(method: string, url: string, headers?: Record<string, string>): void {
   if (!verboseEnabled) return;
-  console.error(pc.dim(`[verbose] ${pc.cyan(method)} ${url}`));
+  console.error(pc.dim(`[verbose] ${pc.cyan(method)} ${terminalText(url)}`));
   if (headers) {
     for (const [key, value] of Object.entries(headers)) {
       // Mask authorization header
       const displayValue = key.toLowerCase() === 'authorization' ? '***' : value;
-      console.error(pc.dim(`[verbose]   ${key}: ${displayValue}`));
+      console.error(pc.dim(`[verbose]   ${terminalText(key)}: ${terminalText(displayValue)}`));
     }
   }
 }
@@ -46,7 +47,7 @@ export function verboseRequest(method: string, url: string, headers?: Record<str
 export function verboseResponse(status: number, statusText: string, timing?: number): void {
   if (!verboseEnabled) return;
   const statusColor = status >= 400 ? pc.red : status >= 300 ? pc.yellow : pc.green;
-  let message = `[verbose] ${statusColor(`${status} ${statusText}`)}`;
+  let message = `[verbose] ${statusColor(`${status} ${terminalText(statusText)}`)}`;
   if (timing !== undefined) {
     message += pc.dim(` (${timing}ms)`);
   }

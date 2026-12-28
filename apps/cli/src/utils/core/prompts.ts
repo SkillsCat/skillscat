@@ -1,10 +1,11 @@
 import inquirer from 'inquirer';
-import { prompt, PromptCancelledError, terminalText } from './ui';
+import { fit, prompt, PromptCancelledError, terminalText, terminalWidth } from './ui';
 
 export interface Choice {
   name: string;
   value: string;
   checked?: boolean;
+  description?: string;
 }
 
 interface Selection {
@@ -31,7 +32,10 @@ async function select(options: Selection, multiple: boolean): Promise<string | s
     const answer = await inquirer.prompt<Record<string, string | string[]>>([{
       type: multiple ? 'checkbox' : 'select', name: options.name,
       message: terminalText(options.message),
-      choices: options.choices.map((choice) => ({ ...choice, name: terminalText(choice.name) })),
+      choices: options.choices.map((choice) => ({
+        ...choice, name: terminalText(choice.name),
+        ...(choice.description ? { description: fit(terminalText(choice.description), Math.min(120, 2 * terminalWidth() - 2)) } : {}),
+      })),
     }]);
     return answer[options.name];
   } catch (error) {
