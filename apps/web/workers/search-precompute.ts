@@ -725,12 +725,13 @@ const PRIORITY_WINDOWS = [
     first: 4, spacing: 8,
   },
   {
-    // The hourly trending update rotates this window, including skills that
-    // are in neither curated list. Keep it behind the public list windows.
+    // Unlike a stable public list, this window rotates at the next trending
+    // run. Interleave its missing documents with overdue work before the
+    // time cutoff. The same index walk still caps this source at 100 rows.
     index: 'skills_public_tier_due_idx',
     filter: "visibility = 'public' AND tier = 'hot'",
     order: 'next_update_at DESC',
-    first: 6, spacing: 12,
+    first: 6, spacing: 2,
   },
 ] as const;
 

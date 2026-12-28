@@ -130,6 +130,41 @@ describe('search indexing under backlog', () => {
     } finally { sqlite.close(); }
   });
 
+  it('builds a rotating hot window before it drops out of the next hourly selection', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    try {
+      // The hot window has no overlap with recent arrivals or the front
+      // of either backlog. The next trending run selects a different set.
+      sqlite.exec(`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+        INSERT INTO skills(id, name, slug, indexed_at, tier, next_update_at, quality_status, license_status)
+          SELECT 's'||i, 'Release '||i, 'acme/item-'||i, i,
+            CASE WHEN i BETWEEN 701 AND 750 THEN 'hot' ELSE 'cool' END,
+            i, CASE WHEN i BETWEEN 751 AND 810 THEN 'eligible' ELSE 'pending' END, 'permissive'
+          FROM n;
+        INSERT INTO skill_search_state(skill_id, dirty, next_update_at, precomputed_at, algo_version)
+          SELECT id, 1, rowid, CASE WHEN rowid <= 700 THEN 1 END,
+            CASE WHEN rowid <= 700 OR rowid BETWEEN 1001 AND 1200 THEN 'old' END
+          FROM skills;
+      `);
+      const result = await worker(db, 350);
+      expect(result).toMatchObject({ succeeded: 350, failed: 0, skipped: 0 });
+      const ready = sqlite.prepare(`
+        SELECT SUM(s.rowid BETWEEN 701 AND 750) AS hot, SUM(s.rowid <= 700) AS overdue,
+          SUM(s.rowid BETWEEN 751 AND 810) AS catalog,
+          SUM(s.rowid BETWEEN 1001 AND 1200) AS edits, SUM(s.rowid > 1250) AS recent
+        FROM skills s JOIN skill_search_state ss ON ss.skill_id = s.id
+        WHERE ss.dirty = 0 AND EXISTS (SELECT 1 FROM skill_search_terms WHERE skill_id = s.id)
+          AND EXISTS (SELECT 1 FROM skill_search_prefixes WHERE skill_id = s.id)
+      `).get();
+      expect(ready?.hot).toBe(50);
+      for (const group of ['overdue', 'catalog', 'edits', 'recent']) expect(ready?.[group]).toBeGreaterThan(0);
+      const selection = queries.find(q => q.sql.includes('WITH work AS'))!;
+      expectIndexedWindows(sqlite.prepare('EXPLAIN QUERY PLAN ' + selection.sql)
+        .all(...selection.params).map(r => r.detail).join('\n'));
+    } finally { sqlite.close(); }
+  });
+
   it('repairs due popular and ordinary documents even when fingerprints still match', async () => {
     const { db, sqlite, queries } = createMigratedDb();
     try {
