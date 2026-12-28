@@ -316,6 +316,27 @@
       "when": 1797958998226,
       "tag": "0044_catalog_blocklist_license_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1798400094802,
+      "tag": "0045_search_discovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "6",
+      "when": 1798406695782,
+      "tag": "0046_private_organizations",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1798407620902,
+      "tag": "0047_organization_invitations",
+      "breakpoints": true
     }
   ]
 }

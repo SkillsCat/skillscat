@@ -1,0 +1,1 @@
+ALTER TABLE `organizations` ADD `visibility` text DEFAULT 'public' NOT NULL;

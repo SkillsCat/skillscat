@@ -2,6 +2,7 @@ import { firstPublishedSql, seoFreshnessSql } from '../seo/freshness';
 import { sqliteTable, text, integer, real, primaryKey, index, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import { sql, relations } from 'drizzle-orm';
 import { buildRecentActivitySortSql, buildTopRatedSortScoreSql } from '../ranking';
+import { BLOCKED_SECURITY_SQL } from '../security/discovery';
 
 const TOP_RATED_SORT_SCORE_SQL = buildTopRatedSortScoreSql('stars', 'download_count_90d', 'trending_score');
 const TOP_RATED_RECENT_ACTIVITY_SQL = buildRecentActivitySortSql('last_commit_at', 'updated_at');
@@ -17,6 +18,7 @@ export const user = sqliteTable('user', {
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
 }, (table) => [
   index('user_name_idx').on(table.name),
+  index('user_verified_email_idx').on(sql.raw('LOWER(email)')).where(sql`${table.emailVerified} = 1`),
 ]);
 
 export const session = sqliteTable('session', {
@@ -87,6 +89,7 @@ export const organizations = sqliteTable('organizations', {
   displayName: text('display_name'),
   description: text('description'),
   avatarUrl: text('avatar_url'),
+  visibility: text('visibility', { enum: ['public', 'private'] }).notNull().default('public'),
   githubOrgId: integer('github_org_id'),
   verifiedAt: integer('verified_at', { mode: 'timestamp_ms' }),
   ownerId: text('owner_id').notNull(),
@@ -95,6 +98,7 @@ export const organizations = sqliteTable('organizations', {
 }, (table) => [
   index('organizations_verified_github_idx').on(table.githubOrgId).where(sql`${table.verifiedAt} IS NOT NULL`),
   index('organizations_slug_idx').on(table.slug),
+  index('organizations_slug_nocase_idx').on(sql.raw('slug COLLATE NOCASE')),
   index('organizations_owner_idx').on(table.ownerId),
   index('organizations_updated_idx').on(table.updatedAt)
 ]);
@@ -628,6 +632,8 @@ export const skillSearchState = sqliteTable('skill_search_state', {
 }, (table) => [
   primaryKey({ columns: [table.skillId] }),
   index('skill_search_state_dirty_due_idx').on(table.dirty, table.nextUpdateAt, table.skillId),
+  index('skill_search_state_pending_document_idx').on(table.nextUpdateAt, table.skillId)
+    .where(sql`${table.dirty} = 1 AND ${table.precomputedAt} IS NULL`),
   index('skill_search_state_due_idx').on(table.nextUpdateAt, table.skillId),
   index('skill_search_state_algo_dirty_idx').on(table.algoVersion, table.dirty),
   index('skill_search_state_score_idx').on(table.score),
@@ -709,6 +715,7 @@ export const skillSecurityState = sqliteTable('skill_security_state', {
 }, (table) => [
   primaryKey({ columns: [table.skillId] }),
   index('skill_security_state_dirty_due_idx').on(table.dirty, table.nextUpdateAt),
+  index('skill_security_state_blocked_idx').on(table.skillId).where(sql.raw(BLOCKED_SECURITY_SQL)),
   index('skill_security_state_status_due_idx').on(table.status, table.nextUpdateAt),
   index('skill_security_state_report_level_idx').on(table.reportRiskLevel, table.openSecurityReportCount),
   index('skill_security_state_premium_due_idx').on(table.premiumDueReason, table.premiumRequestedAt),
@@ -822,6 +829,7 @@ export const authors = sqliteTable('authors', {
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`)
 }, (table) => [
   index('authors_username_idx').on(table.username),
+  index('authors_linked_username_idx').on(sql.raw('username COLLATE NOCASE')).where(sql`${table.userId} IS NOT NULL`),
   index('authors_user_id_idx').on(table.userId),
   index('authors_sitemap_updated_partial_idx')
     .on(table.updatedAt)
@@ -841,7 +849,9 @@ export const skillPermissions = sqliteTable('skill_permissions', {
 }, (table) => [
   uniqueIndex('skill_permissions_unique_idx').on(table.skillId, table.granteeType, table.granteeId),
   index('skill_permissions_skill_idx').on(table.skillId),
-  index('skill_permissions_grantee_idx').on(table.granteeType, table.granteeId)
+  index('skill_permissions_grantee_idx').on(table.granteeType, table.granteeId),
+  index('skill_permissions_email_idx').on(sql.raw('LOWER(grantee_id)'), table.skillId)
+    .where(sql`${table.granteeType} = 'email'`)
 ]);
 
 // ========== API Tokens ==========
@@ -1012,6 +1022,10 @@ export const notifications = sqliteTable('notifications', {
 }, (table) => [
   index('notifications_user_idx').on(table.userId),
   index('notifications_user_read_idx').on(table.userId, table.read),
+  index('notifications_pending_org_idx').on(
+    sql.raw("CASE WHEN json_valid(metadata) THEN metadata ->> '$.orgId' END"),
+    table.createdAt, table.id
+  ).where(sql`${table.type} = 'org_invite' AND ${table.processed} = 0`),
 ]);
 
 // ========== Refresh Tokens ==========

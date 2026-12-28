@@ -1,0 +1,3 @@
+CREATE INDEX `authors_linked_username_idx` ON `authors` (username COLLATE NOCASE) WHERE "authors"."user_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX `notifications_pending_org_idx` ON `notifications` (CASE WHEN json_valid(metadata) THEN metadata ->> '$.orgId' END,`created_at`,`id`) WHERE "notifications"."type" = 'org_invite' AND "notifications"."processed" = 0;--> statement-breakpoint
+CREATE INDEX `organizations_slug_nocase_idx` ON `organizations` (slug COLLATE NOCASE);
