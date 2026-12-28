@@ -724,10 +724,22 @@ export async function processSearchPrecomputeBatch(
 
     // Interleave fresh documents and the oldest overdue work. Ranking only
     // inside the oldest N let weeks of periodic refreshes starve new skills.
-    // First builds and edits share a bounded recent window. Keep separate
-    // slots so a burst of reclassifications cannot take every recent slot.
+    // Edits can fill the entire pending window before first builds reach
+    // ranking. Also check a bounded slice of actual arrivals, independently
+    // of marker order. Both paths use the same due and revision checks.
     candidatesResult = await env.DB.prepare(`
       WITH work AS (
+        SELECT ss.skill_id, 4 * row_number() OVER (ORDER BY recent.indexed_at DESC, recent.id) - 3 AS slot
+        FROM (
+          SELECT s.id, s.indexed_at, s.github_hidden_visibility, s.license_status
+          FROM skills s INDEXED BY skills_public_non_archived_indexed_idx
+          WHERE s.visibility = 'public' AND s.tier != 'archived'
+          ORDER BY s.indexed_at DESC, s.id LIMIT ${Math.min(250, limit)}
+        ) recent
+        CROSS JOIN skill_search_state ss ON ss.skill_id = recent.id
+        WHERE recent.github_hidden_visibility IS NULL AND recent.license_status NOT IN ('restricted','unavailable')
+          AND ss.dirty = 1 AND ss.precomputed_at IS NULL AND ss.algo_version IS NULL AND ss.next_update_at <= ?
+        UNION ALL
         SELECT skill_id, CASE WHEN initial THEN 2 * seq - 1 ELSE 6 * seq - 3 END AS slot
         FROM (
           SELECT skill_id, algo_version IS NULL AS initial,
@@ -796,7 +808,7 @@ export async function processSearchPrecomputeBatch(
       FROM ranked_candidates rc
       ORDER BY rc.slot, rc.id
     `)
-      .bind(now, now, limit)
+      .bind(now, now, now, limit)
       .all<SearchPrecomputeCandidate>();
   } catch (err) {
     throw new Error('Search precompute query failed. Check pending D1 migrations.', { cause: err });

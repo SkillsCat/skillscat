@@ -83,6 +83,30 @@ describe('search indexing under backlog', () => {
     } finally { sqlite.close(); }
   });
 
+  it('finds new skills even after edits fill the entire pending document window', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    try {
+      sqlite.exec(`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1200)
+        INSERT INTO skills(id,name,slug,indexed_at)
+          SELECT 's'||i,'Exercise '||i,'owner/s'||i, CASE WHEN i BETWEEN 401 AND 403 THEN 5000+i ELSE i END FROM n;
+        INSERT INTO skill_search_state(skill_id, dirty, next_update_at, precomputed_at, algo_version)
+          SELECT id,1,rowid,CASE WHEN rowid<=400 THEN 1 END,CASE WHEN rowid NOT BETWEEN 401 AND 403 THEN 'edited' END FROM skills;
+        UPDATE skill_search_state SET fail_count=1, next_update_at=9999999999999 WHERE skill_id='s402';
+        UPDATE skills SET visibility='private' WHERE id='s403';
+      `);
+      expect((await worker(db, 10)).succeeded).toBe(10);
+      const built = sqlite.prepare('SELECT skill_id FROM skill_search_state WHERE dirty=0').all().map(r => r.skill_id);
+      expect(built).toEqual(expect.arrayContaining(['s401', 's1200', 's1']));
+      expect(built).not.toContain('s402');
+      expect(built).not.toContain('s403');
+      const q = queries.find(item => item.sql.includes('WITH work AS'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(r => r.detail).join('\n');
+      expect(plan).toContain('skills_public_non_archived_indexed_idx');
+      expect(plan).not.toMatch(/SCAN (?:skills|skill_search_state)\b(?! USING INDEX skills_public_non_archived_indexed_idx)/);
+    } finally { sqlite.close(); }
+  });
+
   it('retains unchanged postings while removing obsolete entries and revising weights', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
