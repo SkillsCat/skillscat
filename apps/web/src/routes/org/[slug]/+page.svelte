@@ -1,19 +1,23 @@
 <script lang="ts">
+  import { dialogTrigger } from '$lib/components/ui/Modal.svelte';
+  import { goto, invalidateAll } from '$app/navigation';
+  import { getAuthSession, resolveSessionUser, type SessionUserSnapshot } from '$lib/auth-session';
   import SEO from '$lib/components/common/SEO.svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
+  import Pagination from '$lib/components/ui/Pagination.svelte';
   import Tabs from '$lib/components/ui/Tabs.svelte';
-  import { toast } from '$lib/components/ui/toast-store';
   import ErrorState from '$lib/components/feedback/ErrorState.svelte';
   import { useI18n } from '$lib/i18n/runtime';
+  import { getOrgVisibilityCopy } from '$lib/i18n/org-visibility';
   import { getProfilesCopy } from '$lib/i18n/profiles';
   import { getUiCopy } from '$lib/i18n/ui';
   import { buildSkillPath } from '$lib/skill-path';
   import { cleanSkillCardDescription } from '$lib/text/skill-card-description';
   import { buildOgImageUrl } from '$lib/seo/og';
-import { SITE_URL } from '$lib/seo/constants';
-import { isSeoIndexableSkill } from '$lib/seo/indexability';
+  import { SITE_URL } from '$lib/seo/constants';
+  import { isSeoIndexableSkill } from '$lib/seo/indexability';
 
   interface Org {
     id: string;
@@ -22,6 +26,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     displayName: string;
     description: string;
     avatarUrl: string;
+    visibility: 'public' | 'private';
     verified: boolean;
     createdAt?: number;
     updatedAt?: number;
@@ -59,6 +64,9 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   interface Props {
     data: {
       slug: string;
+      page: number;
+      pageSize: number;
+      currentUser: SessionUserSnapshot | null;
       org: Org | null;
       members: Member[];
       skills: Skill[];
@@ -71,17 +79,21 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getProfilesCopy(i18n.locale()));
+  const privacy = $derived(getOrgVisibilityCopy(i18n.locale()));
   const ui = $derived(getUiCopy(i18n.locale()));
 
-  let loadedOrg = $state<Org | null | undefined>(undefined);
-  let loadedMembers = $state<Member[] | undefined>(undefined);
-  let loadedSkills = $state<Skill[] | undefined>(undefined);
-  let loadedError = $state<string | null | undefined>(undefined);
-  let loadedErrorKind = $state<OrgPageErrorKind | null | undefined>(undefined);
+  const session = getAuthSession();
+  const accountChanged = $derived(Boolean(data.org?.userRole) &&
+    (!data.currentUser || resolveSessionUser($session, data.currentUser)?.id !== data.currentUser.id));
+  $effect(() => {
+    if (accountChanged && !$session.isPending) void goto('/', { replaceState: true });
+  });
+  let leaveError = $state('');
   let loading = $state(false);
   let showLeaveConfirm = $state(false);
   let leaving = $state(false);
   let activeSlug = $state('');
+  let activePage = $state(1);
   let activeTab = $state<Tab>("skills");
 
   const MAX_SEO_TITLE_LENGTH = 68;
@@ -128,23 +140,20 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     return result;
   }
 
-  const org = $derived(loadedOrg === undefined ? data.org : loadedOrg);
-  const members = $derived(loadedMembers === undefined ? data.members : loadedMembers);
-  const skills = $derived(loadedSkills === undefined ? data.skills : loadedSkills);
-  const error = $derived(loadedError === undefined ? data.error : loadedError);
-  const errorKind = $derived(loadedErrorKind === undefined ? data.errorKind : loadedErrorKind);
+  const org = $derived(data.org);
+  const members = $derived(data.members);
+  const skills = $derived(data.skills);
+  const error = $derived(data.error);
+  const errorKind = $derived(data.errorKind);
   const isTemporaryFailure = $derived(errorKind === 'temporary_failure');
   const slug = $derived(data.slug);
-  const isAdmin = $derived(
+  const isOwner = $derived(
     org?.userRole === "owner",
   );
   const isMember = $derived(org?.userRole === 'member');
   const orgName = $derived(org?.displayName || slug);
-  const canonicalUrl = $derived(`${SITE_URL}/org/${encodeURIComponent(slug)}`);
-  function getMemberProfileHref(member: Member): string {
-    const handle = member.githubUsername?.trim() || member.name?.trim();
-    return handle ? `/u/${encodeURIComponent(handle)}` : '#';
-  }
+  const profilePath = $derived(`/org/${encodeURIComponent(slug)}`);
+  const canonicalUrl = $derived(`${SITE_URL}${profilePath}${data.page > 1 ? `?page=${data.page}` : ''}`);
   const publicSkillsForSeo = $derived(skills.filter((skill) => skill.visibility === 'public'));
   const orgPublicSkillCountForSeo = $derived(
     org?.seoPublicSkillCount
@@ -281,48 +290,18 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   );
 
   $effect(() => {
-    if (activeSlug === data.slug) return;
+    if (activeSlug === data.slug && activePage === data.page) return;
     activeSlug = data.slug;
-    loadedOrg = undefined;
-    loadedMembers = undefined;
-    loadedSkills = undefined;
-    loadedError = undefined;
-    loadedErrorKind = undefined;
-    loading = false;
+    activePage = data.page;
+    showLeaveConfirm = false;
+    leaveError = '';
+    activeTab = 'skills';
   });
 
   async function loadOrg() {
     loading = true;
-    loadedError = null;
-
     try {
-      const response = await fetch(`/api/orgs/${slug}/page`);
-      const next = (await response.json()) as {
-        org?: Org | null;
-        members?: Member[];
-        skills?: Skill[];
-        error?: string | null;
-        errorKind?: OrgPageErrorKind | null;
-      };
-
-      loadedOrg = next.org ?? null;
-      loadedMembers = next.members || [];
-      loadedSkills = next.skills || [];
-      loadedErrorKind = next.errorKind ?? null;
-      loadedError = next.error ?? null;
-
-      if (!response.ok) {
-        loadedOrg = null;
-        loadedMembers = [];
-        loadedSkills = [];
-        loadedErrorKind = response.status === 404 ? 'not_found' : (next.errorKind ?? 'temporary_failure');
-        loadedError = response.status === 404
-          ? copy.org.notFoundMessage
-          : copy.org.temporaryUnavailableMessage;
-      }
-    } catch {
-      loadedErrorKind = 'temporary_failure';
-      loadedError = copy.org.temporaryUnavailableMessage;
+      await invalidateAll();
     } finally {
       loading = false;
     }
@@ -332,28 +311,38 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     if (!org || leaving) return;
 
     leaving = true;
+    leaveError = '';
     try {
       const response = await fetch(`/api/orgs/${slug}/members`, {
+        signal: AbortSignal.timeout(20_000),
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
-      const result = await response.json() as { message?: string };
       if (!response.ok) {
-        toast(result.message || copy.org.leaveFailed, 'error');
+        leaveError = response.status === 401 ? privacy.signInAgain
+          : [403, 404].includes(response.status) ? privacy.noAccess : copy.org.leaveFailed;
         return;
       }
 
-      window.location.href = '/user/organizations';
+      await goto(i18n.href('/user/organizations'), { invalidateAll: true, replaceState: true });
     } catch {
-      toast(copy.org.leaveFailed, 'error');
+      leaveError = copy.org.leaveFailed;
     } finally {
       leaving = false;
     }
   }
 </script>
 
-{#if org}
+{#if org?.visibility === 'private'}
+  <SEO
+    title={privacy.privateOrganization}
+    description={privacy.privateHint}
+    noindex
+    robots="noindex, nofollow, noarchive"
+    structuredData={null}
+  />
+{:else if org}
   <SEO
     title={pageTitle}
     description={orgDescription}
@@ -377,6 +366,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   />
 {/if}
 
+{#if !accountChanged}
 <div class="org-page">
   {#if loading}
     <div class="loading-state">
@@ -395,13 +385,19 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
       secondaryActionClick={() => history.back()}
     />
   {:else if org}
+    {#if org.userRole}
+      <a class="org-back" href={i18n.href('/user/organizations')}>
+        <svg width="16" height="16" fill="none" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6" /></svg>
+        {privacy.myOrganizations}
+      </a>
+    {/if}
     <!-- Page Header -->
     <header class="org-header">
       <div class="header-left">
         <Avatar
           src={org.avatarUrl}
           alt={org.displayName || org.name}
-          fallback={org.slug}
+          fallback={org.displayName || org.name}
           size="lg"
           shadow
           loading="eager"
@@ -410,7 +406,9 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
         <div class="header-info">
           <div class="header-title-row">
             <h1>{org.displayName || org.name}</h1>
-            {#if org.verified}
+            {#if org.visibility === 'private'}
+              <span class="privacy-label">{privacy.privateOrganization}</span>
+            {:else if org.verified}
               <span class="verified-badge" title={copy.org.verifiedTitle}>
                 <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                   <path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -429,10 +427,9 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
           </div>
         </div>
       </div>
-      {#if isAdmin || isMember}
+      {#if isOwner}
         <div class="header-actions">
-          {#if isAdmin}
-            <Button variant="cute" size="sm" href="/org/{slug}/settings">
+            <Button variant="cute" size="sm" href={i18n.href(`${profilePath}/settings`)}>
               <svg
                 class="w-4 h-4"
                 fill="none"
@@ -453,11 +450,6 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
               </svg>
               {copy.org.settings}
             </Button>
-          {:else}
-            <Button variant="danger" size="sm" onclick={() => { showLeaveConfirm = true; }}>
-              {copy.org.leaveAction}
-            </Button>
-          {/if}
         </div>
       {/if}
     </header>
@@ -503,14 +495,14 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
             label: copy.org.skillsTab,
             icon: skillsTabIcon,
             active: activeTab === "skills",
-            count: skills.length,
+            count: org.skillCount,
             onclick: () => (activeTab = "skills"),
           },
           {
             label: copy.org.membersTab,
             icon: membersTabIcon,
             active: activeTab === "members",
-            count: members.length,
+            count: org.memberCount,
             onclick: () => (activeTab = "members"),
           },
         ]}
@@ -531,7 +523,8 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
                   <p>{displayDescription}</p>
                 {/if}
                 <div class="skill-meta">
-                  <span class="stars">
+                  {#if skill.visibility === 'public'}
+                    <span class="stars">
                     <svg
                       class="w-4 h-4"
                       fill="currentColor"
@@ -542,11 +535,23 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
                       />
                     </svg>
                     {skill.stars}
-                  </span>
+                    </span>
+                  {:else}
+                    <span class="skill-audience">{ui.visibility[skill.visibility]}</span>
+                  {/if}
                 </div>
               </a>
             {/each}
           </div>
+          {#if org.skillCount > data.pageSize}
+            <Pagination
+              currentPage={data.page}
+              totalPages={Math.ceil(org.skillCount / data.pageSize)}
+              totalItems={org.skillCount}
+              itemsPerPage={data.pageSize}
+              baseUrl={profilePath}
+            />
+          {/if}
         {:else}
           <div class="empty-state">
             <svg
@@ -564,20 +569,44 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
             </svg>
             <h3>{copy.org.emptySkillsTitle}</h3>
             <p>{copy.org.emptySkillsDescription}</p>
+            {#if isOwner}
+              <div class="starter-actions">
+                <Button variant="cute" href={i18n.href(`${profilePath}/settings/skills`)}>{privacy.publishFirst}</Button>
+                <Button variant="cute-secondary" href={i18n.href(`${profilePath}/settings/members`)}>{privacy.manageMembers}</Button>
+              </div>
+            {/if}
           </div>
         {/if}
       {:else}
         <!-- Members Tab -->
+        {#if isOwner || isMember}
+          <div class="membership-actions">
+            <p>{org.visibility === 'private' ? privacy.profileHint : privacy.publicChoice}</p>
+            {#if isOwner}
+              <Button variant="cute-secondary" href={i18n.href(`${profilePath}/settings/members`)}>
+                {privacy.manageMembers}
+              </Button>
+            {:else}
+              <Button variant="ghost" aria-haspopup="dialog"
+                onclick={dialogTrigger(() => { showLeaveConfirm = true; })}>
+                {copy.org.leaveAction}
+              </Button>
+            {/if}
+          </div>
+        {/if}
         {#if members.length > 0}
           <div class="members-grid">
             {#each members as member}
-              <a href={i18n.href(getMemberProfileHref(member))} class="member-card">
+              <svelte:element
+                this={member.githubUsername ? 'a' : 'div'}
+                href={member.githubUsername ? i18n.href(`/u/${encodeURIComponent(member.githubUsername)}`) : undefined}
+                class="member-card"
+              >
                 <Avatar
                   src={member.image}
                   alt={member.name}
                   fallback={member.name}
                   size="md"
-                  useGithubFallback
                 />
                 <div class="member-info">
                   <span class="member-name">{member.name}</span>
@@ -585,7 +614,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
                     {member.role === 'owner' ? ui.badges.owner : ui.badges.member}
                   </span>
                 </div>
-              </a>
+              </svelte:element>
             {/each}
           </div>
         {:else}
@@ -619,9 +648,11 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   confirmText={copy.org.leaveConfirm}
   danger={true}
   loading={leaving}
+  error={leaveError}
   onConfirm={leaveOrganization}
-  onCancel={() => { showLeaveConfirm = false; }}
+  onCancel={() => { leaveError = ''; showLeaveConfirm = false; }}
 />
+{/if}
 
 <style>
   .org-page {
@@ -629,6 +660,35 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     margin: 0 auto;
     padding: 2rem 1rem;
   }
+
+  .org-back, .membership-actions, .starter-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .org-back {
+    gap: 0.25rem;
+    width: fit-content;
+    min-height: 2.75rem;
+    margin: -0.75rem 0 0.5rem;
+    font-size: 0.875rem;
+    color: var(--primary-text);
+    font-weight: 600;
+  }
+
+  .membership-actions {
+    justify-content: space-between;
+    color: var(--muted-foreground);
+    font-size: 0.875rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .membership-actions :global(.btn-ghost) { color: var(--destructive-text); }
+  .starter-actions { justify-content: center; margin-top: 1.25rem; }
+  .org-page :global(.btn) { min-height: 2.75rem; max-width: 100%; white-space: normal; }
+  .org-page :global(.btn-content) { min-width: 0; overflow-wrap: anywhere; }
 
   /* Header */
   .org-header {
@@ -648,13 +708,25 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     min-width: 0;
   }
 
+  .privacy-label {
+    color: var(--primary-text);
+    background: var(--primary-subtle);
+    border-radius: var(--radius-full);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    padding: 0.25rem 0.625rem;
+  }
+
   .header-info {
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
   }
 
   .header-title-row {
     display: flex;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
     align-items: center;
     gap: 0.5rem;
     margin-bottom: 0.25rem;
@@ -681,6 +753,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
 
   .org-stats {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     font-size: 0.875rem;
@@ -692,6 +765,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   }
 
   .header-actions {
+    max-width: 45%;
     flex-shrink: 0;
   }
 
@@ -712,6 +786,8 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
   }
 
   .skill-card {
+    display: flex;
+    flex-direction: column;
     padding: 1.25rem;
     background: var(--card);
     border: 1px solid var(--border);
@@ -731,21 +807,32 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     font-size: 1rem;
     font-weight: 600;
     margin-bottom: 0.25rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .skill-card p {
     font-size: 0.875rem;
     color: var(--muted-foreground);
     margin-bottom: 0.75rem;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .skill-audience {
+    display: inline-block;
+    color: var(--primary-text);
+    background: var(--primary-subtle);
+    border-radius: var(--radius-full);
+    font-weight: 600;
+    padding: 0.125rem 0.5rem;
   }
 
   .skill-meta {
+    margin-top: auto;
     font-size: 0.8125rem;
     color: var(--muted-foreground);
   }
@@ -776,7 +863,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     transition: all 0.15s ease;
   }
 
-  .member-card:hover {
+  a.member-card:hover {
     border-color: var(--primary);
   }
 
@@ -790,9 +877,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     font-size: 0.9375rem;
     font-weight: 600;
     color: var(--foreground);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .member-role {
@@ -880,11 +965,23 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
       gap: 0.75rem;
     }
 
-    .header-left :global(.avatar) {
-      width: 3rem;
-      height: 3rem;
+    .header-left :global(.avatar-container) {
+      max-width: 3.25rem;
+      max-height: 3.25rem;
       flex-shrink: 0;
     }
+
+    .tabs-row :global(.tab) {
+      min-width: 0;
+      padding-inline: 0.5rem;
+      gap: 0.375rem;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+
+    .tabs-row :global(.tab svg) { flex-shrink: 0; }
+    .starter-actions { width: 100%; }
+    .starter-actions :global(a) { flex: 1 1 12rem; }
 
     .header-info {
       text-align: left;
@@ -913,6 +1010,7 @@ import { isSeoIndexableSkill } from '$lib/seo/indexability';
     }
 
     .header-actions {
+      max-width: none;
       align-self: stretch;
     }
 

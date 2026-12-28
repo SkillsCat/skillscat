@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { page } from "$app/stores";
+  import type { PageData } from './$types';
+  import { onMount, tick } from 'svelte';
+  import { invalidateAll, goto } from '$app/navigation';
+  import Modal, { dialogTrigger } from '$lib/components/ui/Modal.svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
@@ -11,44 +14,83 @@
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import { Delete02Icon } from '@hugeicons/core-free-icons';
 
-  interface Member {
-    userId: string;
-    name: string;
-    githubUsername?: string | null;
-    email: string;
-    image: string;
-    role: "owner" | "member";
-    joinedAt: number;
-  }
-
-  interface Org {
-    userRole: string | null;
-    ownerId: string;
-  }
-
-  interface Props {
-    data: {
-      org: Org;
-      currentUserId: string;
-      members: Member[];
-    };
-  }
-
-  let { data }: Props = $props();
+  type Member = PageData['members'][number];
+  type Invitation = PageData['pending']['items'][number];
+  let { data }: { data: PageData } = $props();
+  let ready = $state(false);
+  onMount(() => { ready = true; });
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getSettingsCopy(i18n.locale()));
   const ui = $derived(getUiCopy(i18n.locale()));
 
-  // Local state that syncs with server data but can be mutated
-  let members = $state<Member[]>([]);
-  let org = $state<Org | null>(null);
+  let members = $derived(data.members);
+  const org = $derived(data.settingsOrg);
+  const slug = $derived(org.slug);
+  const isOwner = $derived(data.orgRole === 'owner');
+  const currentUserId = $derived(data.currentUserId);
+  const pending = $derived(data.pending);
+  let revokeTarget = $state<Invitation | null>(null);
+  let revoking = $state(false);
+  let revokeError = $state('');
+  let actionError = $state('');
+  let inviteInput = $state<HTMLInputElement>();
+  let roster = $state<HTMLDivElement>();
+  let inviteHeading: HTMLHeadingElement;
 
-  // Sync server data to local state on initial load and navigation
-  $effect(() => {
-    members = data.members;
-    org = data.org;
-  });
+  function memberError(status: number, fallback: string) {
+    // A second owner may have removed access while this page was open.
+    if (status === 401 || status === 403) void invalidateAll().catch(() => {});
+    if (status === 401) return copy.organizations.signInAgain;
+    if (status === 403) return copy.organizations.noAccess;
+    return fallback;
+  }
+
+  function invitesHref(page: number) {
+    const query = page > 1 ? `?invitePage=${page}` : '';
+    return i18n.href(`/org/${slug}/settings/members${query}`);
+  }
+
+  async function refreshInvitations(reset = false) {
+    try {
+      if (pending.page > 1 && (reset || pending.items.length <= 1)) {
+        await goto(invitesHref(reset ? 1 : pending.page - 1), {
+          invalidateAll: true, noScroll: true, keepFocus: true,
+        });
+      } else {
+        await invalidateAll();
+      }
+    } catch {
+      toast(copy.skillManage.refreshFailed, 'error');
+    }
+  }
+
+  async function revokeInvitation() {
+    if (!revokeTarget || revoking) return;
+    revoking = true;
+    revokeError = '';
+    try {
+      const index = pending.items.findIndex(item => item.id === revokeTarget?.id);
+      const res = await fetch(`/api/orgs/${slug}/invitations/${encodeURIComponent(revokeTarget.id)}`, {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok && res.status !== 404) {
+        revokeError = memberError(res.status, copy.orgMembers.revokeFailed);
+        return;
+      }
+      revokeTarget = null;
+      toast(res.ok ? copy.orgMembers.revoked : copy.orgMembers.outdated, res.ok ? 'success' : 'error');
+      await refreshInvitations();
+      // Keep keyboard users near the invitation they were working on.
+      const buttons = document.querySelectorAll<HTMLButtonElement>('.pending-item button');
+      (buttons[index] ?? buttons[buttons.length - 1] ?? inviteHeading)?.focus();
+    } catch {
+      revokeError = copy.orgMembers.revokeFailed;
+    } finally {
+      revoking = false;
+    }
+  }
 
   // Invite dialog state
   let showInviteDialog = $state(false);
@@ -60,28 +102,6 @@
   let removing = $state(false);
   let roleTarget = $state<Member | null>(null);
   let changingRole = $state(false);
-
-  const slug = $derived($page.params.slug);
-  const isOwner = $derived(org?.userRole === "owner");
-  const canManageMembers = $derived(org?.userRole === "owner");
-  const currentUserId = $derived(data.currentUserId);
-  function getMemberProfileHref(member: Member): string {
-    const handle = member.githubUsername?.trim() || member.name?.trim();
-    return handle ? `/u/${encodeURIComponent(handle)}` : '#';
-  }
-
-  // Reload data after mutations
-  async function reloadMembers() {
-    try {
-      const res = await fetch(`/api/orgs/${slug}/members`);
-      if (res.ok) {
-        const data = (await res.json()) as { members?: Member[] };
-        members = data.members || [];
-      }
-    } catch {
-      // Silent fail on reload
-    }
-  }
 
   function formatDate(timestamp: number): string {
     return i18n.formatDate(timestamp, {
@@ -124,7 +144,8 @@
   }
 
   async function handleInvite() {
-    if (!inviteUsername.trim() || inviting) return;
+    const recipient = inviteUsername.trim();
+    if (!recipient || inviting) return;
 
     inviting = true;
     inviteError = null;
@@ -132,26 +153,37 @@
 
     try {
       const res = await fetch(`/api/orgs/${slug}/members`, {
+        signal: AbortSignal.timeout(20_000),
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          githubUsername: inviteUsername.trim(),
-          role: "member",
-        }),
+        body: JSON.stringify(recipient.startsWith('user:')
+          ? { memberId: recipient }
+          : { githubUsername: recipient }),
       });
 
-      const data = (await res.json()) as { message?: string };
-
       if (res.ok) {
-        inviteSuccess = data.message || copy.orgMembers.inviteSuccess;
+        inviteSuccess = `${copy.orgMembers.inviteSuccess} · ${recipient}`;
         inviteUsername = "";
+        // The invitation has committed. Do not lock a successful dialog
+        // while the pending list reloads, or report a refresh as a failed POST.
+        void refreshInvitations(true);
+      } else if (res.status === 409) {
+        const { code } = await res.json().catch(() => ({})) as { code?: string };
+        inviteError = code === 'already_member' ? copy.orgMembers.alreadyMember
+          : code === 'pending_invite' ? copy.orgMembers.alreadySent
+          : copy.orgMembers.conflict;
+        if (code) void refreshInvitations(true);
       } else {
-        inviteError = data.message || copy.orgMembers.inviteFailed;
+        inviteError = res.status === 404 ? copy.orgMembers.notFound
+          : res.status === 400 ? copy.orgMembers.invalid
+          : memberError(res.status, copy.orgMembers.inviteFailed);
       }
     } catch {
       inviteError = copy.orgMembers.inviteFailed;
     } finally {
       inviting = false;
+      await tick();
+      if (showInviteDialog) inviteInput?.focus();
     }
   }
 
@@ -159,32 +191,54 @@
     if (!removeTarget || removing) return;
 
     removing = true;
+    actionError = '';
     try {
       const res = await fetch(`/api/orgs/${slug}/members`, {
+        signal: AbortSignal.timeout(20_000),
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: removeTarget.userId }),
       });
-      const result = await res.json() as { message?: string };
       if (!res.ok) {
-        toast(result.message || copy.orgMembers.removeFailed, 'error');
+        actionError = memberError(res.status, copy.orgMembers.removeFailed);
         return;
       }
 
       members = members.filter((member) => member.userId !== removeTarget?.userId);
       removeTarget = null;
       toast(copy.orgMembers.removeSuccess, 'success');
+      await tick();
+      roster?.focus();
     } catch {
-      toast(copy.orgMembers.removeFailed, 'error');
+      actionError = copy.orgMembers.removeFailed;
     } finally {
       removing = false;
     }
   }
 
+  const duplicateNames = $derived.by(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const member of members) {
+      if (seen.has(member.name)) duplicates.add(member.name);
+      seen.add(member.name);
+    }
+    return duplicates;
+  });
+
+  function memberIdentity(member: Member) {
+    const name = member.name || member.githubUsername || member.userId;
+    // Confirm the exact account even if two members have the same display name.
+    if (duplicateNames.has(member.name)) {
+      return `${name} (${member.email || member.githubUsername || member.userId})`;
+    }
+    return name;
+  }
+
   const removeDescription = $derived(
     removeTarget
       ? i18n.t(copy.orgMembers.removeDescription, {
-          name: removeTarget.name || removeTarget.githubUsername || removeTarget.userId,
+          name: memberIdentity(removeTarget),
         })
       : ''
   );
@@ -194,7 +248,7 @@
   );
   const roleTargetName = $derived(
     roleTarget
-      ? roleTarget.name || roleTarget.githubUsername || roleTarget.userId
+      ? memberIdentity(roleTarget)
       : ''
   );
   const roleChangeTitle = $derived(
@@ -212,7 +266,7 @@
   );
 
   function canChangeRole(member: Member): boolean {
-    if (!isOwner || !org || member.userId === currentUserId) return false;
+    if (!isOwner || member.userId === currentUserId) return false;
     // The creator referenced by organizations.owner_id must stay an owner.
     if (member.userId === org.ownerId && member.role === 'owner') return false;
     return true;
@@ -222,15 +276,16 @@
     if (!roleTarget || changingRole) return;
 
     changingRole = true;
+    actionError = '';
     try {
       const res = await fetch(`/api/orgs/${slug}/members`, {
+        signal: AbortSignal.timeout(20_000),
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId: roleTarget.userId, role: roleTargetNewRole }),
       });
-      const result = await res.json() as { message?: string };
       if (!res.ok) {
-        toast(result.message || copy.orgMembers.roleUpdateFailed, 'error');
+        actionError = memberError(res.status, copy.orgMembers.roleUpdateFailed);
         return;
       }
 
@@ -240,8 +295,9 @@
       );
       roleTarget = null;
       toast(copy.orgMembers.roleUpdateSuccess, 'success');
+      if (pending.items.length) void refreshInvitations(true);
     } catch {
-      toast(copy.orgMembers.roleUpdateFailed, 'error');
+      actionError = copy.orgMembers.roleUpdateFailed;
     } finally {
       changingRole = false;
     }
@@ -251,11 +307,14 @@
 <div class="members-page">
   <div class="page-header">
     <div>
-      <h1>{copy.orgMembers.title}</h1>
+      <h1 bind:this={inviteHeading} tabindex="-1">{copy.orgMembers.title}</h1>
       <p class="description">{copy.orgMembers.description}</p>
+      {#if pending.items.length > 3}
+        <a class="skip-pending" href="#org-roster">{copy.orgMembers.showRoster} ({members.length})</a>
+      {/if}
     </div>
-    {#if canManageMembers}
-      <Button variant="cute" size="sm" onclick={openInviteDialog}>
+    {#if isOwner}
+      <Button variant="cute" size="sm" aria-haspopup="dialog" onclick={dialogTrigger(openInviteDialog)} disabled={!ready}>
         <svg
           class="w-4 h-4"
           fill="none"
@@ -273,6 +332,41 @@
       </Button>
     {/if}
   </div>
+
+  {#if pending.items.length || pending.page > 1}
+    <SettingsSection title={copy.orgMembers.pending}>
+      {#if pending.items.length === 0}
+        <p class="description">{copy.orgMembers.outdated}</p>
+      {/if}
+      <ul class="pending-list">
+        {#each pending.items as invitation (invitation.id)}
+          <li class="pending-item">
+            <div>
+              <strong>{invitation.recipient}</strong>
+              <p class="member-joined">{i18n.t(copy.orgMembers.invitedOn, { date: formatDate(invitation.sentAt) })}</p>
+            </div>
+            <Button
+              variant="ghost" size="sm" disabled={!ready}
+              aria-label={`${copy.orgMembers.revoke} ${invitation.recipient}`}
+              aria-haspopup="dialog" onclick={dialogTrigger(() => { revokeTarget = invitation; revokeError = ''; })}
+            >
+              {copy.orgMembers.revoke}
+            </Button>
+          </li>
+        {/each}
+      </ul>
+      {#if pending.more || pending.page > 1}
+        <nav class="invitation-pages" aria-label={copy.orgMembers.pending}>
+          {#if pending.page > 1}
+            <a href={invitesHref(pending.page - 1)}>{messages.pagination.previousPage}</a>
+          {/if}
+          {#if pending.more}
+            <a href={invitesHref(pending.page + 1)}>{messages.pagination.nextPage}</a>
+          {/if}
+        </nav>
+      {/if}
+    </SettingsSection>
+  {/if}
 
   <SettingsSection
     title={copy.orgMembers.sectionTitle}
@@ -297,7 +391,7 @@
         <p>{copy.orgMembers.emptyDescription}</p>
       </div>
     {:else}
-      <div class="members-list">
+      <div class="members-list" id="org-roster" tabindex="-1" bind:this={roster}>
         {#each members as member (member.userId)}
           <div class="member-card">
             <Avatar
@@ -305,37 +399,42 @@
               alt={member.name}
               fallback={member.name}
               size="md"
-              useGithubFallback
             />
             <div class="member-info">
               <div class="member-header">
-                <a href={i18n.href(getMemberProfileHref(member))} class="member-name">{member.name}</a>
+                {#if member.githubUsername}
+                  <a href={i18n.href(`/u/${encodeURIComponent(member.githubUsername)}`)} class="member-name">{member.name}</a>
+                {:else}
+                  <span class="member-name">{member.name}</span>
+                {/if}
+                {#if member.userId === currentUserId}<span class="self">{copy.orgMembers.you}</span>{/if}
                 <span class="role-badge {getRoleBadgeClass(member.role)}"
                   >{getRoleLabel(member.role)}</span
                 >
               </div>
-              <p class="member-email">{member.email}</p>
+              {#if member.email}<p class="member-email">{member.email}</p>{/if}
               <p class="member-joined">{i18n.t(copy.orgMembers.joinedOn, { date: formatDate(member.joinedAt) })}</p>
             </div>
-            {#if isOwner && member.userId !== currentUserId}
+            {#if canChangeRole(member)}
+              {@const roleLabel = member.role === 'owner' ? copy.orgMembers.makeMember : copy.orgMembers.makeOwner}
               <div class="member-actions">
-                {#if canChangeRole(member)}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onclick={() => { roleTarget = member; }}
-                    aria-label={i18n.t(member.role === 'owner' ? copy.orgMembers.demoteAction : copy.orgMembers.promoteAction, { name: member.name })}
-                    title={i18n.t(member.role === 'owner' ? copy.orgMembers.demoteAction : copy.orgMembers.promoteAction, { name: member.name })}
-                  >
-                    {member.role === 'owner' ? copy.orgMembers.makeMember : copy.orgMembers.makeOwner}
-                  </Button>
-                {/if}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!ready}
+                  aria-haspopup="dialog" onclick={dialogTrigger(() => { actionError = ''; roleTarget = member; })}
+                  aria-label={`${roleLabel} · ${memberIdentity(member)}`}
+                  title={i18n.t(member.role === 'owner' ? copy.orgMembers.demoteAction : copy.orgMembers.promoteAction, { name: member.name })}
+                >
+                  {roleLabel}
+                </Button>
                 {#if member.role !== "owner"}
                   <Button
                     variant="ghost"
                     size="sm"
-                    onclick={() => { removeTarget = member; }}
-                    aria-label={i18n.t(copy.orgMembers.removeAction, { name: member.name })}
+                    disabled={!ready}
+                    aria-haspopup="dialog" onclick={dialogTrigger(() => { actionError = ''; removeTarget = member; })}
+                    aria-label={i18n.t(copy.orgMembers.removeAction, { name: memberIdentity(member) })}
                     title={i18n.t(copy.orgMembers.removeAction, { name: member.name })}
                   >
                     <HugeiconsIcon icon={Delete02Icon} size={16} />
@@ -350,61 +449,55 @@
   </SettingsSection>
 </div>
 
-<!-- Invite Member Dialog -->
 {#if showInviteDialog}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="dialog-overlay" role="presentation" onclick={closeInviteDialog}>
-    <div
-      class="dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="invite-dialog-title"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-    >
+  <Modal titleId="invite-dialog-title" onClose={closeInviteDialog} busy={inviting}>
+    <form method="post" class="dialog" onsubmit={event => { event.preventDefault(); void handleInvite(); }}>
       <h2 id="invite-dialog-title">{copy.orgMembers.inviteDialogTitle}</h2>
-      <p class="dialog-description">
-        {copy.orgMembers.inviteDialogDescription}
-      </p>
-
+      <p class="invite-team">{org.displayName || org.name} · {org.visibility === 'private' ? copy.organizations.privateOrganization : copy.organizations.publicOrganization}</p>
+      <p id="invite-help" class="dialog-description">{copy.orgMembers.inviteDialogDescription}</p>
       <div class="form-group">
-        <label for="github-username">{copy.orgMembers.githubUsername}</label>
-        <div class="input-wrapper">
-          <span class="input-prefix">@</span>
+        <label for="invite-recipient">{copy.orgMembers.recipient}</label>
+        <div class="input-wrapper" class:invalid={!!inviteError}>
           <input
-            id="github-username"
-            type="text"
+            id="invite-recipient" required autocomplete="off" autocapitalize="none"
+            bind:this={inviteInput} placeholder="@alex / user:…"
+            aria-describedby={inviteError ? 'invite-help invite-error' : 'invite-help'}
+            aria-invalid={!!inviteError} maxlength="133" spellcheck="false"
             bind:value={inviteUsername}
-            placeholder={copy.orgMembers.githubUsernamePlaceholder}
+            oninput={() => { inviteError = null; inviteSuccess = null; }}
             class="invite-input"
-            disabled={inviting}
+            readonly={inviting}
           />
         </div>
       </div>
-
       {#if inviteError}
-        <p class="invite-error">{inviteError}</p>
+        <p id="invite-error" class="invite-error" role="alert">{inviteError}</p>
       {/if}
-
       {#if inviteSuccess}
-        <p class="invite-success">{inviteSuccess}</p>
+        <p class="invite-success" role="status">{inviteSuccess}</p>
       {/if}
-
       <div class="dialog-actions">
-        <Button variant="ghost" onclick={closeInviteDialog} disabled={inviting}>
-          {messages.common.cancel}
+        <Button type="button" variant="ghost" onclick={closeInviteDialog} disabled={inviting}>
+          {inviteSuccess ? messages.common.close : messages.common.cancel}
         </Button>
-        <Button
-          variant="cute"
-          onclick={handleInvite}
-          disabled={inviting || !inviteUsername.trim()}
-        >
+        <Button type="submit" variant="cute" disabled={inviting || !inviteUsername.trim()}>
           {inviting ? copy.orgMembers.sendingInvitation : copy.orgMembers.sendInvitation}
         </Button>
       </div>
-    </div>
-  </div>
+    </form>
+  </Modal>
 {/if}
+
+<ConfirmDialog
+  open={!!revokeTarget}
+  title={copy.orgMembers.revokeTitle}
+  description={i18n.t(copy.orgMembers.revokeDescription, { name: revokeTarget?.recipient ?? '' })}
+  confirmText={copy.orgMembers.revoke}
+  loading={revoking}
+  error={revokeError}
+  onConfirm={revokeInvitation}
+  onCancel={() => { revokeTarget = null; }}
+/>
 
 <ConfirmDialog
   open={!!removeTarget}
@@ -413,6 +506,7 @@
   confirmText={copy.orgMembers.removeConfirm}
   danger={true}
   loading={removing}
+  error={actionError}
   onConfirm={confirmRemoveMember}
   onCancel={() => { removeTarget = null; }}
 />
@@ -421,14 +515,17 @@
   open={!!roleTarget}
   title={roleChangeTitle}
   description={roleChangeDescription}
+  confirmText={roleTargetNewRole === 'owner' ? copy.orgMembers.makeOwner : copy.orgMembers.makeMember}
   danger={roleTargetNewRole === 'member'}
   loading={changingRole}
+  error={actionError}
   onConfirm={confirmChangeRole}
   onCancel={() => { roleTarget = null; }}
 />
 
 <style>
   .members-page {
+    container-type: inline-size;
     max-width: 800px;
   }
 
@@ -451,33 +548,53 @@
     font-size: 0.9375rem;
   }
 
-  /* States */
-  .loading-state,
-  .empty-state {
-    display: flex;
-    flex-direction: column;
+  .skip-pending, .invitation-pages a {
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
-    padding: 3rem 2rem;
+    min-height: 2.75rem;
+    font-weight: 600;
+    color: var(--primary-text);
+    font-size: 0.875rem;
+  }
+
+  #org-roster, .pending-item, h1 { scroll-margin-top: 6rem; }
+  .pending-list {
+    display: grid;
+    list-style: none;
+    gap: 0;
+    padding: 0;
+  }
+
+  .invitation-pages, .member-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .pending-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(45%);
+    gap: 0.75rem;
+    align-items: center;
+    padding-block: 0.5rem;
+    font-size: 0.9375rem;
+    overflow-wrap: anywhere;
+  }
+
+  .pending-item + .pending-item { border-top: 1px solid var(--border); }
+  .pending-item strong { font-weight: 600; }
+  .pending-item :global(button) { padding-inline: 0.625rem; }
+
+  .invitation-pages {
+    margin-block-start: 1rem;
+    font-weight: 600;
+    color: var(--primary-text);
+  }
+
+  .empty-state {
     text-align: center;
-    background: var(--background);
-    border-radius: var(--radius-md);
-  }
-
-  .loading-spinner {
-    width: 2rem;
-    height: 2rem;
-    border: 3px solid var(--border);
-    border-top-color: var(--primary);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-    margin-bottom: 0.75rem;
-  }
-
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
+    padding: 2rem 0.5rem;
   }
 
   .empty-icon {
@@ -508,7 +625,8 @@
   }
 
   .member-card {
-    display: flex;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
     gap: 1rem;
     padding: 1rem;
@@ -518,17 +636,18 @@
     transition: border-color 0.15s ease;
   }
 
-  .member-card:hover {
-    border-color: var(--primary);
-  }
+  .self { font-size: 0.8125rem; color: var(--muted-foreground); }
 
   .member-info {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
   }
 
   .member-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     margin-bottom: 0.25rem;
@@ -540,8 +659,8 @@
     text-decoration: none;
   }
 
-  .member-name:hover {
-    color: var(--primary);
+  a.member-name:hover {
+    color: var(--primary-text);
   }
 
   .role-badge {
@@ -555,7 +674,7 @@
 
   .role-owner {
     background: var(--primary-subtle);
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .role-member {
@@ -575,10 +694,18 @@
   }
 
   .member-actions {
-    flex-shrink: 0;
+    justify-content: flex-end;
+    max-width: 100%;
+    gap: 0.25rem;
   }
 
-  @media (max-width: 640px) {
+  .member-actions :global(button + button) {
+    min-width: 2.75rem;
+    padding-inline: 0.625rem;
+    color: var(--destructive-text);
+  }
+
+  @container (max-width: 38rem) {
     h1 {
       font-size: 1.375rem;
     }
@@ -588,51 +715,41 @@
       align-items: stretch;
     }
 
+    .page-header { margin-bottom: 1.25rem; }
+
     .member-card {
-      flex-direction: column;
-      text-align: center;
+      grid-template-columns: auto minmax(0, 1fr);
+      padding: 0.875rem;
+      gap: 0.5rem 0.75rem;
+      align-items: start;
     }
 
-    .member-header {
-      justify-content: center;
-    }
+    .member-card :global(.avatar-container) { max-width: 2.25rem; max-height: 2.25rem; }
 
+    .member-header { gap: 0.25rem 0.375rem; }
     .member-actions {
-      margin-top: 0.5rem;
+      grid-column: 1 / -1;
+      border-top: 1px solid var(--border);
+      padding-top: 0.375rem;
+      justify-content: space-between;
     }
+
+    .member-actions :global(button:first-child) { padding-inline: 0.375rem; }
   }
 
   /* Dialog */
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    padding: 1rem;
-  }
-
-  .dialog {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 400px;
-  }
-
   .dialog h2 {
     font-size: 1.25rem;
     font-weight: 600;
     margin-bottom: 0.5rem;
   }
 
+  .invite-team { font-size: 0.875rem; font-weight: 600; color: var(--primary-text); margin-bottom: 0.5rem; }
+
   .dialog-description {
     font-size: 0.875rem;
     color: var(--muted-foreground);
-    margin-bottom: 1.5rem;
+    margin-bottom: 1rem;
     text-align: left;
   }
 
@@ -649,142 +766,47 @@
 
   .input-wrapper {
     display: flex;
-    align-items: center;
-    border: 2px solid var(--border);
+    border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--background);
-    box-shadow: 0 3px 0 0 oklch(75% 0.02 85);
-    transition: all 0.15s ease;
   }
 
+  .input-wrapper.invalid { border-color: var(--destructive-text); }
   .input-wrapper:focus-within {
-    border-color: var(--primary);
-    box-shadow: 0 1px 0 0 var(--primary);
-    transform: translateY(2px);
-  }
-
-  :global(.dark) .input-wrapper {
-    box-shadow: 0 3px 0 0 oklch(25% 0.02 85);
-  }
-
-  .input-prefix {
-    padding-left: 0.75rem;
-    color: var(--muted-foreground);
-    font-weight: 500;
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
   }
 
   .invite-input {
     flex: 1;
     padding: 0.75rem;
-    padding-left: 0.25rem;
+    min-width: 0;
     border: none;
     background: transparent;
     color: var(--foreground);
-    font-size: 0.9375rem;
+    font-size: 1rem;
     outline: none;
   }
 
-  /* Select Component - Bits UI */
-  :global(.select-trigger) {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    padding: 0.75rem 1rem;
-    font-size: 0.9375rem;
-    color: var(--foreground);
-    background: var(--background);
-    border: 2px solid var(--border);
-    border-radius: var(--radius-md);
-    cursor: pointer;
-    box-shadow: 0 3px 0 0 oklch(75% 0.02 85);
-    transition: all 0.15s ease;
-  }
-
-  :global(.select-trigger:hover) {
-    border-color: var(--primary);
-  }
-
-  :global(.select-trigger[data-state="open"]) {
-    border-color: var(--primary);
-    box-shadow: 0 1px 0 0 var(--primary);
-    transform: translateY(2px);
-  }
-
-  :global(.select-trigger[data-disabled]) {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  :global(.dark .select-trigger) {
-    box-shadow: 0 3px 0 0 oklch(25% 0.02 85);
-  }
-
-  .select-value {
-    flex: 1;
-    text-align: left;
-  }
-
-  :global(.select-icon) {
-    color: var(--muted-foreground);
-    transition: transform 0.15s ease;
-    flex-shrink: 0;
-  }
-
-  :global(.select-trigger[data-state="open"] .select-icon) {
-    transform: rotate(180deg);
-  }
-
-  :global(.select-content) {
-    width: var(--bits-select-trigger-width);
-    background: var(--card);
-    border: 2px solid var(--border);
-    border-radius: var(--radius-md);
-    box-shadow: 0 4px 0 0 oklch(75% 0.02 85);
-    padding: 0.375rem;
-    z-index: 100;
-  }
-
-  :global(.dark .select-content) {
-    box-shadow: 0 4px 0 0 oklch(25% 0.02 85);
-  }
-
-  :global(.select-item) {
-    display: flex;
-    align-items: center;
-    padding: 0.625rem 0.75rem;
-    font-size: 0.9375rem;
-    color: var(--foreground);
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition: background 0.1s ease;
-  }
-
-  :global(.select-item:hover),
-  :global(.select-item[data-highlighted]) {
-    background: var(--muted);
-  }
-
-  :global(.select-item[data-state="checked"]) {
-    background: var(--primary-subtle);
-    color: var(--primary);
-    font-weight: 500;
-  }
+  .invite-input:focus-visible { outline: none; }
+  .invite-input::placeholder { color: var(--muted-foreground); opacity: 1; }
 
   .invite-error {
     font-size: 0.875rem;
-    color: #ef4444;
+    color: var(--destructive-text);
     margin-bottom: 1rem;
   }
 
   .invite-success {
     font-size: 0.875rem;
-    color: #22c55e;
+    color: var(--foreground);
+    font-weight: 600;
     margin-bottom: 1rem;
   }
 
   .dialog-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 0.75rem;
     margin-top: 1.5rem;

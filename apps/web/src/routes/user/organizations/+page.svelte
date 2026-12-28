@@ -1,5 +1,9 @@
 <script lang="ts">
   import type { PageData } from './$types';
+  import { onMount, tick } from 'svelte';
+  import { goto } from '$app/navigation';
+  import CopyButton from '$lib/components/ui/CopyButton.svelte';
+  import Modal, { dialogTrigger } from '$lib/components/ui/Modal.svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import ErrorState from '$lib/components/feedback/ErrorState.svelte';
@@ -14,6 +18,7 @@
     displayName: string;
     description?: string;
     avatarUrl?: string;
+    visibility: 'public' | 'private';
     verified: boolean;
     role: string;
   }
@@ -29,11 +34,24 @@
   const orgs = $derived(localOrganizations ?? serverOrganizations);
   let loading = $state(false);
   let error = $state<string | null>(null);
+  let ready = $state(false);
+  onMount(() => { ready = true; });
   let showCreateDialog = $state(false);
   let creating = $state(false);
   let createError = $state<string | null>(null);
   let newOrgName = $state('');
   let newOrgSlug = $state('');
+  let slugEdited = $state(false);
+  let visibility = $state<'public' | 'private' | ''>('');
+  let attempted = $state(false);
+  let checkedSlug = $state(false);
+  let addressConflict = $state(false);
+  let createKey = $state('');
+  const isPrivate = $derived(visibility === 'private');
+  const slugValid = $derived(/^[a-z0-9_-]{2,39}$/i.test(newOrgSlug));
+  const nameMissing = $derived(attempted && !newOrgName.trim());
+  const needsAudience = $derived(attempted && !visibility);
+  const slugError = $derived(visibility === 'public' && (addressConflict || ((checkedSlug || attempted) && !slugValid)));
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getSettingsCopy(i18n.locale()));
@@ -63,35 +81,72 @@
     }
   }
 
+  async function openCreateDialog() {
+    newOrgName = '';
+    newOrgSlug = '';
+    slugEdited = false;
+    visibility = '';
+    attempted = checkedSlug = addressConflict = false;
+    createError = null;
+    createKey = crypto.randomUUID();
+    showCreateDialog = true;
+    // Browsers can focus the scrollable region first on short viewports.
+    await tick();
+    document.getElementById('org-name')?.focus({ preventScroll: true });
+  }
+
   async function createOrg() {
-    if (!newOrgName.trim() || !newOrgSlug.trim()) return;
+    if (creating) return;
+    attempted = true;
+    if (nameMissing || needsAudience || slugError) {
+      await tick();
+      document.getElementById(nameMissing ? 'org-name' : needsAudience ? 'org-private' : 'org-slug')?.focus();
+      return;
+    }
 
     creating = true;
     createError = null;
     try {
       const res = await fetch('/api/orgs', {
+        signal: AbortSignal.timeout(20_000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: newOrgName,
-          slug: newOrgSlug,
+          name: newOrgName.trim(),
+          // An older server should reject the empty public slug rather
+          // than create a public profile for a private team.
+          slug: isPrivate ? '' : newOrgSlug.toLowerCase(),
+          visibility,
+          requestId: isPrivate ? createKey : undefined,
         }),
       });
 
       if (res.ok) {
+        // A failed navigation after creation should never offer another write.
         showCreateDialog = false;
-        newOrgName = '';
-        newOrgSlug = '';
-        createError = null;
+        try {
+          const result = await res.json() as { slug?: string };
+          if (result.slug) {
+            await goto(i18n.href(`/org/${encodeURIComponent(result.slug)}`), { invalidateAll: true });
+            return;
+          }
+        } catch { /* Fall back to the refreshed list. */ }
         await loadOrgs();
+      } else if (!isPrivate && res.status === 409) {
+        addressConflict = true;
       } else {
-        const data = await res.json() as { error?: string; message?: string };
-        createError = data.error || data.message || copy.organizations.createFailed;
+        createError = res.status === 401 ? copy.organizations.signInAgain
+          : !isPrivate && res.status === 403 ? copy.orgProfile.connectFailed
+          : copy.organizations.createFailed;
       }
     } catch {
       createError = copy.organizations.createFailed;
     } finally {
       creating = false;
+      if (addressConflict || createError) {
+        await tick();
+        document.getElementById(addressConflict ? 'org-slug' : 'create-error')?.focus();
+      }
     }
   }
 
@@ -105,7 +160,9 @@
   function handleNameChange(e: Event) {
     const target = e.target as HTMLInputElement;
     newOrgName = target.value;
-    newOrgSlug = generateSlug(target.value);
+    createError = null;
+    if (!slugEdited) addressConflict = false;
+    if (!slugEdited) newOrgSlug = generateSlug(target.value).slice(0, 39);
   }
 
   function getRoleLabel(role: string): string {
@@ -128,10 +185,21 @@
       <h1>{copy.organizations.title}</h1>
       <p class="description">{copy.organizations.description}</p>
     </div>
-    <Button variant="cute" onclick={() => showCreateDialog = true}>
+    <Button variant="cute" aria-haspopup="dialog" onclick={dialogTrigger(openCreateDialog)} disabled={!ready}>
       {copy.organizations.createOrganization}
     </Button>
   </div>
+
+  {#if data.currentUser}
+    <details class="member-id">
+      <summary>{copy.orgMembers.myId}</summary>
+      <p>{copy.orgMembers.idHelp}</p>
+      <div class="member-id-value">
+        <code>user:{data.currentUser.id}</code>
+        <CopyButton text={`user:${data.currentUser.id}`} size="sm" showLabel label={copy.orgMembers.copyId} />
+      </div>
+    </details>
+  {/if}
 
   {#if loading}
     <div class="loading-state">
@@ -156,14 +224,14 @@
       </div>
       <h3>{copy.organizations.emptyTitle}</h3>
       <p>{copy.organizations.emptyDescription}</p>
-      <Button variant="cute" onclick={() => showCreateDialog = true}>
+      <Button variant="cute" aria-haspopup="dialog" onclick={dialogTrigger(openCreateDialog)} disabled={!ready}>
         {copy.organizations.createOrganization}
       </Button>
     </div>
   {:else}
     <div class="orgs-list">
       {#each orgs as org (org.id)}
-        <a href="/org/{org.slug}" class="org-card">
+        <a href={i18n.href(`/org/${org.slug}`)} class="org-card">
           <Avatar
             src={org.avatarUrl}
             alt={org.displayName || org.name}
@@ -183,7 +251,12 @@
               {/if}
             </div>
             <p class="org-slug">@{org.slug}</p>
-            <span class="org-role">{getRoleLabel(org.role)}</span>
+            <div class="org-badges">
+              <span class="org-role">{getRoleLabel(org.role)}</span>
+              <span class="org-role" class:private-org={org.visibility === 'private'}>
+                {org.visibility === 'private' ? copy.organizations.privateOrganization : copy.organizations.publicOrganization}
+              </span>
+            </div>
           </div>
           <svg class="chevron" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
@@ -196,51 +269,74 @@
 
 <!-- Create Organization Dialog -->
 {#if showCreateDialog}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="dialog-overlay" role="presentation" onclick={() => { showCreateDialog = false; createError = null; }}>
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="create-org-title" tabindex="-1" onclick={(e) => e.stopPropagation()}>
-      <h2 id="create-org-title">{copy.organizations.dialogTitle}</h2>
-      <form onsubmit={(e) => { e.preventDefault(); createOrg(); }}>
-        {#if createError}
-          <div class="form-error">
-            {createError}
-          </div>
-        {/if}
+  <Modal titleId="create-org-title" onClose={() => showCreateDialog = false} busy={creating}>
+    <form class="create-form" method="post" novalidate onsubmit={event => { event.preventDefault(); void createOrg(); }}>
+      <div class="create-fields">
+        <h2 id="create-org-title">{copy.organizations.dialogTitle}</h2>
         <div class="form-group">
           <label for="org-name">{copy.organizations.organizationName}</label>
           <input
-            id="org-name"
-            type="text"
-            value={newOrgName}
-            oninput={handleNameChange}
-            placeholder={copy.organizations.organizationNamePlaceholder}
-            disabled={creating}
+            id="org-name" type="text" required maxlength="100" autocomplete="organization"
+            value={newOrgName} oninput={handleNameChange}
+            aria-invalid={nameMissing} aria-describedby={nameMissing ? 'org-name-error' : undefined}
+            placeholder={copy.organizations.organizationNamePlaceholder} disabled={creating}
           />
+          {#if nameMissing}
+            <p class="field-error" id="org-name-error">{copy.organizations.nameMissing}</p>
+          {/if}
         </div>
-        <div class="form-group">
-          <label for="org-slug">{copy.organizations.urlSlug}</label>
-          <div class="slug-input">
-            <span class="slug-prefix">skills.cat/org/</span>
-            <input
-              id="org-slug"
-              type="text"
-              bind:value={newOrgSlug}
-              placeholder={copy.organizations.urlSlugPlaceholder}
-              disabled={creating}
-            />
+        <fieldset class="audience" disabled={creating} aria-describedby="audience-help">
+          <legend>{copy.organizations.visibility}</legend>
+          <p id="audience-help">{copy.organizations.visibilityFixed}</p>
+          <div class="choices">
+            {#each ['private', 'public'] as type}
+              <label class:selected={visibility === type}>
+                <input id="org-{type}" type="radio" name="visibility" required value={type} bind:group={visibility}
+                  aria-describedby={needsAudience ? 'audience-error' : undefined}
+                  onchange={() => { createError = null; addressConflict = false; }} />
+                <span>
+                  <strong>{type === 'private' ? copy.organizations.privateOrganization : copy.organizations.publicOrganization}</strong>
+                  <small>{type === 'private' ? copy.organizations.privateChoice : copy.organizations.publicChoice}</small>
+                </span>
+              </label>
+            {/each}
           </div>
-        </div>
-        <div class="dialog-actions">
-          <Button variant="ghost" onclick={() => { showCreateDialog = false; createError = null; }} disabled={creating}>
-            {messages.common.cancel}
-          </Button>
-          <Button variant="cute" type="submit" disabled={creating || !newOrgName.trim() || !newOrgSlug.trim()}>
-            {creating ? messages.common.creating : messages.common.create}
-          </Button>
-        </div>
-      </form>
-    </div>
-  </div>
+          {#if needsAudience}
+            <p class="field-error" role="alert" id="audience-error">{copy.organizations.chooseVisibility}</p>
+          {/if}
+        </fieldset>
+        {#if visibility === 'public'}
+          <div class="form-group">
+            <label for="org-slug">{copy.organizations.urlSlug}</label>
+            <div class="slug-input" class:invalid={slugError}>
+              <span class="slug-prefix">skills.cat/org/</span>
+              <input
+                id="org-slug" type="text" required minlength="2" maxlength="39"
+                autocapitalize="none" spellcheck="false" autocomplete="off"
+                aria-describedby="slug-hint" aria-invalid={slugError} onblur={() => checkedSlug = true}
+                bind:value={newOrgSlug} oninput={() => { slugEdited = true; createError = null; addressConflict = false; }}
+                placeholder={copy.organizations.urlSlugPlaceholder} disabled={creating}
+              />
+            </div>
+            <p id="slug-hint" class:field-error={slugError} aria-live="polite">
+              {addressConflict ? copy.organizations.addressTaken : copy.organizations.slugHint}
+            </p>
+          </div>
+        {/if}
+        {#if createError}
+          <div class="form-error" id="create-error" role="alert" tabindex="-1">{createError}</div>
+        {/if}
+      </div>
+      <div class="dialog-actions">
+        <Button variant="ghost" type="button" onclick={() => showCreateDialog = false} disabled={creating}>
+          {messages.common.cancel}
+        </Button>
+        <Button variant="cute" type="submit" disabled={creating}>
+          {creating ? messages.common.creating : messages.common.create}
+        </Button>
+      </div>
+    </form>
+  </Modal>
 {/if}
 
 <style>
@@ -311,6 +407,36 @@
     margin-bottom: 1.5rem;
   }
 
+  .member-id {
+    margin-block: -0.5rem 1.25rem;
+    font-size: 0.875rem;
+    line-height: 1.55;
+  }
+  .member-id summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--primary-text);
+    padding-block: 0.7rem;
+    min-height: 2.75rem;
+    width: fit-content;
+  }
+  .member-id p { color: var(--muted-foreground); }
+  .member-id-value {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 0.625rem 0;
+  }
+  .member-id-value :global(button) { min-height: 2.75rem; }
+  .member-id-value code {
+    padding: 0.5rem;
+    border-radius: var(--radius-md);
+    background: var(--muted);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
   .orgs-list {
     display: flex;
     flex-direction: column;
@@ -349,6 +475,7 @@
 
   .org-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     margin-bottom: 0.125rem;
@@ -365,11 +492,11 @@
     align-items: center;
     gap: 0.25rem;
     font-size: 0.75rem;
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .org-slug {
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     color: var(--muted-foreground);
     margin-bottom: 0.25rem;
   }
@@ -377,8 +504,7 @@
   .org-role {
     font-size: 0.75rem;
     font-weight: 500;
-    color: var(--muted-foreground);
-    text-transform: capitalize;
+    color: var(--foreground);
     background: var(--muted);
     padding: 0.125rem 0.5rem;
     border-radius: var(--radius-full);
@@ -391,32 +517,93 @@
     flex-shrink: 0;
   }
 
-  /* Dialog */
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+  .org-badges {
     display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    padding: 1rem;
+    flex-wrap: wrap;
+    gap: 0.5rem;
   }
 
-  .dialog {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 400px;
+  .org-name, .org-slug {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
-  .dialog h2 {
+  .private-org, .choices .selected {
+    background: var(--primary-subtle);
+    color: var(--foreground);
+  }
+
+  #create-org-title {
+    font-weight: 700;
     font-size: 1.25rem;
-    font-weight: 600;
-    margin-bottom: 1.5rem;
+    line-height: 1.35;
+    margin: 0 0 1.25rem;
   }
+
+  .audience {
+    border: 0;
+    min-width: 0;
+    padding: 0;
+    margin: 0 0 1rem;
+  }
+
+  .audience legend {
+    font-weight: 500;
+    font-size: 0.875rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .choices {
+    display: grid;
+    gap: 0.5rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  }
+
+  .choices label {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.625rem;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    font-size: 0.9375rem;
+  }
+
+  .choices label.selected {
+    border-color: var(--primary-text);
+    box-shadow: inset 0 0 0 1px var(--primary-text);
+  }
+
+  .choices small {
+    display: block;
+    margin-top: 0.125rem;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color: var(--muted-foreground);
+  }
+
+  .choices input { accent-color: var(--primary-text); margin-top: 0.25rem; }
+  .choices label:focus-within, .slug-input:focus-within {
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
+  }
+
+  #audience-help, #slug-hint {
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color: var(--muted-foreground);
+  }
+
+  #audience-help { margin: 0 0 0.625rem; }
+  #slug-hint { margin-top: 0.5rem; }
+  .field-error, #slug-hint.field-error {
+    color: var(--destructive-text);
+    font-size: 0.875rem;
+    margin: 0.375rem 0 0;
+  }
+
+  .form-group input[aria-invalid="true"], .slug-input.invalid { border-color: var(--destructive-text); }
 
   .form-group {
     margin-bottom: 1rem;
@@ -430,18 +617,19 @@
   }
 
   .form-group input {
+    min-width: 0;
     width: 100%;
     padding: 0.75rem;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--background);
     color: var(--foreground);
-    font-size: 0.9375rem;
+    font-size: 1rem;
   }
 
   .form-group input:focus {
-    outline: none;
-    border-color: var(--primary);
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
   }
 
   .slug-input {
@@ -461,17 +649,46 @@
     white-space: nowrap;
   }
 
+  .slug-input input:focus { outline: none; }
+
   .slug-input input {
     border: none;
     border-radius: 0;
     padding-left: 0.5rem;
   }
 
+  /* Reserve space for the actions. Sticky overlays can hide a focused field
+     when a short viewport scrolls the native dialog in WebKit. */
+  .create-form {
+    margin-inline: -0.375rem;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100dvh - 2rem - 2 * var(--modal-padding) - 4px);
+  }
+
+  .create-fields {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin-block: -0.375rem;
+    padding: 0.375rem;
+    scroll-padding-block: 0.375rem;
+  }
+
   .dialog-actions {
     display: flex;
+    flex-wrap: wrap;
+    flex-shrink: 0;
     justify-content: flex-end;
     gap: 0.75rem;
-    margin-top: 1.5rem;
+    padding: 0.75rem 0.375rem 0;
+  }
+
+  .form-group input { scroll-margin-block: 2.25rem 3rem; }
+
+  @media (max-height: 30rem) {
+    .create-form { max-height: none; }
+    .create-fields { overflow-y: visible; }
   }
 
   .form-error {
@@ -480,7 +697,7 @@
     background: rgba(239, 68, 68, 0.1);
     border: 1px solid rgba(239, 68, 68, 0.3);
     border-radius: var(--radius-md);
-    color: #ef4444;
+    color: var(--destructive-text);
     font-size: 0.875rem;
   }
 
