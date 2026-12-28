@@ -12,6 +12,9 @@ export interface InstalledSkill {
   description: string;
   source?: RepoSource;
   registrySlug?: string;
+  registryUrl?: string;
+  registryId?: string;
+  visibility?: 'public' | 'private' | 'unlisted';
   updateStrategy?: UpdateStrategy;
   localPath?: string;
   agents: string[];
@@ -55,7 +58,7 @@ function normalizeSource(raw: unknown): RepoSource | undefined {
   };
 }
 
-function getUpdateStrategy(skill: Pick<InstalledSkill, 'updateStrategy' | 'registrySlug'>): UpdateStrategy {
+export function getUpdateStrategy(skill: Pick<InstalledSkill, 'updateStrategy' | 'registrySlug'>): UpdateStrategy {
   if (skill.updateStrategy === 'local') return 'local';
   if (skill.updateStrategy === 'registry') return 'registry';
   if (skill.updateStrategy === 'git') return 'git';
@@ -81,6 +84,10 @@ function normalizeSkill(raw: unknown): InstalledSkill | null {
     source,
     localPath: typeof candidate.localPath === 'string' ? candidate.localPath : undefined,
     registrySlug,
+    registryUrl: typeof candidate.registryUrl === 'string' && candidate.registryUrl ? candidate.registryUrl : undefined,
+    registryId: typeof candidate.registryId === 'string' && candidate.registryId ? candidate.registryId : undefined,
+    visibility: candidate.visibility === 'private' || candidate.visibility === 'unlisted' || candidate.visibility === 'public'
+      ? candidate.visibility : undefined,
     updateStrategy: getUpdateStrategy({
       updateStrategy: candidate.updateStrategy,
       registrySlug,
@@ -144,6 +151,12 @@ function sameSource(a?: RepoSource, b?: RepoSource): boolean {
   );
 }
 
+export function installationSourceKey(skill: InstalledSkill): string {
+  if (skill.registrySlug) return JSON.stringify(['registry', skill.registryUrl, skill.registryId, skill.registrySlug]);
+  if (skill.localPath) return JSON.stringify(['local', skill.localPath]);
+  return JSON.stringify(['git', skill.source, skill.path]);
+}
+
 function sameInstallationIdentity(a: InstalledSkill, b: InstalledSkill): boolean {
   return (
     a.name === b.name &&
@@ -151,6 +164,7 @@ function sameInstallationIdentity(a: InstalledSkill, b: InstalledSkill): boolean
     (a.installRoot ?? '') === (b.installRoot ?? '') &&
     a.path === b.path &&
     a.localPath === b.localPath &&
+    a.registryUrl === b.registryUrl && a.registryId === b.registryId && a.visibility === b.visibility &&
     (a.registrySlug ?? '') === (b.registrySlug ?? '') &&
     getUpdateStrategy(a) === getUpdateStrategy(b) &&
     sameSource(a.source, b.source)
@@ -166,6 +180,7 @@ function sameLegacyProjectIdentity(existing: InstalledSkill, next: InstalledSkil
     existing.name === next.name &&
     existing.path === next.path &&
     existing.localPath === next.localPath &&
+    existing.registryUrl === next.registryUrl && existing.registryId === next.registryId && existing.visibility === next.visibility &&
     (existing.registrySlug ?? '') === (next.registrySlug ?? '') &&
     getUpdateStrategy(existing) === getUpdateStrategy(next) &&
     sameSource(existing.source, next.source)

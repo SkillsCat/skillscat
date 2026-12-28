@@ -21,6 +21,7 @@ import {
 import {
   fetchSkill,
   fetchInstallBundle,
+  RegistryBundleError,
   RegistryRequestError,
   type RegistryRepoSkillSummary,
 } from '../utils/api/registry';
@@ -28,12 +29,11 @@ import { submitRepoForIndexingInBackground } from '../utils/api/background-submi
 import {
   assertNotAgentBase,
   FALLBACK_AGENT_ID,
-  getAgentBasePath,
   getSkillPath,
 } from '../utils/agents/agents';
 import { recordInstallation } from '../utils/storage/db';
 import { trackInstallation } from '../utils/api/tracking';
-import { box, cancelled, dataTable, hint, PromptInputClosedError, quoteShellArgument, success, error, warn, info, spinner } from '../utils/core/ui';
+import { countLabel, box, cancelled, dataTable, hint, PromptInputClosedError, quoteShellArgument, success, error, warn, info, spinner } from '../utils/core/ui';
 import { confirm, selectMany } from '../utils/core/prompts';
 import { chooseInstallAgents, resolveAgentIds } from '../utils/agents/select';
 import { getPublishedRepoSkills, inspectRepository, normalizeSkillPath, skillNameOrPathMatches } from '../utils/source/inspection';
@@ -45,12 +45,8 @@ import type { SkillInfo, RepoSource } from '../utils/source/source';
 import { isLocalSource } from '../utils/source/local';
 import { installLocal } from './install-local';
 import { assertSkillFilesSafe, companionFilesAreUpToDate, hasInstallationFiles, writeSkillBundle } from '../utils/storage/skill-files';
-import {
-  auditSkillBundle,
-  hasBlockingSecurityRisk,
-  type CliSkillAuditReport,
-  type RegistrySecuritySummary,
-} from '../utils/security/audit';
+import type { RegistrySecuritySummary } from '../utils/security/audit';
+import { assertSeparateDestinations, confirmSecurityRisks, showInstallPlan } from './install-review';
 
 export { assertSkillFilesSafe, companionFilesAreUpToDate, syncCompanionFiles } from '../utils/storage/skill-files';
 
@@ -59,18 +55,23 @@ export interface AddOptions {
   globalAgent?: string[];
   agent?: string[];
   repo?: boolean;
+  private?: boolean;
   skill?: string[];
   list?: boolean;
   yes?: boolean;
   force?: boolean;
   acceptLicenseRisk?: boolean;
   allowUnsafe?: boolean;
+  /** A selection made in search must never fall back to an unrelated repository. */
+  exactSlug?: boolean;
 }
 
 interface ResolvedInstallSkill {
   skill: SkillInfo;
   installSource?: RepoSource;
   registrySlug?: string;
+  registryUrl?: string;
+  registryId?: string;
   updateStrategy: 'git' | 'registry';
   trackingSlug: string;
   visibility?: 'public' | 'private' | 'unlisted';
@@ -95,7 +96,11 @@ function isRegistryAccessError(error: unknown): error is RegistryRequestError {
 }
 
 export async function add(source: string, options: AddOptions): Promise<void> {
-  if (isLocalSource(source)) {
+  if (options.private && (options.repo || options.list || options.skill?.length || isLocalSource(source))) {
+    error('Use `npx skillscat add <slug> --private` without local paths, --repo, --list or --skill.');
+    process.exit(1);
+  }
+  if (!options.exactSlug && !options.private && isLocalSource(source)) {
     await installLocal(source, options);
     return;
   }
@@ -103,6 +108,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
   const repoSource = parseSource(source);
   if (!repoSource) {
     error('Invalid source. Supported formats:');
+    console.log(pc.dim('  <published-slug>'));
     console.log(pc.dim('  owner/repo'));
     console.log(pc.dim('  https://github.com/owner/repo'));
     console.log(pc.dim('  https://gitlab.com/owner/repo'));
@@ -137,9 +143,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     verboseLog(`Explicit GitHub ${repoSource.refKind || 'ref'} source detected; using direct GitHub install path`);
   }
 
-  info(`Fetching skills from ${pc.cyan(sourceLabel)}...`);
-
-  const discoverSpinner = spinner('Discovering skills');
+  const discoverSpinner = spinner(`Discovering skills in ${options.repo ? sourceLabel : source}`, { transient: true });
   let resolvedSkills: ResolvedInstallSkill[] = [];
   let selectionMode: ResolveSelectionMode = 'default';
 
@@ -152,7 +156,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      dataTable(`Found ${skills.length} skill(s):`, ['Skill', 'Slug', 'Path', 'Description'],
+      dataTable(`Found ${countLabel(skills.length, 'skill')}:`, ['Skill', 'Slug', 'Path', 'Description'],
         skills.map((skill) => [skill.name, skill.slug || '—', skill.path || '.', skill.description]));
       const slug = skills.find((skill) => skill.slug)?.slug;
       if (slug) hint('Install a published skill:', formatAddCommand(slug, options, false));
@@ -161,6 +165,8 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     }
     const resolution = await resolveInstallSkills({
       sourceInput: source,
+      exactSlug: options.exactSlug || options.private,
+      privateOnly: options.private,
       repoSource,
       requestedSkillNames,
       explicitRepoInstall,
@@ -200,7 +206,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     // Retain line-based confirmation for callers that provide answers on stdin.
     if (!interactive) {
       showAvailableSkills(resolvedSkills);
-      if (!await confirm(`Install all ${resolvedSkills.length} skill(s) from ${sourceLabel}?`)) {
+      if (!await confirm(`Install all ${countLabel(resolvedSkills.length, 'skill')} from ${sourceLabel}?`)) {
         cancelled('Installation cancelled.');
         return;
       }
@@ -257,10 +263,11 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     }
   }
 
-  dataTable(`Installing ${selectedEntries.length} skill(s) to ${targetAgents.length} agent(s) (${locationLabel}):`,
-    ['#', 'Skill', 'Source'], selectedEntries.map((entry, i) => [String(i + 1), entry.skill.name,
-      entry.registrySlug || `${sourceLabel}${formatSkillPathHint(entry.skill.path)}`]));
-  dataTable('Target agents:', ['Agent', 'Destination'], targetAgents.map((agent) => [agent.name, getAgentBasePath(agent, isGlobal)]));
+  assertSeparateDestinations(destinationNames);
+  showInstallPlan(selectedEntries.map((entry) => ({
+    name: entry.skill.name, visibility: entry.visibility,
+    source: entry.registrySlug || `${sourceLabel}${formatSkillPathHint(entry.skill.path)}`,
+  })), targetAgents, isGlobal, options.force);
 
   if (!options.yes) {
     if (!await confirm(`Install to ${locationLabel} directory?`, true)) {
@@ -269,7 +276,7 @@ export async function add(source: string, options: AddOptions): Promise<void> {
     }
   }
 
-  const prepareSpinner = spinner('Preparing skill files');
+  const prepareSpinner = spinner('Preparing skill files', { transient: true });
   try {
     await hydrateCompanionFilesForInstall(selectedEntries, githubSnapshot);
     prepareSpinner.stop(true);
@@ -363,6 +370,9 @@ export async function add(source: string, options: AddOptions): Promise<void> {
           description: skill.description,
           source: entry.installSource,
           registrySlug: entry.registrySlug,
+          registryUrl: entry.registryUrl,
+          registryId: entry.registryId,
+          visibility: entry.visibility,
           updateStrategy: entry.updateStrategy,
           agents: Array.from(activeAgentIds),
           global: isGlobal,
@@ -396,14 +406,14 @@ export async function add(source: string, options: AddOptions): Promise<void> {
   console.log();
 
   if (installed > 0) {
-    success(`Installed ${installed} agent installation(s).`);
+    success(`Installed ${installed} ${installed === 1 ? 'copy' : 'copies'}.`);
   }
 
-  if (unchanged) info(`Skipped ${unchanged} up-to-date agent installation(s).`);
-  if (kept) info(`Kept ${kept} existing agent installation(s).`);
+  if (unchanged) info(`Skipped ${unchanged} up-to-date ${unchanged === 1 ? 'copy' : 'copies'}.`);
+  if (kept) info(`Kept ${kept} existing ${kept === 1 ? 'copy' : 'copies'}.`);
 
   if (installFailures > 0) {
-    warn(`${installFailures} agent installation(s) could not be written.`);
+    warn(`${countLabel(installFailures, 'agent installation')} could not be written.`);
   }
 
   if (installed > 0 || unchanged > 0) {
@@ -421,6 +431,8 @@ export async function add(source: string, options: AddOptions): Promise<void> {
 
 async function resolveInstallSkills({
   sourceInput,
+  exactSlug,
+  privateOnly,
   repoSource,
   requestedSkillNames,
   explicitRepoInstall,
@@ -428,6 +440,8 @@ async function resolveInstallSkills({
   githubSnapshot,
 }: {
   sourceInput: string;
+  exactSlug?: boolean;
+  privateOnly?: boolean;
   repoSource: RepoSource;
   requestedSkillNames: string[];
   explicitRepoInstall: boolean;
@@ -447,12 +461,18 @@ async function resolveInstallSkills({
   let registryRepoMatchesFound = false;
   let registrySummariesNeedingGitBackfill: RegistryRepoSkillSummary[] = [];
 
+  if (exactSlug && !canShortCircuitExactSlug) throw new Error('Invalid published skill slug.');
   if (canShortCircuitExactSlug) {
-    const registrySlugSkill = await fetchSkill(sourceInput).catch((err) => {
-      if (isRegistryAccessError(err)) throw err;
+    const registrySlugSkill = await fetchSkill(sourceInput, { privateOnly }).catch((err) => {
+      if (privateOnly || isRegistryAccessError(err)) throw err;
       throw new Error(`Could not check the published slug: ${err instanceof Error ? err.message : 'Registry unavailable'}. Retry, or use --repo if you meant a repository.`);
     });
 
+    if (exactSlug && (!registrySlugSkill?.content || registrySlugSkill.slug !== sourceInput)) {
+      throw new Error(privateOnly
+        ? 'The private skill is no longer available to this account. Check `npx skillscat whoami` or request access.'
+        : 'The selected skill is no longer available. Run the search again.');
+    }
     if (registrySlugSkill?.content) {
       return {
         resolved: [toRegistryResolvedSkill(registrySlugSkill, sourceInput)],
@@ -682,13 +702,15 @@ function toRegistryResolvedSkill(skill: SkillRegistryItem, fallbackInput: string
     },
     installSource: parsedGitSource,
     registrySlug,
+    registryUrl: skill.registryUrl,
+    registryId: skill.id,
     updateStrategy: 'registry',
     trackingSlug: registrySlug,
     visibility: skill.visibility,
     licenseAssessment,
     security: skill.security ?? null,
     upstreamUrl: skill.githubUrl || undefined,
-    cacheOwner: parsedGitSource?.owner || skill.owner,
+    cacheOwner: skill.visibility === 'public' ? parsedGitSource?.owner || skill.owner : undefined,
     cacheRepo: parsedGitSource?.repo || skill.repo,
     cachePath: normalizeSkillPath(parsedGitSource?.path) || normalizedSkillPath,
   };
@@ -807,7 +829,7 @@ async function confirmLicenseRisks(
         .filter((url): url is string => Boolean(url))
     ));
     warn(
-      `License notice: ${noticeEntries.length} skill(s) have no recognized open-source license or are pending review.`
+      `License notice: The license for ${countLabel(noticeEntries.length, 'skill')} is unrecognized or pending review.`
       + (upstreamUrls.length > 0 ? ` Review upstream terms: ${upstreamUrls.join(', ')}` : ' Review the upstream license before use.')
     );
     return true;
@@ -815,7 +837,7 @@ async function confirmLicenseRisks(
 
   const riskyEntries = [...blockingEntries, ...noticeEntries];
 
-  warn(`License risk detected for ${blockingEntries.length} skill(s):`);
+  warn(`License risk detected for ${countLabel(blockingEntries.length, 'skill')}:`);
   dataTable(
     'Skills with licensing concerns:',
     ['Skill', 'Status', 'License', 'Evidence'],
@@ -896,124 +918,6 @@ async function confirmLicenseRisks(
   return true;
 }
 
-function formatAllowUnsafeCommand(
-  source: string,
-  options: AddOptions,
-  repo: boolean,
-  entries: ResolvedInstallSkill[] = []
-): string {
-  const singlePublishedSlug = entries.length === 1 && entries[0]?.registrySlug ? entries[0].registrySlug : null;
-  const target = singlePublishedSlug ?? source;
-  const parts = ['npx', 'skillscat', 'add', target];
-  if (!singlePublishedSlug) {
-    if (repo) parts.push('--repo');
-    if (options.skill?.length) parts.push('--skill', ...options.skill);
-  }
-  if (options.globalAgent && options.globalAgent.length > 0) {
-    parts.push('--global-agent', ...options.globalAgent);
-  } else if (options.global) {
-    parts.push('--global');
-  }
-  if (options.agent && options.agent.length > 0) {
-    parts.push('--agent', ...options.agent);
-  }
-  if (options.yes) parts.push('--yes');
-  if (options.force) parts.push('--force');
-  if (options.acceptLicenseRisk) parts.push('--accept-license-risk');
-  parts.push('--allow-unsafe');
-  return parts.map((part) => quoteShellArgument(part)).join(' ');
-}
-
-function formatSecurityRiskLabel(report: CliSkillAuditReport): string {
-  if (report.blocked || report.riskLevel === 'fatal') return 'CRITICAL / BLOCKED';
-  if (report.riskLevel === 'high') return 'HIGH';
-  if (report.riskLevel === 'mid') return 'MEDIUM';
-  return 'LOW';
-}
-
-async function confirmSecurityRisks(
-  entries: ResolvedInstallSkill[],
-  options: AddOptions,
-  source: string,
-  explicitRepoInstall: boolean
-): Promise<boolean> {
-  const audited = entries.map((entry) => ({
-    entry,
-    report: auditSkillBundle(entry.skill, entry.security),
-  }));
-  const blocking = audited.filter(({ report }) => hasBlockingSecurityRisk(report));
-
-  if (blocking.length === 0) {
-    return true;
-  }
-
-  warn(`Security risk detected for ${blocking.length} skill(s):`);
-  dataTable(
-    'Skills with security concerns:',
-    ['Skill', 'Risk', 'Top Finding'],
-    blocking.map(({ entry, report }) => {
-      const top = report.findings[0];
-      return [
-        entry.skill.name,
-        formatSecurityRiskLabel(report),
-        top ? `${top.filePath}: ${top.reason}` : 'Flagged by security review',
-      ];
-    })
-  );
-
-  const hasCritical = blocking.some(({ report }) => report.blocked || report.riskLevel === 'fatal');
-  const hasBundledDeps = blocking.some(({ report }) => report.hasBundledDependencies);
-  const lines: string[] = [];
-  if (hasCritical) {
-    lines.push('• One or more skills triggered critical security or malware indicators (such as malicious payload delivery, VirusTotal detections, credential theft, or destructive commands).');
-  } else {
-    lines.push('• One or more skills triggered high-risk security indicators (such as unattended command execution, suspicious remote hosts, obfuscated scripts, or sensitive credential targeting).');
-  }
-  if (hasBundledDeps) {
-    lines.push('• Pre-bundled node_modules dependencies were found inside the skill directory, which is a common supply-chain attack vector.');
-  }
-  lines.push('Inspect SKILL.md and all companion files carefully before trusting an AI coding agent with these instructions.');
-
-  box(lines.join('\n'), 'Security Risk Warning');
-
-  if (options.allowUnsafe) {
-    warn('Proceeding despite security risks because --allow-unsafe was provided.');
-    return true;
-  }
-
-  if (options.yes) {
-    error('Installation blocked due to security risk.');
-    hint(
-      'Inspect the skill before installing. To override at your own risk:',
-      formatAllowUnsafeCommand(source, options, explicitRepoInstall, entries)
-    );
-    process.exit(1);
-  }
-
-  let proceed = false;
-  try {
-    proceed = await confirm('Proceed with installation despite these security risks?', false);
-  } catch (err) {
-    if (err instanceof PromptInputClosedError) {
-      error('Installation blocked due to security risk. Rerun interactively to confirm or pass --allow-unsafe.');
-      hint(
-        'To install anyway at your own risk:',
-        formatAllowUnsafeCommand(source, { ...options, yes: true }, explicitRepoInstall, entries)
-      );
-      process.exit(1);
-    }
-    throw err;
-  }
-
-  if (!proceed) {
-    cancelled('Installation cancelled due to security risk.');
-    return false;
-  }
-
-  warn('Continuing despite security findings at your own risk.');
-  return true;
-}
-
 function showAvailableSkills(entries: ResolvedInstallSkill[], title = 'Available skills:'): void {
   dataTable(title, ['#', 'Skill', 'Path', 'Description'],
     entries.map(({ skill }, i) => [String(i + 1), skill.name, skill.path || '.', skill.description]));
@@ -1053,7 +957,7 @@ async function hydrateCompanionFilesFromRegistryBundle(entry: ResolvedInstallSki
   }
 
   try {
-    const bundle = await fetchInstallBundle(entry.registrySlug);
+    const bundle = await fetchInstallBundle(entry.registrySlug, entry);
     if (!bundle) return false;
     if (bundle.definition !== undefined) {
       entry.skill.content = bundle.definition;
@@ -1063,7 +967,7 @@ async function hydrateCompanionFilesFromRegistryBundle(entry: ResolvedInstallSki
     entry.companionFilesHydrationFailed = false;
     return true;
   } catch (err) {
-    if (isRegistryAccessError(err)) {
+    if (err instanceof RegistryBundleError || isRegistryAccessError(err)) {
       throw err;
     }
     verboseLog(`Failed to fetch registry bundle for ${entry.skill.name}: ${err instanceof Error ? err.message : 'unknown'}`);

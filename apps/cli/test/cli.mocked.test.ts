@@ -414,7 +414,7 @@ describe('CLI commands with mocked network', () => {
     );
 
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('Invalid agent(s): not-a-real-agent');
+    expect(result.stderr).toContain('Invalid agent: not-a-real-agent');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -445,7 +445,7 @@ describe('CLI commands with mocked network', () => {
       await runCommand(() => update('Agent Filter Skill', { agent: ['agents', 'not-a-real-agent'] })),
     ]) {
       expect(result.exitCode).toBe(1);
-      expect(result.stderr).toContain('Invalid agent(s): not-a-real-agent');
+      expect(result.stderr).toContain('Invalid agent: not-a-real-agent');
     }
   });
 
@@ -1396,7 +1396,7 @@ describe('CLI commands with mocked network', () => {
 
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain(`Failed to install ${skillName}`);
-      expect(result.stderr).toContain('1 agent installation(s) could not be written.');
+      expect(result.stderr).toContain('1 agent installation could not be written.');
       expect(result.stdout).not.toContain('Skills are now available');
     } finally {
       chmodSync(skillFile, 0o644);
@@ -1795,7 +1795,7 @@ describe('CLI commands with mocked network', () => {
     expect(existsSync(join(process.cwd(), '.claude/skills', 'Skill One', 'SKILL.md'))).toBe(true);
     expect(existsSync(join(process.cwd(), '.claude/skills', 'Skill Two', 'SKILL.md'))).toBe(true);
 
-    expect(promptSpy).toHaveBeenNthCalledWith(1, 'Install all 2 skill(s) from testowner/testrepo? [y/N] ');
+    expect(promptSpy).toHaveBeenNthCalledWith(1, 'Install all 2 skills from testowner/testrepo? [y/N] ');
     expect(promptSpy).toHaveBeenNthCalledWith(2, 'Install to project directory? [Y/n] ');
   });
 
@@ -2133,7 +2133,7 @@ describe('CLI commands with mocked network', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('Skill no longer exists in registry');
-    expect(result.stderr).toContain('1 skill(s) could not be checked.');
+    expect(result.stderr).toContain('1 skill could not be checked.');
     expect(result.stdout).not.toContain('All skills are up to date!');
   });
 
@@ -2169,7 +2169,7 @@ describe('CLI commands with mocked network', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('Failed to check');
-    expect(result.stderr).toContain('1 skill(s) could not be checked.');
+    expect(result.stderr).toContain('1 skill could not be checked.');
     expect(result.stdout).not.toContain('All skills are up to date!');
   });
 
@@ -2420,7 +2420,7 @@ describe('CLI commands with mocked network', () => {
       const result = await runCommand(() => update(skillName, {}));
 
       expect(result.exitCode).toBe(1);
-      expect(result.stderr).toContain('Failed to install 1 update(s)');
+      expect(result.stderr).toContain('Failed to install 1 update');
       expect(result.stdout).not.toContain('successfully');
       expect(readFileSync(skillFile, 'utf-8')).toBe(v1);
     } finally {

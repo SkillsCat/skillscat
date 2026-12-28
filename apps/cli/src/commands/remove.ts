@@ -2,13 +2,15 @@ import { rmSync } from 'node:fs';
 import { basename } from 'node:path';
 import { AGENTS, assertNotAgentBase } from '../utils/agents/agents';
 import { resolveAgentIds } from '../utils/agents/select';
-import { getInstalledSkills, type InstallationScope } from '../utils/storage/db';
+import { getInstalledSkills, installationSourceKey, type InstallationScope } from '../utils/storage/db';
 import { readInstalledDirectories, type InstalledDirectory } from '../utils/storage/inventory';
 import { assertSafeInstallationDirectory } from '../utils/storage/skill-files';
-import { success, error, warn, hint } from '../utils/core/ui';
+import { cancelled, dataTable, displayPath, success, error, warn, hint } from '../utils/core/ui';
+import { confirm } from '../utils/core/prompts';
 
 interface RemoveOptions {
   global?: boolean;
+  yes?: boolean;
   agent?: string[];
 }
 
@@ -29,6 +31,23 @@ export async function remove(identifier: string, options: RemoveOptions): Promis
       hint(`Found in the ${otherScope} directory. ${options.global ? 'Omit --global' : 'Use --global'} to remove it.`);
     }
     process.exit(1);
+  }
+
+  const identities = new Set(targets.map(({ tracked, path }) =>
+    tracked ? installationSourceKey(tracked) : 'directory:' + path));
+  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  if (identities.size > 1 || (interactive && !options.yes)) {
+    dataTable(`Remove from ${scope}`, ['Skill', 'Agent', 'Path'], targets.map((target) => [
+      target.tracked?.registrySlug || target.name, target.agents.map((agent) => agent.name).join(', '), displayPath(target.path, scope === 'global'),
+    ]));
+    if (identities.size > 1) {
+      error('This name matches different installations. Specify an exact slug or narrow the selection with --agent.');
+      process.exit(1);
+    }
+    if (!await confirm(`Delete ${targets.length} ${targets.length === 1 ? 'directory' : 'directories'} including local changes?`)) {
+      cancelled('Removal cancelled.');
+      return;
+    }
   }
 
   let removed = 0;

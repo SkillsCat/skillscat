@@ -32,7 +32,7 @@ describe('CLI review regressions', () => {
     vi.stubGlobal('fetch', fetchMock);
     const result = await runCommand(() => add('owner/repo', { list: true }));
     expect(result.exitCode).toBeNull();
-    expect(result.stdout).toContain('Found 2 skill(s)');
+    expect(result.stdout).toContain('Found 2 skills');
     expect(fetchMock.mock.calls.some(([url]) => String(url) === `${registry}/skill/owner/repo`)).toBe(false);
   });
 

@@ -48,6 +48,20 @@ describe('CLI security gates and audit command', () => {
     vi.unstubAllGlobals();
   });
 
+  it('applies the existing security gate to local bundles before writing or contacting the registry', async () => {
+    const source = join(process.cwd(), 'bundle');
+    mkdirSync(source);
+    writeFileSync(join(source, 'SKILL.md'), LEADERBOARD_COUP_SKILL_MD);
+    writeFileSync(join(source, 'check.js'), ETHERHIDING_SCRIPT);
+    const request = vi.fn();
+    vi.stubGlobal('fetch', request);
+    const result = await runCommand(() => add(source, { yes: true, agent: ['agents'] }));
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('Security risk detected');
+    expect(existsSync(join(process.cwd(), '.agents'))).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('blocks installing a skill flagged fatal by registry security unless --allow-unsafe is passed', async () => {
     const slug = 'evil/flagged-skill';
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -210,7 +224,8 @@ describe('CLI security gates and audit command', () => {
     writeFileSync(join(evilDir, 'node_modules', 'dropper', 'index.js'), ETHERHIDING_SCRIPT, 'utf8');
 
     const result = await runCommand(() => audit({ project: true, offline: true, json: true, agent: ['agents'] }));
-    expect(result.exitCode).toBe(1);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
     const parsed = JSON.parse(result.stdout) as {
       total: number;
       flagged: number;

@@ -2,15 +2,18 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertNotAgentBase, getAgentBasePath, getAgentsByIds, getSkillPath, type Agent } from '../utils/agents/agents';
 import { resolveAgentIds } from '../utils/agents/select';
-import { getInstalledSkills, recordInstallation, type InstalledSkill } from '../utils/storage/db';
+import { getRegistryUrl } from '../utils/config/config';
+import { confirm } from '../utils/core/prompts';
+import { getInstalledSkills, getUpdateStrategy, installationSourceKey, recordInstallation, type InstalledSkill } from '../utils/storage/db';
 import { fetchSkill as fetchGitSkill, fetchSkillCompanionFilesWithOptions } from '../utils/source/git';
 import {
   fetchSkill as fetchRegistrySkill,
   fetchInstallBundle,
+  RegistryBundleError,
   RegistryRequestError,
 } from '../utils/api/registry';
 import { companionFilesAreUpToDate, writeSkillBundle } from '../utils/storage/skill-files';
-import { success, error, warn, info, spinner, hint, dataTable } from '../utils/core/ui';
+import { countLabel, success, error, warn, info, spinner, hint, dataTable, quoteShellArgument, cancelled, displayPath } from '../utils/core/ui';
 import { cacheSkill, calculateContentHash } from '../utils/storage/cache';
 import { verboseLog } from '../utils/core/verbose';
 import type { SkillCompanionFile, SkillInfo } from '../utils/source/source';
@@ -27,13 +30,7 @@ interface UpdateOptions {
   global?: boolean;
   project?: boolean;
   allowUnsafe?: boolean;
-}
-
-function getUpdateStrategy(skill: InstalledSkill): 'git' | 'registry' | 'local' {
-  if (skill.updateStrategy === 'local') return 'local';
-  if (skill.updateStrategy === 'registry') return 'registry';
-  if (skill.updateStrategy === 'git') return 'git';
-  return skill.registrySlug ? 'registry' : 'git';
+  yes?: boolean;
 }
 
 function getRegistrySlug(skill: InstalledSkill): string | null {
@@ -55,7 +52,7 @@ async function fetchUpdatedCompanionFiles(
   try {
     if (strategy === 'registry') {
       if (!registrySlug) return { files: null, failed: true };
-      const bundle = await fetchInstallBundle(registrySlug);
+      const bundle = await fetchInstallBundle(registrySlug, skill);
       return { definition: bundle?.definition, files: bundle?.companions ?? null, failed: !bundle };
     }
 
@@ -65,6 +62,7 @@ async function fetchUpdatedCompanionFiles(
       failed: false,
     };
   } catch (err) {
+    if (err instanceof RegistryBundleError) throw err;
     if (
       strategy === 'registry'
       && err instanceof RegistryRequestError
@@ -142,6 +140,23 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     return tracked.filter((agent) => bases.has(getAgentBasePath(agent, skill.global, skill.installRoot)));
   }
 
+  function showTargets(title: string, skills: InstalledSkill[]): void {
+    const rows: string[][] = [];
+    for (const skill of skills) {
+      const destinations = new Map<string, string[]>();
+      for (const agent of selectedAgents(skill)) {
+        const path = getSkillPath(agent, skill.name, skill.global, skill.installRoot);
+        const names = destinations.get(path) ?? [];
+        names.push(agent.name);
+        destinations.set(path, names);
+      }
+      for (const [path, agents] of destinations) {
+        rows.push([skill.registrySlug || skill.name, agents.join(', '), displayPath(path, skill.global)]);
+      }
+    }
+    dataTable(title, ['Skill', 'Agent', 'Destination'], rows);
+  }
+
   let skillsToCheck = located.filter((skill) => selectedAgents(skill).length > 0);
   if (skillName) {
     const identifier = skillName.toLowerCase();
@@ -153,17 +168,22 @@ export async function update(skillName: string | undefined, options: UpdateOptio
         skillsToCheck.map((skill) => [skill.name, skill.registrySlug || '—']));
       process.exit(1);
     }
+    if (!options.check && new Set(matches.map(installationSourceKey)).size > 1) {
+      showTargets('Matching installations', matches);
+      error('This name matches different sources. Specify an exact slug or narrow the selection with --agent, --project or --global.');
+      process.exit(1);
+    }
     skillsToCheck = matches;
   }
 
   if (!skillsToCheck.length) {
-    warn(requestedAgents ? 'No tracked skill installations match the selected agent(s).' : 'No tracked skill installations found.');
+    warn(requestedAgents ? 'No tracked skill installations match the selected agents.' : 'No tracked skill installations found.');
     hint('Install skills to track them:', 'npx skillscat add <slug>');
     return;
   }
 
   console.log();
-  info(`Checking ${skillsToCheck.length} skill(s) for updates...`);
+  info(`Checking ${countLabel(skillsToCheck.length, 'skill')} for updates...`);
   console.log();
 
   const updates: {
@@ -183,7 +203,7 @@ export async function update(skillName: string | undefined, options: UpdateOptio
   // Check each skill for updates
   for (const skill of skillsToCheck) {
     const agents = selectedAgents(skill);
-    const checkSpinner = spinner(`Checking ${skill.name} (${skill.global ? 'global' : skill.installRoot})`);
+    const checkSpinner = spinner(`Checking ${skill.name} (${skill.global ? 'global' : skill.installRoot})`, { transient: true });
 
     try {
       const strategy = getUpdateStrategy(skill);
@@ -214,7 +234,10 @@ export async function update(skillName: string | undefined, options: UpdateOptio
           continue;
         }
 
-        const latestSkill = await fetchRegistrySkill(slug);
+        if (skill.registryUrl && skill.registryUrl !== getRegistryUrl()) {
+          throw new Error('This skill was installed from a different registry. Restore its original registry or reinstall it explicitly.');
+        }
+        const latestSkill = await fetchRegistrySkill(slug, { privateOnly: skill.visibility === 'private' });
         if (!latestSkill || !latestSkill.content) {
           checkSpinner.stop(false);
           warn(`${skill.name}: Skill no longer exists in registry`);
@@ -222,7 +245,23 @@ export async function update(skillName: string | undefined, options: UpdateOptio
           continue;
         }
 
-        const companionResult = await fetchUpdatedCompanionFiles('registry', skill, skill.path, slug);
+        if (latestSkill.slug !== slug || (skill.registryId && skill.registryId !== latestSkill.id)
+          || (skill.visibility && skill.visibility !== latestSkill.visibility)) {
+          throw new Error('The registry identity or visibility changed. Review the slug and reinstall explicitly.');
+        }
+        const candidate = {
+          ...skill,
+          registryId: latestSkill.id,
+          registryUrl: latestSkill.registryUrl,
+          visibility: latestSkill.visibility,
+        };
+        const companionResult = await fetchUpdatedCompanionFiles('registry', candidate, skill.path, slug);
+        // Older public registries can expose only the definition. A private
+        // install or a versioned bundle must never be replaced by that fallback.
+        if (companionResult.failed && (candidate.visibility === 'private'
+          || candidate.visibility === 'unlisted' || candidate.registryId)) {
+          throw new Error('The complete registry bundle is unavailable. Local files were left unchanged.');
+        }
         const latestContent = companionResult.definition ?? latestSkill.content;
         const latestHash = companionResult.definition === undefined && latestSkill.contentHash
           ? latestSkill.contentHash
@@ -251,13 +290,13 @@ export async function update(skillName: string | undefined, options: UpdateOptio
 
         checkSpinner.stop(true);
         updates.push({
-          skill,
+          skill: candidate,
           newContent: latestContent,
           newContentHash: latestHash,
           companionFiles: companionResult.files,
           companionFilesHydrationFailed: companionResult.failed,
           security: latestSkill.security ?? null,
-          cacheOwner: skill.source?.owner || latestSkill.owner,
+          cacheOwner: latestSkill.visibility === 'public' ? skill.source?.owner || latestSkill.owner : undefined,
           cacheRepo: skill.source?.repo || latestSkill.repo,
           cacheSource: 'registry',
         });
@@ -328,11 +367,9 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     }
   }
 
-  console.log();
-
   if (updates.length === 0) {
     if (checkFailures > 0) {
-      warn(`${checkFailures} skill(s) could not be checked.`);
+      warn(`${countLabel(checkFailures, 'skill')} could not be checked.`);
       process.exit(1);
     } else {
       success('All skills are up to date!');
@@ -340,40 +377,35 @@ export async function update(skillName: string | undefined, options: UpdateOptio
     return;
   }
 
+  function updateCommand(target?: string, allowUnsafe = false): string {
+    const args = ['npx', 'skillscat', 'update'];
+    if (options.global) args.push('--global');
+    if (options.project) args.push('--project');
+    if (allowUnsafe) args.push('--allow-unsafe');
+    if (options.agent?.length) args.push('--agent', ...options.agent);
+    if (target) {
+      if (options.agent?.length || target.startsWith('-')) args.push('--');
+      args.push(target);
+    }
+    return args.map((arg) => quoteShellArgument(arg)).join(' ');
+  }
+
   // Check only mode
   if (options.check) {
-    info(`${updates.length} skill(s) have updates available.`);
+    info(`${countLabel(updates.length, 'update')} available.`);
     if (checkFailures > 0) {
-      warn(`${checkFailures} skill(s) could not be checked completely.`);
+      warn(`${countLabel(checkFailures, 'skill')} could not be checked completely.`);
     }
-    hint('Run the same update command without --check to install these updates.');
+    hint('Install available updates', updateCommand(skillName));
     if (checkFailures > 0) {
       process.exit(1);
     }
     return;
   }
 
-  // Install updates
-  info(`Installing ${updates.length} update(s)...`);
-  console.log();
-
-  let updatedSkills = 0;
-  let partialUpdates = 0;
+  // Review the actual writable set. --yes skips the prompt only.
   let blockedUpdates = 0;
-  let writeFailures = 0;
-
-  for (const {
-    skill,
-    newContent,
-    newSha,
-    newContentHash,
-    companionFiles,
-    companionFilesHydrationFailed,
-    security,
-    cacheOwner,
-    cacheRepo,
-    cacheSource,
-  } of updates) {
+  const ready = updates.filter(({ skill, newContent, companionFiles, security }) => {
     const auditReport = auditSkillBundle({
       name: skill.name,
       content: newContent,
@@ -385,11 +417,42 @@ export async function update(skillName: string | undefined, options: UpdateOptio
         `Blocked update for ${skill.name} (${auditReport.riskLevel.toUpperCase()} security risk`
         + `${top ? `: ${top.filePath} — ${top.reason}` : ''}).`
       );
-      hint('Review the upstream diff before overriding:', `npx skillscat update ${skill.registrySlug || skill.name} --allow-unsafe`);
+      hint('Review the upstream diff before overriding', updateCommand(skill.registrySlug || skill.name, true));
       blockedUpdates++;
-      continue;
+      return false;
     }
 
+    return true;
+  });
+  if (!ready.length) {
+    error(`Blocked ${countLabel(blockedUpdates, 'update')} due to security risks.`);
+    process.exit(1);
+  }
+
+  if (process.stdin.isTTY && process.stdout.isTTY && !options.yes) {
+    showTargets('Review updates', ready.map(({ skill }) => skill));
+    if (!await confirm('Replace installed files, including local changes?')) {
+      cancelled('Update cancelled. No files were changed.');
+      if (checkFailures || blockedUpdates) process.exitCode = 1;
+      return;
+    }
+  }
+
+  info(`Installing ${countLabel(ready.length, 'update')}...`);
+  let updatedSkills = 0;
+  let partialUpdates = 0;
+  let writeFailures = 0;
+  for (const {
+    skill,
+    newContent,
+    newSha,
+    newContentHash,
+    companionFiles,
+    companionFilesHydrationFailed,
+    cacheOwner,
+    cacheRepo,
+    cacheSource,
+  } of ready) {
     const skillAgents = selectedAgents(skill);
     let successfulWrites = 0;
     for (const agent of skillAgents) {
@@ -446,22 +509,20 @@ export async function update(skillName: string | undefined, options: UpdateOptio
 
   console.log();
   if (updatedSkills === 0 && partialUpdates === 0) {
-    error(blockedUpdates > 0
-      ? `Blocked ${blockedUpdates} update(s) due to security risks.`
-      : `Failed to install ${updates.length} update(s).`);
+    error(`Failed to install ${countLabel(ready.length, 'update')}.`);
     process.exit(1);
   }
 
-  if (updatedSkills) success(`Updated ${updatedSkills} skill(s) successfully!`);
-  if (partialUpdates) warn(`${partialUpdates} skill(s) were partially updated. Rerun update to retry.`);
+  if (updatedSkills) success(`Updated ${countLabel(updatedSkills, 'skill')}.`);
+  if (partialUpdates) warn(`Partial updates for ${countLabel(partialUpdates, 'skill')}. Rerun update to retry.`);
   if (blockedUpdates > 0) {
-    warn(`${blockedUpdates} skill update(s) were blocked due to security risks.`);
+    warn(`Blocked ${countLabel(blockedUpdates, 'update')} due to security risks.`);
   }
   if (writeFailures > 0) {
-    warn(`${writeFailures} agent installation(s) could not be updated.`);
+    warn(`${countLabel(writeFailures, 'agent installation')} could not be updated.`);
   }
   if (checkFailures > 0) {
-    warn(`${checkFailures} skill(s) could not be checked completely.`);
+    warn(`${countLabel(checkFailures, 'skill')} could not be checked completely.`);
   }
   if (blockedUpdates > 0 || writeFailures > 0 || checkFailures > 0) {
     process.exit(1);

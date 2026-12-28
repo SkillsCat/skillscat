@@ -3,12 +3,13 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { assertNotAgentBase, getAgentById, getAgentsByIds, getInvalidAgentIds, getSkillPath } from '../utils/agents/agents';
 import { chooseInstallAgents } from '../utils/agents/select';
 import { getValidToken, isAuthenticated } from '../utils/auth/auth';
-import { cancelled, dataTable, error, hint, info, quoteShellArgument, success, terminalText, warn, PromptCancelledError, PromptInputClosedError } from '../utils/core/ui';
+import { countLabel, cancelled, dataTable, error, hint, info, quoteShellArgument, success, terminalText, warn, PromptCancelledError, PromptInputClosedError } from '../utils/core/ui';
 import { confirm, selectMany } from '../utils/core/prompts';
 import { discoverLocalSkills, loadLocalSkill, type LocalSkill } from '../utils/source/local';
 import { getInstalledSkills, recordInstallation } from '../utils/storage/db';
 import { assertSkillFilesSafe, companionFilesAreUpToDate, hasInstallationFiles, writeLocalSkillBundle } from '../utils/storage/skill-files';
 import type { AddOptions } from './add';
+import { assertSeparateDestinations, confirmSecurityRisks, showInstallPlan } from './install-review';
 import { publish } from './publish';
 
 function displayText(value: string): string {
@@ -25,7 +26,7 @@ export async function installLocal(source: string, options: AddOptions): Promise
   const global = options.global === true || Boolean(options.globalAgent?.length);
   const ids = [...(options.agent ?? []), ...(options.globalAgent ?? [])];
   const invalid = getInvalidAgentIds(ids);
-  if (invalid.length) throw new Error(`Invalid agent(s): ${invalid.join(', ')}`);
+  if (invalid.length) throw new Error(`Invalid agent${invalid.length === 1 ? '' : 's'}: ${invalid.join(', ')}`);
   const requestedRoot = resolve(source);
   const excludeDirectories = getInstalledSkills({ reconcile: false }).flatMap((skill) => skill.agents.flatMap((id) => {
     const agent = getAgentById(id);
@@ -55,15 +56,20 @@ export async function installLocal(source: string, options: AddOptions): Promise
     selected = skills.filter((skill) => chosen.has(skill.directory));
   }
 
-  dataTable(`Found ${selected.length} local skill(s):`, ['#', 'Skill', 'Path', 'Description'], selected.map((skill, i) => [
-    String(i + 1), displayText(skill.name), displayText(relative(root, skill.directory) || '.'), displayText(skill.description),
-  ]));
-  if (options.list) return;
+  const needsSelection = !options.skill?.length && !options.yes && skills.length > 1;
+  if (options.list || needsSelection) {
+    dataTable(`Found ${countLabel(selected.length, 'local skill')}:`, ['#', 'Skill', 'Path', 'Description'], selected.map((skill, i) => [
+      String(i + 1), displayText(skill.name), displayText(relative(root, skill.directory) || '.'), displayText(skill.description),
+    ]));
+    if (options.list) return;
+  } else {
+    info(`Found ${countLabel(selected.length, 'local skill')} in ${root}`);
+  }
 
-  if (!options.skill?.length && !options.yes) {
+  if (needsSelection) {
     const answer = await selectMany({
       name: 'skills', message: 'Choose skills to install',
-      choices: skills.map((skill, i) => ({ name: `${i + 1}. ${displayText(skill.name)} (${displayText(relative(root, skill.directory) || '.')})`, value: skill.directory, checked: skills.length === 1 })),
+      choices: skills.map((skill, i) => ({ name: `${i + 1}. ${displayText(skill.name)} (${displayText(relative(root, skill.directory) || '.')})`, value: skill.directory })),
     });
     selected = skills.filter((skill) => answer.includes(skill.directory));
   }
@@ -115,18 +121,10 @@ export async function installLocal(source: string, options: AddOptions): Promise
       assertSkillFilesSafe(directory, skill);
     }
   }
-  for (const path of destinations.keys()) {
-    let parent = dirname(path);
-    while (parent !== dirname(parent)) {
-      if (destinations.has(parent)) {
-        throw new Error('Selected agent installation destinations overlap. Install to these agents separately.');
-      }
-      parent = dirname(parent);
-    }
-  }
-  dataTable(`Installing ${bundles.length} skill(s) to ${agents.length} agent(s) (${global ? 'global' : 'project'}):`,
-    ['#', 'Skill', 'Source'], bundles.map((skill, i) => [String(i + 1), skill.name, relative(root, skill.directory) || '.']));
-  dataTable('Target agents:', ['Agent', 'Destination'], agents.map((agent) => [agent.name, global ? agent.globalPath : join(process.cwd(), agent.projectPath)]));
+  assertSeparateDestinations(destinations);
+  if (!await confirmSecurityRisks(bundles.map((skill) => ({ skill })), options, source, false)) return;
+  showInstallPlan(bundles.map((skill) => ({ name: skill.name, source: relative(root, skill.directory) || '.' })),
+    agents, global, options.force);
   if (!options.yes) {
     if (!await confirm('Install selected skills?', true)) { cancelled('Installation cancelled.'); return; }
   }
@@ -172,9 +170,9 @@ export async function installLocal(source: string, options: AddOptions): Promise
       }
     }
   }
-  if (installed) success(`Installed ${installed} agent installation(s).`);
-  if (skipped) info(`Skipped ${skipped} agent installation(s).`);
-  if (failures) { process.exitCode = 1; warn(`${failures} agent installation(s) failed.`); }
+  if (installed) success(`Installed ${installed} ${installed === 1 ? 'copy' : 'copies'}.`);
+  if (skipped) info(`Skipped ${skipped} existing ${skipped === 1 ? 'copy' : 'copies'}.`);
+  if (failures) { process.exitCode = 1; warn(`${countLabel(failures, 'agent installation')} failed.`); }
   if (available.length) {
     info('Restart your agent or start a new session to use these skills.');
     await guidePublishing(available, options.yes === true || !process.stdin.isTTY || !process.stdout.isTTY);

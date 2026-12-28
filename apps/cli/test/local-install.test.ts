@@ -110,6 +110,7 @@ describe('local installation', () => {
 
   it('cancels empty skill selection before writes', async () => {
     makeSkill('source');
+    makeSkill('another', 'second');
     mockInteractiveTerminal();
     vi.spyOn(inquirer, 'prompt').mockResolvedValue({ skills: [] });
     const result = await runCommand(() => add('.', {}));
@@ -139,7 +140,7 @@ describe('local installation', () => {
   it('rejects missing skill names and invalid agents before writes', async () => {
     makeSkill('source');
     await expect(add('.', { yes: true, skill: ['absent'], agent: ['codex'] })).rejects.toThrow('No local skills found matching');
-    await expect(add('.', { yes: true, agent: ['absent'] })).rejects.toThrow('Invalid agent(s)');
+    await expect(add('.', { yes: true, agent: ['absent'] })).rejects.toThrow('Invalid agent');
     expect(getInstalledSkills()).toEqual([]);
   });
 

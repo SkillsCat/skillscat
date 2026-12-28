@@ -1,7 +1,8 @@
 import { AGENTS, type Agent } from '../utils/agents/agents';
 import { resolveAgentIds } from '../utils/agents/select';
+import { getRegistryUrl } from '../utils/config/config';
 import { fetchSkillSecurity } from '../utils/api/registry';
-import { dataTable, error, hint, info, success, warn } from '../utils/core/ui';
+import { countLabel, dataTable, error, hint, info, quoteShellArgument, success, terminalText, warn } from '../utils/core/ui';
 import {
   auditSkillDirectory,
   hasBlockingSecurityRisk,
@@ -61,10 +62,14 @@ export async function audit(options: AuditOptions = {}): Promise<void> {
     return;
   }
 
+  const registryUrl = getRegistryUrl();
+  let differentRegistry = 0;
   const results: AuditEntryResult[] = [];
   for (const dir of deduped) {
     const slug = dir.tracked?.registrySlug ?? null;
-    const registrySecurity = !options.offline && slug
+    const mismatch = dir.tracked?.registryUrl && dir.tracked.registryUrl !== registryUrl;
+    if (mismatch && !options.offline) differentRegistry++;
+    const registrySecurity = !options.offline && !mismatch && slug
       ? await fetchSkillSecurity(slug)
       : null;
     const report = auditSkillDirectory(dir.path, dir.name, registrySecurity);
@@ -106,14 +111,14 @@ export async function audit(options: AuditOptions = {}): Promise<void> {
         registryStatus: entry.report.registrySecurity?.status ?? null,
       })),
     }, null, 2));
-    if (flagged.length > 0) {
-      process.exit(1);
-    }
+    // Let stdout drain before exiting, even when the report is larger than the pipe buffer.
+    if (flagged.length > 0) process.exitCode = 1;
     return;
   }
 
+  if (differentRegistry) warn(`${countLabel(differentRegistry, 'installation')} ${differentRegistry === 1 ? 'uses' : 'use'} another registry. Only local files were checked for those skills.`);
   dataTable(
-    `Audited ${results.length} installed skill(s):`,
+    `Audited ${countLabel(results.length, 'installed skill')}:`,
     ['Skill', 'Scope', 'Risk', 'Source', 'Top Finding'],
     results.map((entry) => {
       const top = entry.report.findings[0];
@@ -128,17 +133,22 @@ export async function audit(options: AuditOptions = {}): Promise<void> {
   );
 
   if (flagged.length === 0) {
-    success(`All ${results.length} installed skill(s) passed security audit.`);
+    success(`No high or critical risks found in ${countLabel(results.length, 'installed skill')}.`);
     return;
   }
 
-  error(`Found ${flagged.length} skill(s) with high or critical security findings:`);
+  error(`Found ${countLabel(flagged.length, 'skill')} with high or critical security findings:`);
   for (const entry of flagged) {
     warn(`${entry.name} (${entry.path})`);
     for (const finding of entry.report.findings.slice(0, 5)) {
-      console.log(`  - [${finding.severity.toUpperCase()}] ${finding.filePath} (${finding.dimension}): ${finding.reason}`);
+      console.log(terminalText(`  - [${finding.severity.toUpperCase()}] ${finding.filePath} (${finding.dimension}): ${finding.reason}`));
     }
   }
-  hint('Remove a compromised tracked skill:', `npx skillscat remove ${flagged[0].slug || flagged[0].name}`);
+  const first = flagged[0];
+  const args = ['npx', 'skillscat', 'remove'];
+  if (first.scope === 'global') args.push('--global');
+  if (first.agents.length === 1) args.push('--agent', first.agents[0]);
+  args.push('--', first.slug || first.name);
+  hint('Review removal of the first flagged skill', args.map((arg) => quoteShellArgument(arg)).join(' '));
   process.exit(1);
 }
