@@ -21,7 +21,8 @@
   let selectedLocale = $state<LayoutData['locale'] | null>(null);
   const locale = $derived(selectedLocale ?? data.locale);
   $effect(() => { data.locale; selectedLocale = null; });
-  const { session, start: startAuthSession } = createLazyAuthSession();
+  let unloading = false;
+  const { session, start: startAuthSession } = createLazyAuthSession(() => unloading);
   setAuthSession(session);
   const currentUser = $derived.by(() => {
     const sessionUser = resolveSessionUser($session, data.currentUser);
@@ -152,8 +153,12 @@
   // pagehide if the next page is slow. Abort at SvelteKit's navigation hook
   // so a real failure on the current page still reaches reportSessionError.
   let unreadRequest: AbortController | undefined;
-  beforeNavigate(({ willUnload }) => {
-    if (willUnload) unreadRequest?.abort();
+  beforeNavigate(({ willUnload, complete }) => {
+    if (!willUnload) return;
+    unloading = true;
+    unreadRequest?.abort();
+    // Another navigation hook may cancel the departure.
+    void complete.catch(() => { unloading = false; });
   });
 
   // Refresh unread count asynchronously after navigation/session changes without blocking SSR/data.json.
@@ -200,6 +205,7 @@
     };
     const restorePage = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
+      unloading = false;
       if (mustReload) window.location.reload();
       else rememberPathLocale(window.location.pathname, i18n.locale());
     };

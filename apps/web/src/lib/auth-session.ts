@@ -80,7 +80,7 @@ export function reportSessionError(message: string, error: unknown, cancelled: (
   else report();
 }
 
-export function createLazyAuthSession(): LazyAuthSession {
+export function createLazyAuthSession(isUnloading: () => boolean = () => false): LazyAuthSession {
   const store = writable<AuthSessionState>(PENDING_STATE);
 
   const start = (hasSessionHint = false): (() => void) => {
@@ -94,10 +94,12 @@ export function createLazyAuthSession(): LazyAuthSession {
 
     let unsubscribe: (() => void) | undefined;
     let cancelled = false;
+    let moduleLoaded = false;
 
     void import('$lib/auth-client')
       .then(({ useSession }) => {
         if (cancelled) return;
+        moduleLoaded = true;
         unsubscribe = useSession().subscribe((value) => {
           store.set({
             data: value.data,
@@ -108,7 +110,10 @@ export function createLazyAuthSession(): LazyAuthSession {
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        reportSessionError('Failed to load auth client:', error, () => cancelled);
+        // Leaving the document can interrupt the import before pagehide.
+        // Keep real subscription failures and active-page failures visible.
+        const interrupted = !moduleLoaded && error instanceof TypeError && isUnloading();
+        reportSessionError('Failed to load auth client:', error, () => cancelled || (interrupted && isUnloading()));
         store.set({ data: null, isPending: false, error });
       });
 

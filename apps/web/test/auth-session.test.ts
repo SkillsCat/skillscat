@@ -105,6 +105,28 @@ describe('createLazyAuthSession', () => {
     stop();
   });
 
+  it.each([true, false])('retains an interrupted import error when unloading is %s', async unloading => {
+    const failure = new TypeError('Importing a module script failed');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers();
+    // Throw on the first module access so the mock factory itself can load.
+    vi.doMock('$lib/auth-client', () => ({ get useSession() { throw failure; } }));
+    const { session, start } = createLazyAuthSession(() => unloading);
+    const stop = start(true);
+    try {
+      await vi.waitFor(() => expect(get(session).isPending).toBe(false));
+      expect(get(session).error).toBe(failure);
+      vi.runAllTimers();
+      if (unloading) expect(log).not.toHaveBeenCalled();
+      else expect(log).toHaveBeenCalledWith('Failed to load auth client:', failure);
+    } finally {
+      stop();
+      vi.useRealTimers();
+      log.mockRestore();
+      vi.doMock('$lib/auth-client', () => ({ useSession: mocks.useSession }));
+    }
+  });
+
   it('loads the auth client and forwards the real session when hinted', async () => {
     const user = { id: 'user-1', name: 'Ada', email: 'ada@example.com', image: null };
     mocks.useSession.mockReturnValue({
