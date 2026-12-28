@@ -2,17 +2,18 @@ import { CLI_USER_AGENT } from '../version';
 import { error as showError, info as showInfo, success as showSuccess, warn as showWarning, cancelled, details, hint, quoteShellArgument, warn, PromptCancelledError, PromptInputClosedError } from '../utils/core/ui';
 import pc from 'picocolors';
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { relative, resolve, sep } from 'node:path';
-import { getBaseUrl, getValidToken } from '../utils/auth/auth';
+import { basename, relative, resolve, sep } from 'node:path';
+import { getBaseUrl, getPrincipal, getValidToken } from '../utils/auth/auth';
 import { fetchWithTimeout } from '../utils/core/fetch';
-import { confirm } from '../utils/core/prompts';
+import { confirm, selectOne } from '../utils/core/prompts';
 import type { SkillInfo } from '../utils/source/source';
 import { normalizeCompanionRelativePath } from '../utils/storage/skill-files';
 
 interface PublishOptions {
   name?: string;
   org?: string;
-  private?: boolean;  // Force private visibility
+  private?: boolean;
+  public?: boolean;
   description?: string;
   yes?: boolean;  // Skip confirmation
   throwOnError?: boolean; // Let an enclosing batch continue after a failed publication
@@ -29,9 +30,12 @@ interface PreviewResponse {
     description: string | null;
     categories: string[];
     owner: string;
+    ownerType?: 'org' | 'user';
   };
   suggestedVisibility?: 'public' | 'private';
   canPublishPrivate?: boolean;
+  canPublishPublic?: boolean;
+  slugTaken?: boolean;
   warnings?: string[];
   error?: string;
   message?: string;
@@ -56,14 +60,24 @@ const MAX_PUBLISH_FILES = 50;
 const MAX_PUBLISH_FILE_BYTES = 512 * 1024;
 const MAX_PUBLISH_TOTAL_BYTES = 5 * 1024 * 1024;
 const MAX_PUBLISH_PATH_LENGTH = 512;
-const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules']);
+const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', '.wrangler', '.cache', '.svelte-kit']);
 const SKIPPED_FILES = new Set(['.DS_Store', '.skillscat-companion-files.json']);
+
+// The preview uploads file contents too. Refuse common local credential files before either request.
+function checkPublishPath(path: string): void {
+  const name = basename(path).toLowerCase();
+  const environmentFile = /^\.(?:env|dev\.vars)(?:\.|$)/.test(name) && !/\.(?:example|sample|template)$/.test(name);
+  if (environmentFile || /^(?:\.npmrc|\.netrc|\.pypirc|id_(?:rsa|ed25519|ecdsa|dsa))$|\.(?:key|p12|pfx)$/.test(name)) {
+    throw new Error(`Remove the potential credential file “${path}” from the publish bundle before uploading.`);
+  }
+}
 
 function validatePublishFiles(files: PublishFile[]): PublishFile[] {
   if (files.length > MAX_PUBLISH_FILES) throw new Error(`A maximum of ${MAX_PUBLISH_FILES} files can be published at once.`);
   const paths = new Set<string>();
   let totalBytes = 0;
   for (const file of files) {
+    checkPublishPath(file.path);
     if (!file.path || file.path.trim() !== file.path || file.path.length > MAX_PUBLISH_PATH_LENGTH
       || normalizeCompanionRelativePath(file.path) !== file.path || /[\x00-\x1F\x7F]/.test(file.path)
       || paths.has(file.path.toLowerCase())) throw new Error(`Invalid or duplicate companion file path: ${file.path}`);
@@ -96,6 +110,7 @@ function collectSnapshotFiles(skill: SkillInfo): PublishFile[] {
 
 function collectPublishFiles(resolvedPath: string, skillMdPath: string): PublishFile[] {
   if (resolvedPath === skillMdPath) {
+    checkPublishPath(skillMdPath);
     const stat = lstatSync(skillMdPath);
     if (!stat.isFile()) throw new Error('The publish source must be a regular SKILL.md file or a skill directory.');
     if (stat.size > MAX_PUBLISH_FILE_BYTES) throw new Error(`File exceeds the ${MAX_PUBLISH_FILE_BYTES} byte limit: SKILL.md`);
@@ -138,6 +153,7 @@ function collectPublishFiles(resolvedPath: string, skillMdPath: string): Publish
       }
 
       const path = relative(resolvedPath, absolutePath).split(sep).join('/');
+      checkPublishPath(path);
       if (!path || path.length > MAX_PUBLISH_PATH_LENGTH) {
         throw new Error(`Invalid or overly long companion file path: ${path || entry.name}`);
       }
@@ -218,6 +234,10 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
     if (options.throwOnError) throw new PublishError('Publishing failed; installation remains available locally.');
     process.exit(1);
   }
+  if (options.private && options.public) {
+    showError('Choose either --private or --public.');
+    fail();
+  }
   // Check authentication/session validity
   const token = await getValidToken();
   if (!token) {
@@ -264,22 +284,45 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
 
     const { preview, warnings, suggestedVisibility, canPublishPrivate } = previewResult;
 
+    if (previewResult.slugTaken) {
+      showError(`The slug ${preview.slug} is taken. Choose a different name with --name.`);
+      fail();
+    }
+
     if (canPublishPrivate === false) {
       showError('Cannot publish: identical content already exists as a public skill.');
       console.log(pc.dim('Update the skill content or install the existing public skill instead.'));
       fail();
     }
 
-    // Determine final visibility
-    // - If --private flag is set, use private (if allowed)
-    // - Otherwise use suggested visibility from API
-    let visibility: 'public' | 'private';
+    const canPublishPublic = suggestedVisibility === 'public' && previewResult.canPublishPublic !== false;
+    const organization = preview.ownerType === 'org' || Boolean(options.org) || canPublishPublic || getPrincipal()?.type === 'org';
+    if (options.public && !canPublishPublic) {
+      showError('Public uploads require a verified GitHub organization. Use --private to restrict access.');
+      fail();
+    }
 
-    if (options.private) {
-      visibility = 'private';
-    } else {
-      // Use suggested visibility (public if org connected to GitHub, private otherwise)
-      visibility = suggestedVisibility || 'private';
+    let visibility: 'public' | 'private' = options.public ? 'public' : 'private';
+    if (canPublishPublic && !options.private && !options.public) {
+      if (options.yes || !process.stdin.isTTY || !process.stdout.isTTY) {
+        showError(`Choose --private or --public for ${preview.slug}. Nothing was published.`);
+        fail();
+      }
+      hint('Publish to', preview.slug);
+      const selected = await selectOne({
+        name: 'visibility',
+        message: 'Who can install this skill?',
+        choices: [
+          { value: 'private', name: 'Private', description: 'Organization members and direct recipients' },
+          { value: 'public', name: 'Public', description: 'Anyone can read and install the entire bundle' },
+          { value: 'cancel', name: 'Cancel' },
+        ],
+      });
+      if (selected !== 'private' && selected !== 'public') {
+        cancelled();
+        return;
+      }
+      visibility = selected;
     }
 
     // Show preview box
@@ -287,8 +330,12 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
       ['Name', preview.name], ['Slug', preview.slug], ['Description', options.description?.trim() || preview.description || '(none)'],
       ['Categories', preview.categories.length ? preview.categories.join(', ') : '(auto-classified)'],
       ['Visibility', visibility],
+      ['Files', String(publishFiles.length)],
+      ['Access', visibility === 'public' ? 'Anyone can read and install' : organization ? 'Organization members and direct recipients' : 'You and direct recipients'],
     ]);
     console.log();
+
+    if (visibility === 'public') showWarning('Anyone can read every file in this bundle.');
 
     // Show warnings
     if (warnings && warnings.length > 0) {
@@ -304,7 +351,7 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
 
     // Confirm unless --yes flag is provided
     if (!options.yes) {
-      if (!await confirm(`Publish ${preview.slug}?`)) {
+      if (!await confirm(`Publish ${preview.slug} as ${visibility}?`)) {
         cancelled();
         return;
       }
@@ -322,6 +369,7 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
       formData.append('files', new Blob([file.content], { type: 'text/plain' }), file.path);
     }
     formData.append('name', options.name || preview.name);
+    formData.append('expected_slug', preview.slug);
     formData.append('visibility', visibility);
 
     if (options.org) {
@@ -359,7 +407,7 @@ export async function publish(skillPath: string, options: PublishOptions): Promi
     const fields: Array<[string, string]> = [['Slug', result.slug || preview.slug], ['Visibility', visibility]];
     if (result.categories?.length) fields.push(['Categories', result.categories.join(', ')]);
     details('Published skill', fields);
-    hint('To install this skill:', `npx skillscat add ${quoteShellArgument(result.slug || preview.slug)}`);
+    hint('To install this skill:', `npx skillscat add ${quoteShellArgument(result.slug || preview.slug)}${visibility === 'private' ? ' --private' : ''}`);
   } catch (error) {
     if (error instanceof PublishError || error instanceof PromptCancelledError || error instanceof PromptInputClosedError) throw error;
     showError('Failed to connect to registry.');

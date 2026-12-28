@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { configureAuth, configureRegistry, createWorkspace, resetTestCacheDir, resetTestConfigDir } from './helpers/env';
-import { runCommand } from './helpers/output';
+import { mockInteractiveTerminal, runCommand } from './helpers/output';
 
 const REGISTRY_URL = process.env.SKILLSCAT_TEST_REGISTRY_URL || 'http://localhost:3000/registry';
 const TEST_TOKEN = process.env.SKILLSCAT_TEST_TOKEN || 'sk_test_local_token';
@@ -2530,6 +2530,64 @@ describe('CLI commands with mocked network', () => {
     expect(uploadCalled).toBe(false);
   });
 
+  it('requires an audience before a verified organization can publish, even with --yes', async () => {
+    const skillDir = join(process.cwd(), 'org-skill');
+    mkdirSync(skillDir);
+    writeFileSync(join(skillDir, 'SKILL.md'), SKILL_MD_V1, 'utf-8');
+    const published: FormDataEntryValue[] = [];
+    let verified = true;
+    let taken = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = toUrlString(input);
+      if (url.endsWith('/api/skills/upload/preview')) {
+        return mockResponse({
+          success: true,
+          preview: { name: 'Test Skill', slug: 'acme/test', categories: [], owner: 'acme', ownerType: 'org' },
+          suggestedVisibility: verified ? 'public' : 'private',
+          slugTaken: taken, canPublishPrivate: !taken, canPublishPublic: verified && !taken,
+        }, 200);
+      }
+      if (url.endsWith('/api/skills/upload')) {
+        published.push((init?.body as FormData).get('visibility')!);
+        return mockResponse({ success: true, slug: 'acme/test', categories: [] }, 200);
+      }
+      throw new Error(`Unexpected request ${url}`);
+    }));
+    const { publish } = await import('../src/commands/publish');
+    const blocked = await runCommand(() => publish(skillDir, { yes: true }));
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.stderr).toContain('--private or --public');
+    expect(published).toEqual([]);
+
+    const privateResult = await runCommand(() => publish(skillDir, { yes: true, private: true }));
+    expect(privateResult.exitCode).toBeNull();
+    expect(privateResult.stdout).toContain('Organization members and direct recipients');
+    expect(privateResult.stdout).toContain('acme/test --private');
+    const publicResult = await runCommand(() => publish(skillDir, { yes: true, public: true }));
+    expect(publicResult.exitCode).toBeNull();
+    expect(publicResult.stdout).toContain('Anyone can read');
+    expect(published).toEqual(['private', 'public']);
+
+    mockInteractiveTerminal();
+    const prompts = await import('../src/utils/core/prompts');
+    const choice = vi.spyOn(prompts, 'selectOne').mockResolvedValueOnce('cancel').mockResolvedValueOnce('private');
+    const confirm = vi.spyOn(prompts, 'confirm').mockResolvedValueOnce(true);
+    const cancelled = await runCommand(() => publish(skillDir, {}));
+    expect(cancelled.exitCode).toBeNull();
+    expect(choice.mock.calls[0][0].choices[0].value).toBe('private');
+    expect(confirm).not.toHaveBeenCalled();
+    expect((await runCommand(() => publish(skillDir, {}))).exitCode).toBeNull();
+    expect(confirm).toHaveBeenCalledWith('Publish acme/test as private?');
+    expect(published).toEqual(['private', 'public', 'private']);
+
+    verified = false;
+    expect((await runCommand(() => publish(skillDir, { public: true, yes: true }))).exitCode).toBe(1);
+    taken = true;
+    const duplicate = await runCommand(() => publish(skillDir, { private: true, yes: true }));
+    expect(duplicate.stderr).toContain('--name');
+    expect(published).toEqual(['private', 'public', 'private']);
+  });
+
   it('uses --name consistently for preview and upload', async () => {
     const skillDir = join(process.cwd(), 'renamed-skill');
     mkdirSync(skillDir, { recursive: true });
@@ -2560,6 +2618,7 @@ describe('CLI commands with mocked network', () => {
       }
       if (url.endsWith('/api/skills/upload')) {
         const form = init?.body as FormData;
+        expect(form.get('expected_slug')).toBe('acme/cli-override');
         uploadedName = form.get('name');
         uploadedOrg = form.get('org');
         uploadedFiles = await Promise.all(form.getAll('files').map(async (entry) => ({

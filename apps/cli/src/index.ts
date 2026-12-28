@@ -51,6 +51,7 @@ program
   .option('-g, --global', 'Install to user directory instead of project')
   .option('-a, --agent <agents...>', 'Target specific agents (e.g., claude-code, cursor, agents)')
   .option('--global-agent <agents...>', 'Shortcut for --global --agent <agents...> (e.g., codex, claude, opencode)')
+  .option('--private', 'Require a private registry skill by exact slug, with no repository fallback')
   .option('-r, --repo', 'Treat <source> as a repository instead of an exact published skill slug')
   .option('-s, --skill <skills...>', 'Install specific skills by name or relative path')
   .option('-l, --list', 'List available skills without installing')
@@ -171,9 +172,10 @@ program
   .description('Publish a skill to SkillsCat')
   .option('-n, --name <name>', 'Skill name')
   .option('-o, --org <org>', 'Publish under an organization')
-  .option('-p, --private', 'Force private visibility (default: public if org connected to GitHub)')
+  .addOption(new Option('-p, --private', 'Restrict access to the owner, team members and direct recipients').conflicts('public'))
+  .addOption(new Option('--public', 'Publish for anyone to install (verified GitHub organizations only)').conflicts('private'))
   .option('-d, --description <desc>', 'Skill description')
-  .option('-y, --yes', 'Skip confirmation prompt')
+  .option('-y, --yes', 'Skip confirmation. For verified organizations, specify --private or --public')
   .action(publish);
 
 // Submit command
