@@ -1,5 +1,6 @@
 import type { Actions, PageServerLoad } from './$types';
 import { getGithubIndexDefault, githubManagementActions } from '$lib/server/skill/github-management';
+import { parsePrivateSkillQuery } from '$lib/server/auth/private-skills';
 import { error } from '@sveltejs/kit';
 import {
   DEFAULT_USER_SKILLS_LIMIT,
@@ -20,21 +21,27 @@ export const load: PageServerLoad = async ({ locals, platform, url }) => {
   }
 
   const view = parseUserSkillsView(url.searchParams.get('view'));
+  const query = view === 'private' ? parsePrivateSkillQuery(url.searchParams.get('q')) : '';
+  const params = new URLSearchParams();
+  if (view !== 'owned') params.set('view', view);
+  if (query) params.set('q', query);
   const [result, indexDefault] = await Promise.all([
     loadUserSkillsPage(db, session.user.id, {
       page: parseUserSkillsPage(url.searchParams.get('page')),
       limit: DEFAULT_USER_SKILLS_LIMIT,
       view,
+      query,
     }),
-    getGithubIndexDefault(db, session.user.id),
+    view === 'owned' ? getGithubIndexDefault(db, session.user.id) : null,
   ]);
 
   return {
     ...result,
     indexDefault,
+    query,
     pagination: {
       ...result.pagination,
-      baseUrl: view === 'submitted' ? '/user/skills?view=submitted' : '/user/skills',
+      baseUrl: params.size ? `/user/skills?${params}` : '/user/skills',
     },
   };
 };

@@ -20,6 +20,23 @@ export interface CurrentUser {
 }
 
 // ========== Skill Types ==========
+export interface SettingsSkill {
+  privateOrganization?: boolean;
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  visibility: 'public' | 'private' | 'unlisted';
+  sourceType?: string;
+  stars: number;
+  updatedAt?: number;
+  access?: {
+    source: 'personal' | 'organization' | 'shared';
+    level: 'manage' | 'write' | 'read';
+    expiresAt: number | null;
+  };
+}
+
 export interface SkillCardData {
   id: string;
   name: string;

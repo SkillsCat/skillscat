@@ -1,8 +1,11 @@
+import type { SettingsSkill } from '$lib/types';
+import { buildPrivateSkillGrants, parsePrivateSkillQuery, PRIVATE_SKILL_MATCH } from './auth/private-skills';
+
 export const DEFAULT_USER_SKILLS_PAGE = 1;
 export const DEFAULT_USER_SKILLS_LIMIT = 20;
 export const MAX_USER_SKILLS_LIMIT = 100;
 
-export type UserSkillsView = 'owned' | 'submitted';
+export type UserSkillsView = 'owned' | 'submitted' | 'private';
 
 interface UserSkillRow {
   id: string;
@@ -15,16 +18,7 @@ interface UserSkillRow {
   updated_at: number;
 }
 
-export interface UserSkillListItem {
-  id: string;
-  name: string;
-  slug: string;
-  description: string;
-  visibility: 'public' | 'private' | 'unlisted';
-  sourceType: string;
-  stars: number;
-  updatedAt: number;
-}
+export type UserSkillListItem = SettingsSkill & { sourceType: string; updatedAt: number };
 
 export interface UserSkillsPageResult {
   skills: UserSkillListItem[];
@@ -40,7 +34,7 @@ export interface UserSkillsPageResult {
 
 export function parseUserSkillsPage(raw: string | null): number {
   const parsed = Number.parseInt(raw || String(DEFAULT_USER_SKILLS_PAGE), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_USER_SKILLS_PAGE;
+  if (!Number.isSafeInteger(parsed * MAX_USER_SKILLS_LIMIT) || parsed <= 0) return DEFAULT_USER_SKILLS_PAGE;
   return parsed;
 }
 
@@ -51,7 +45,7 @@ export function parseUserSkillsLimit(raw: string | null): number {
 }
 
 export function parseUserSkillsView(raw: string | null): UserSkillsView {
-  return raw === 'submitted' ? 'submitted' : 'owned';
+  return raw === 'submitted' || raw === 'private' ? raw : 'owned';
 }
 
 function mapSkillRow(row: UserSkillRow): UserSkillListItem {
@@ -67,6 +61,8 @@ function mapSkillRow(row: UserSkillRow): UserSkillListItem {
   };
 }
 
+const VISIBLE_SUBMISSION_SQL = "s.visibility = 'public' AND s.github_hidden_visibility IS NULL";
+
 async function loadSubmittedCount(db: D1Database, userId: string): Promise<number> {
   // Count with the same JOIN + visibility filter as the submitted list so
   // the tab badge, pagination, and infinite scroll share one total.
@@ -75,7 +71,7 @@ async function loadSubmittedCount(db: D1Database, userId: string): Promise<numbe
     FROM skill_submissions ss
     INNER JOIN skills s ON s.id = ss.skill_id
     WHERE ss.user_id = ?
-      AND s.visibility = 'public'
+      AND ${VISIBLE_SUBMISSION_SQL}
   `)
     .bind(userId)
     .first<{ count: number }>();
@@ -90,10 +86,74 @@ export async function loadUserSkillsPage(
     page: number;
     limit: number;
     view: UserSkillsView;
+    query?: string | null;
   }
 ): Promise<UserSkillsPageResult> {
   const { page, limit, view } = options;
   const offset = (page - 1) * limit;
+
+  if (view === 'private') {
+    const grants = buildPrivateSkillGrants({ userId, orgId: null }, Date.now());
+    if (!grants) throw new Error('Private skills require a user');
+    const query = parsePrivateSkillQuery(options.query).toLowerCase();
+    const params = query ? [...grants.params, query, query, query] : grants.params;
+    type Access = NonNullable<UserSkillListItem['access']>;
+    type PrivateSkillRow = UserSkillRow & {
+      org_visibility: 'private' | 'public' | null;
+      source: Access['source'];
+      access: Access['level'];
+      expires_at: number | null;
+      total: number;
+    };
+
+    // A permanent read grant must not turn a temporary write grant into a
+    // permanent one. Pick one entire row, preferring stronger, then longer access.
+    const candidates = `WITH grants AS (${grants.sql}), ranked AS (
+      SELECT skill_id, source, access, expires_at, ROW_NUMBER() OVER (
+        PARTITION BY skill_id ORDER BY
+          CASE access WHEN 'manage' THEN 1 WHEN 'write' THEN 2 ELSE 3 END,
+          expires_at IS NULL DESC, expires_at DESC, source
+      ) AS priority FROM grants
+    ), eligible AS (
+      SELECT r.skill_id, r.source, r.access, r.expires_at, s.updated_at
+      FROM ranked r CROSS JOIN skills s ON s.id = r.skill_id
+      WHERE r.priority = 1 AND ${grants.visible} ${query ? `AND ${PRIVATE_SKILL_MATCH}` : ''}
+    )`;
+    const [results, totalSubmitted] = await Promise.all([
+      db.prepare(`
+        ${candidates}, page AS (
+          SELECT skill_id, source, access, expires_at, updated_at, COUNT(*) OVER () AS total
+          FROM eligible ORDER BY updated_at DESC, skill_id DESC LIMIT ? OFFSET ?
+        )
+        SELECT s.id, s.name, s.slug, s.description, s.visibility, s.source_type, s.stars,
+          p.updated_at, p.source, p.access, p.expires_at, p.total, o.visibility AS org_visibility
+        FROM page p CROSS JOIN skills s ON s.id = p.skill_id
+        LEFT JOIN organizations o ON p.access = 'manage' AND o.id = s.org_id
+        ORDER BY p.updated_at DESC, p.skill_id DESC
+      `).bind(...params, limit, offset).all<PrivateSkillRow>(),
+      loadSubmittedCount(db, userId),
+    ]);
+    const totalItems = results.results[0]?.total ?? (offset
+      ? (await db.prepare(`${candidates} SELECT COUNT(*) AS count FROM eligible`)
+        .bind(...params).first<{ count: number }>())?.count ?? 0
+      : 0);
+
+    return {
+      skills: results.results.map(row => ({
+        ...mapSkillRow(row),
+        ...(row.org_visibility === 'private' ? { privateOrganization: true } : {}),
+        access: { source: row.source, level: row.access, expiresAt: row.expires_at },
+      })),
+      view,
+      totalSubmitted,
+      pagination: {
+        currentPage: page,
+        totalPages: Math.ceil(totalItems / limit),
+        totalItems,
+        itemsPerPage: limit,
+      },
+    };
+  }
 
   if (view === 'submitted') {
     const [results, totalSubmitted] = await Promise.all([
@@ -111,7 +171,7 @@ export async function loadUserSkillsPage(
         FROM skill_submissions ss
         INNER JOIN skills s ON s.id = ss.skill_id
         WHERE ss.user_id = ?
-          AND s.visibility = 'public'
+          AND ${VISIBLE_SUBMISSION_SQL}
         ORDER BY ss.indexed_at DESC, ss.skill_id DESC
         LIMIT ? OFFSET ?
       `)
