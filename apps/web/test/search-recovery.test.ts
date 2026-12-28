@@ -4,6 +4,7 @@ import { processRecommendPrecomputeBatch, processSearchPrecomputeBatch, seedMiss
 import {
   buildMarkSearchDocumentDirtyStatement,
   buildRemoveSearchDocumentStatements,
+  buildSearchWriteBatch,
   markSearchDirty,
   markSearchDirtyBatch,
 } from '../src/lib/server/ranking/search-precompute';
@@ -236,6 +237,46 @@ describe('search indexing under backlog', () => {
         expect(changed).toMatchObject({ created: 100, updated: 200 });
         expect(changed!.source).not.toBe('stale');
         expect(Number(changed!.weight)).toBeGreaterThan(0);
+      }
+    } finally { sqlite.close(); }
+  });
+
+  it('replaces postings using the entire skill and token pair and keeps stale or untouched rows intact', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    try {
+      const ids = ['a', 'ab', 'x"y', 'empty', 'stale', 'untouched'];
+      const seed = sqlite.prepare('INSERT INTO skills(id,name,slug) VALUES (?,?,?)');
+      for (const id of ids) seed.run(id, 'Example', 'owner/' + id);
+      sqlite.exec(`
+        INSERT INTO skill_search_state(skill_id,updated_at) SELECT id,100 FROM skills;
+        INSERT INTO skill_search_terms(skill_id,term,created_at)
+          SELECT id,'bc',1 FROM skills UNION ALL SELECT id,'shared',1 FROM skills;
+        INSERT INTO skill_search_prefixes(skill_id,prefix,created_at)
+          SELECT skill_id,term,1 FROM skill_search_terms;
+      `);
+      const byId: Record<string, string[]> = {
+        a: ['shared'], ab: ['c'], 'x"y': ['shared', '123', '漢字', 'null', 'x"y'], empty: [], stale: ['discard'],
+      };
+      const writes = Object.entries(byId).map(([skillId, values]) => ({
+        skillId, revision: skillId === 'stale' ? 99 : 100, tier: 'hot', algoVersion: 'v1', score: 1,
+        document: {
+          terms: values.map(term => ({ term, source: 'name', weight: 1 })),
+          prefixes: values.map(prefix => ({ prefix, source: 'name', weight: 1 })),
+        },
+      }));
+      await db.batch(buildSearchWriteBatch(db, writes, 200));
+      for (const [table, key] of [['terms','term'], ['prefixes','prefix']]) {
+        const values = sqlite.prepare(`SELECT ${key} AS value FROM skill_search_${table} WHERE skill_id=?`);
+        for (const id of ids) {
+          const expected = id === 'untouched' || id === 'stale' ? ['bc', 'shared'] : byId[id];
+          expect(values.all(id).map(row => row.value).sort()).toEqual([...expected].sort());
+        }
+        expect(sqlite.prepare(`SELECT created_at FROM skill_search_${table}
+          WHERE skill_id='a' AND ${key}='shared'`).get()?.created_at).toBe(1);
+        const q = queries.find(item => item.sql.includes(`DELETE FROM skill_search_${table}`))!;
+        const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(row => row.detail).join('\n');
+        expect(plan).toContain(`SEARCH skill_search_${table} USING INDEX skill_search_${table}_skill_idx`);
+        expect(q.sql).not.toMatch(/AND\s+\(skill_id, (term|prefix)\) NOT IN/);
       }
     } finally { sqlite.close(); }
   });

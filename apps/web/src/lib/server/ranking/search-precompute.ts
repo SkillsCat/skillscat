@@ -511,8 +511,10 @@ function buildBatchReplace(
   rows: Array<[string, number, Array<[string, string, number]>]>,
   now: number
 ) {
-  // Keep unchanged entries (and their secondary indexes) in place. A category
-  // edit can leave nearly every term and prefix in the document unchanged.
+  // Keep unchanged entries and their secondary indexes. SQLite checks a
+  // row-valued NOT IN for partial NULL matches by walking the replacement
+  // list on each miss. A JSON array is a single non-null, unambiguous key,
+  // so obsolete entries can use a scalar lookup even for large edits.
   const documents = `WITH documents AS MATERIALIZED (
     SELECT s.id, json_extract(d.value, '$[2]') AS entries ${CURRENT_DOCUMENTS}
   )`;
@@ -522,8 +524,8 @@ function buildBatchReplace(
       ${documents}
       DELETE FROM ${table} INDEXED BY ${table}_skill_idx
       WHERE skill_id IN (SELECT id FROM documents)
-        AND (skill_id, ${column}) NOT IN (
-          SELECT docs.id, json_extract(entry.value, '$[0]')
+        AND json_array(skill_id, ${column}) NOT IN (
+          SELECT json_array(docs.id, json_extract(entry.value, '$[0]'))
           FROM documents docs CROSS JOIN json_each(docs.entries) entry
         )
     `).bind(payload),
