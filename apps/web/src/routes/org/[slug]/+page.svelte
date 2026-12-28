@@ -330,7 +330,7 @@
       // The old retry button was unmounted. Don't steal focus if the user
       // moved elsewhere while the page loaded.
       if (requestedSlug === slug && profile?.isConnected && document.activeElement === document.body) {
-        profile.querySelector<HTMLElement>(error ? '.error-actions button' : '.org-header h1')?.focus();
+        profile.querySelector<HTMLElement>(error ? '.error-actions a' : '.org-header h1')?.focus();
       }
     }
   }
@@ -407,8 +407,13 @@
       title={errorTitle}
       message={errorMessage}
       primaryActionText={isTemporaryFailure ? messages.common.tryAgain : messages.common.browseSkills}
-      primaryActionClick={isTemporaryFailure ? loadOrg : undefined}
-      primaryActionHref={isTemporaryFailure ? undefined : '/trending'}
+      primaryActionClick={isTemporaryFailure ? (event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        void loadOrg();
+      } : undefined}
+      primaryActionHref={isTemporaryFailure ? page.url.pathname + page.url.search : '/trending'}
+      primaryActionReload={isTemporaryFailure}
       secondaryActionText={messages.common.goBack}
       secondaryActionClick={() => history.back()}
     />

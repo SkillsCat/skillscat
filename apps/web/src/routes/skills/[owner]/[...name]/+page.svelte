@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { rightsCopy } from '$lib/i18n/rights';
   import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
@@ -1626,8 +1627,8 @@
     message={errorMessage}
     fullPage
     primaryActionText={isTemporaryFailure ? messages.common.tryAgain : messages.common.browseSkills}
-    primaryActionClick={isTemporaryFailure ? retryCurrentPage : undefined}
-    primaryActionHref={isTemporaryFailure ? undefined : i18n.href('/trending')}
+    primaryActionHref={isTemporaryFailure ? page.url.pathname + page.url.search : i18n.href('/trending')}
+    primaryActionReload={isTemporaryFailure}
     secondaryActionText={isTemporaryFailure ? messages.common.browseSkills : undefined}
     secondaryActionHref={isTemporaryFailure ? i18n.href('/trending') : undefined}
   />
