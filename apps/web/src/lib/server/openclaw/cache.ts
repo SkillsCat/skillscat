@@ -15,6 +15,7 @@ import {
   getRegistryRepoCacheKey,
   getRegistrySkillCacheInvalidationKeys,
   getSkillPageCacheInvalidationKeys,
+  getSkillFilesCacheKey,
   getSkillSourceCacheKey,
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
 } from '$lib/server/cache/keys';
@@ -362,6 +363,7 @@ export async function invalidateOpenClawSkillCaches(
   const cacheKeys = [
     ...getRegistrySkillCacheInvalidationKeys(nativeSlug),
     ...getSkillDetailCacheKeys(nativeSlug),
+    getSkillFilesCacheKey(nativeSlug),
     `api:skill-files:${nativeSlug}`,
     `skill:${skillId}`,
     ...getOnlineRecommendCacheKeys(skillId),

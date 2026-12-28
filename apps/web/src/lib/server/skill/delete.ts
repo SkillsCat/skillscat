@@ -1,3 +1,4 @@
+import { matchesSkillObject } from '$lib/server/skill/r2-object';
 import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
 import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
 import { getPublicSkillDownloadCacheKey, getPublicSkillFileCacheKey } from '$lib/server/cache/keys';
@@ -166,7 +167,7 @@ async function listAllObjects(r2: R2Bucket, prefix: string): Promise<R2Object[]>
   let cursor: string | undefined;
 
   do {
-    const listed = await r2.list({ prefix, cursor });
+    const listed = await r2.list({ prefix, cursor, include: ['customMetadata'] });
     objects.push(...listed.objects);
     cursor = listed.truncated ? listed.cursor : undefined;
   } while (cursor);
@@ -176,7 +177,8 @@ async function listAllObjects(r2: R2Bucket, prefix: string): Promise<R2Object[]>
 
 async function deleteR2Artifacts(
   r2: R2Bucket | undefined,
-  plan: { prefixes: string[]; keys: string[] }
+  plan: { prefixes: string[]; keys: string[] },
+  skill?: DeleteSkillArtifactsInput['skill']
 ): Promise<void> {
   if (!r2) return;
 
@@ -186,7 +188,7 @@ async function deleteR2Artifacts(
     if (!prefix) continue;
     const objects = await listAllObjects(r2, prefix);
     for (const object of objects) {
-      keysToDelete.add(object.key);
+      if (!skill || matchesSkillObject(object, skill.sourceType, skill.id)) keysToDelete.add(object.key);
     }
   }
 
@@ -302,7 +304,7 @@ export async function deleteSkillArtifactsAndInvalidateCaches(
       plan.keys = await excludeUploadKeys(db, plan.keys);
     }
     const cleanupResults = await Promise.allSettled([
-      deleteR2Artifacts(r2, plan),
+      deleteR2Artifacts(r2, plan, skill),
       // Derived highlighted README HTML (all versions) for this skill.
       deleteR2Artifacts(r2, { prefixes: [buildHighlightedReadmeR2Prefix(skill.id)], keys: [] }),
       ...(input.upstreamRemoval && r2 && skillRow ? [deleteGithubArchives(r2, skill.id, skillRow.created_at)] : []),

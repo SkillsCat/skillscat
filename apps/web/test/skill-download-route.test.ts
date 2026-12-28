@@ -1,3 +1,4 @@
+import { unzipSync } from 'fflate';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -55,7 +56,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.resolveSkillSourceInfo.mockResolvedValue({
     skill: privateSkill,
-    cacheControl: 'private, no-cache',
+    cacheControl: 'private, no-store',
     cacheStatus: 'BYPASS',
     status: 200,
   });
@@ -106,7 +107,7 @@ describe('private skill download route', () => {
     } as never);
 
     expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toBe('private, no-cache');
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
     expect(response.headers.get('cdn-cache-control')).toBe('no-store');
     expect(response.headers.get('vary')).toBe('Authorization');
     expect(response.headers.get('x-cache')).toBe('BYPASS');
@@ -114,6 +115,38 @@ describe('private skill download route', () => {
     expect(mocks.getCachedBinary).not.toHaveBeenCalled();
     expect(new TextDecoder().decode(await response.arrayBuffer())).toContain('# Private archive');
     expect(mocks.enqueueSkillMetric).toHaveBeenCalledTimes(1);
+  });
+
+  it('downloads the exact private bundle, including nested UTF-8 paths, and never records a partial download', async () => {
+    const storage = platform();
+    const path = '资料/demo..csv';
+    mocks.resolveSkillSourceInfo.mockResolvedValue({
+      skill: { ...privateSkill, file_structure: JSON.stringify({ files: [
+        { path: 'SKILL.md', type: 'text' }, { path, type: 'text' },
+      ] }) },
+      cacheControl: 'private, no-store', cacheStatus: 'BYPASS', status: 200,
+    });
+    const { GET } = await import('../src/routes/api/skills/[slug]/download/+server');
+    const download = () => GET({
+      params: { slug: privateSkill.slug }, platform: storage.value, locals: {},
+      request: new Request('https://skills.cat/api/skills/acme%2Fprivate-skill/download'),
+    } as never);
+    let missing = false;
+    storage.value.env.R2 = {
+      get: async (key: string) => key.endsWith(path) && missing ? null : ({
+        customMetadata: { skillId: privateSkill.id },
+        text: async () => key.endsWith(path) ? '甲,乙' : '# Current',
+      }),
+    } as unknown as R2Bucket;
+    const response = await download();
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    expect(Object.keys(files)).toEqual(['SKILL.md', path]);
+    expect(new TextDecoder().decode(files[path])).toBe('甲,乙');
+    missing = true;
+    await expect(download()).rejects.toMatchObject({ status: 503 });
+    expect(mocks.enqueueSkillMetric).toHaveBeenCalledTimes(1);
+    expect(mocks.getCachedBinary).not.toHaveBeenCalled();
   });
 
   it('uses the versioned binary cache only for public downloads', async () => {

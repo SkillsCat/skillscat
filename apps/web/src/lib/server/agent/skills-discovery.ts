@@ -1,3 +1,4 @@
+import { readSkillObject } from '$lib/server/skill/r2-object';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { getCached, getCachedText } from '$lib/server/cache';
 import { AGENT_SKILLS_DISCOVERY_INDEX_CACHE_KEY } from '$lib/server/cache/keys';
@@ -218,7 +219,7 @@ async function loadArtifactContent(
           : [];
 
       for (const key of keys) {
-        const object = await r2.get(key);
+        const object = await readSkillObject(r2, key, skill.sourceType, skill.id);
         if (object) return await object.text();
       }
     } catch {

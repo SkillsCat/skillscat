@@ -106,7 +106,8 @@ export function createStoredZip(
       path: file.path.replace(/^\/+/, ''),
       content: TEXT_ENCODER.encode(file.content),
     }))
-    .filter((file) => Boolean(file.path) && !file.path.includes('..') && !file.path.includes('\\'));
+    .filter(({ path }) => !/[\\:\x00-\x1f\x7f]/.test(path)
+      && path.split('/').every((part) => part && part !== '.' && part !== '..'));
 
   const zipTimestamp = getZipTimestamp(options?.modifiedAt);
   const dosTime =
@@ -132,7 +133,7 @@ export function createStoredZip(
     const localView = new DataView(localHeader.buffer);
     localView.setUint32(0, 0x04034b50, true);
     localView.setUint16(4, 20, true);
-    localView.setUint16(6, 0, true);
+    localView.setUint16(6, 0x800, true); // UTF-8 filenames
     localView.setUint16(8, 0, true);
     localView.setUint16(10, dosTime, true);
     localView.setUint16(12, dosDate, true);
@@ -148,7 +149,7 @@ export function createStoredZip(
     centralView.setUint32(0, 0x02014b50, true);
     centralView.setUint16(4, 20, true);
     centralView.setUint16(6, 20, true);
-    centralView.setUint16(8, 0, true);
+    centralView.setUint16(8, 0x800, true);
     centralView.setUint16(10, 0, true);
     centralView.setUint16(12, dosTime, true);
     centralView.setUint16(14, dosDate, true);

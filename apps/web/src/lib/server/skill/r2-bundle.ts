@@ -16,6 +16,7 @@ export interface BundleSelectionResult<TFile extends { path: string }> {
 }
 
 interface RawFileStructure {
+  fileTree?: FileNode[];
   files?: Array<{
     path?: string | null;
     type?: string | null;
@@ -91,6 +92,12 @@ export function buildBundleExpectationFromRawFileStructure(fileStructureRaw: str
 
   try {
     const parsed = JSON.parse(fileStructureRaw) as RawFileStructure;
+    // Uploaded bundles historically contained only a directory tree. These
+    // files were accepted as text, including extensionless and .csv files.
+    if (!parsed.files?.length && Array.isArray(parsed.fileTree)) {
+      const paths = dedupePaths(flattenFileTree(parsed.fileTree));
+      if (paths.length > 0) return { paths, structured: true };
+    }
     const paths = dedupePaths((parsed.files || [])
       .filter((file) => {
         if (file.type === 'binary') return false;
@@ -197,7 +204,10 @@ export function chooseBestR2Bundle<TFile extends { path: string }>(
   }
 
   return {
-    files: best.files,
+    // A legacy prefix can also contain a previous version or a nested skill.
+    files: expectation.structured
+      ? best.files.filter((file) => expectedPaths.includes(normalizeBundlePath(file.path)))
+      : best.files,
     complete: bestComplete || (effectiveExpectedCount === 0 && bestHasSkillMd),
   };
 }

@@ -1,3 +1,4 @@
+import { readSkillObject } from '$lib/server/skill/r2-object';
 import { getReadmeOpeningSource, LONG_README_LENGTH, README_OPENING_LIMIT, README_SAMPLE_LIMIT } from '$lib/markdown/readme-opening';
 import type { SkillDetail } from '$lib/types';
 import { buildGithubSkillR2Keys, buildUploadSkillR2Key } from '$lib/skill-path';
@@ -6,7 +7,7 @@ import type { DbEnv } from '$lib/server/db/shared/types';
 export type SkillReadmeLookupInput = Pick<
   SkillDetail,
   'slug' | 'name' | 'repoOwner' | 'repoName' | 'skillPath' | 'sourceType'
->;
+> & { id?: string };
 
 export async function loadSkillReadmeFromR2(
   env: Pick<DbEnv, 'R2'>,
@@ -19,7 +20,7 @@ export async function loadSkillReadmeFromR2(
     ? [buildUploadSkillR2Key(skill.slug, 'SKILL.md')].filter(Boolean)
     : buildGithubSkillR2Keys(skill.repoOwner, skill.repoName, skill.skillPath, 'SKILL.md');
   for (const path of new Set(paths)) {
-    const object = await env.R2.get(path);
+    const object = await readSkillObject(env.R2, path, skill.sourceType, skill.id);
     if (!object) continue;
     if (!onOpening || object.size < LONG_README_LENGTH || !object.body) return object.text();
 

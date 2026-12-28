@@ -426,7 +426,7 @@ export async function resolveSkillDetail(
 
     return {
       data,
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
       cacheStatus: 'BYPASS',
       status: 200,
     };
@@ -447,7 +447,7 @@ export async function resolveSkillDetail(
 
     return {
       data,
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
       cacheStatus: 'BYPASS',
       status: 200,
     };

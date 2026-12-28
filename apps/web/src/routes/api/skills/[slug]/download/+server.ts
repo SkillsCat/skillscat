@@ -1,4 +1,6 @@
-import { crc32 } from '$lib/zip/crc32';
+import { readSkillObject, readUploadedBundle } from '$lib/server/skill/r2-object';
+import { buildBundleExpectationFromRawFileStructure } from '$lib/server/skill/r2-bundle';
+import { createStoredZip } from '$lib/server/openclaw/clawhub-compat';
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getCachedBinary } from '$lib/server/cache';
@@ -11,11 +13,11 @@ import {
 import {
   buildGithubSkillR2Keys,
   buildUploadSkillR2Key,
+  buildUploadSkillR2Prefix,
   normalizeSkillSlug,
 } from '$lib/skill-path';
 
 const PUBLIC_DOWNLOAD_CACHE_TTL_SECONDS = 3600;
-const TEXT_ENCODER = new TextEncoder();
 
 /**
  * Build possible R2 paths for a skill's SKILL.md file.
@@ -34,11 +36,21 @@ function buildR2Paths(skill: SkillSourceInfo): string[] {
 }
 
 async function buildDownloadArchive(skill: SkillSourceInfo, r2: R2Bucket): Promise<Uint8Array> {
+  if (skill.source_type === 'upload') {
+    const declared = buildBundleExpectationFromRawFileStructure(skill.file_structure ?? null);
+    if (declared.structured) {
+      const prefix = buildUploadSkillR2Prefix(skill.slug);
+      const files = prefix && await readUploadedBundle(r2, prefix, declared.paths, skill.id, skill.readme);
+      if (!files) throw error(503, 'Uploaded skill bundle is incomplete. Try again later.');
+      return createStoredZip(files, { modifiedAt: skill.updated_at });
+    }
+  }
+
   let skillContent: string | null = null;
 
   try {
     for (const r2Path of buildR2Paths(skill)) {
-      const r2Object = await r2.get(r2Path);
+      const r2Object = await readSkillObject(r2, r2Path, skill.source_type, skill.id);
       if (r2Object) {
         skillContent = await r2Object.text();
         break;
@@ -56,7 +68,7 @@ async function buildDownloadArchive(skill: SkillSourceInfo, r2: R2Bucket): Promi
     throw error(404, 'Skill content not available');
   }
 
-  return createZip('SKILL.md', TEXT_ENCODER.encode(skillContent));
+  return createStoredZip([{ path: 'SKILL.md', content: skillContent }], { modifiedAt: skill.updated_at });
 }
 
 async function recordDownloadFallback(
@@ -163,72 +175,3 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
     },
   });
 };
-
-/**
- * Create a minimal ZIP file containing a single file
- */
-function createZip(fileName: string, content: Uint8Array): Uint8Array {
-  const fileNameBytes = TEXT_ENCODER.encode(fileName);
-  const crc = crc32(content);
-  const now = new Date();
-  const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xffff;
-  const dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff;
-
-  const localHeader = new Uint8Array(30 + fileNameBytes.length);
-  const localView = new DataView(localHeader.buffer);
-  localView.setUint32(0, 0x04034b50, true);
-  localView.setUint16(4, 20, true);
-  localView.setUint16(6, 0, true);
-  localView.setUint16(8, 0, true);
-  localView.setUint16(10, dosTime, true);
-  localView.setUint16(12, dosDate, true);
-  localView.setUint32(14, crc, true);
-  localView.setUint32(18, content.length, true);
-  localView.setUint32(22, content.length, true);
-  localView.setUint16(26, fileNameBytes.length, true);
-  localView.setUint16(28, 0, true);
-  localHeader.set(fileNameBytes, 30);
-
-  const centralHeader = new Uint8Array(46 + fileNameBytes.length);
-  const centralView = new DataView(centralHeader.buffer);
-  centralView.setUint32(0, 0x02014b50, true);
-  centralView.setUint16(4, 20, true);
-  centralView.setUint16(6, 20, true);
-  centralView.setUint16(8, 0, true);
-  centralView.setUint16(10, 0, true);
-  centralView.setUint16(12, dosTime, true);
-  centralView.setUint16(14, dosDate, true);
-  centralView.setUint32(16, crc, true);
-  centralView.setUint32(20, content.length, true);
-  centralView.setUint32(24, content.length, true);
-  centralView.setUint16(28, fileNameBytes.length, true);
-  centralView.setUint16(30, 0, true);
-  centralView.setUint16(32, 0, true);
-  centralView.setUint16(34, 0, true);
-  centralView.setUint16(36, 0, true);
-  centralView.setUint32(38, 0, true);
-  centralView.setUint32(42, 0, true);
-  centralHeader.set(fileNameBytes, 46);
-
-  const centralDirOffset = localHeader.length + content.length;
-  const endRecord = new Uint8Array(22);
-  const endView = new DataView(endRecord.buffer);
-  endView.setUint32(0, 0x06054b50, true);
-  endView.setUint16(4, 0, true);
-  endView.setUint16(6, 0, true);
-  endView.setUint16(8, 1, true);
-  endView.setUint16(10, 1, true);
-  endView.setUint32(12, centralHeader.length, true);
-  endView.setUint32(16, centralDirOffset, true);
-  endView.setUint16(20, 0, true);
-
-  const totalLength = localHeader.length + content.length + centralHeader.length + endRecord.length;
-  const zip = new Uint8Array(totalLength);
-  let offset = 0;
-  zip.set(localHeader, offset); offset += localHeader.length;
-  zip.set(content, offset); offset += content.length;
-  zip.set(centralHeader, offset); offset += centralHeader.length;
-  zip.set(endRecord, offset);
-
-  return zip;
-}

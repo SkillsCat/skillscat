@@ -194,7 +194,7 @@ export async function getSkillBySlug(
       FROM skills s
       LEFT JOIN authors a ON s.repo_owner = a.username
       LEFT JOIN user u ON s.owner_id = u.id
-      LEFT JOIN organizations o ON s.org_id = o.id
+      LEFT JOIN organizations o ON s.org_id = o.id AND o.visibility = 'public'
       LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
       LEFT JOIN skill_security_scans scan
         ON scan.id = COALESCE(ss.current_premium_scan_id, ss.current_free_scan_id)
@@ -257,7 +257,7 @@ export async function getSkillBySlug(
               OR (
                 grantee_type = 'email'
                 AND LOWER(grantee_id) = (
-                  SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+                  SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
                 )
               )
             )
@@ -282,6 +282,7 @@ export async function getSkillBySlug(
     const r2Start = performance.now();
     try {
       readme = await loadSkillReadmeFromR2(env, {
+        id: skillData.id,
         slug: skillData.slug,
         name: skillData.name,
         repoOwner: skillData.repo_owner,

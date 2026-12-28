@@ -1,3 +1,4 @@
+import { matchesSkillObject, readSkillObject } from '$lib/server/skill/r2-object';
 import type { FileNode } from '$lib/types';
 import type { SkillFile } from '$lib/server/skill/files';
 import { getCached, invalidateCache } from '$lib/server/cache';
@@ -103,12 +104,12 @@ export async function releaseOpenClawPublishLock(
   });
 }
 
-async function listAllObjects(r2: R2Bucket, prefix: string): Promise<R2Object[]> {
+async function listAllObjects(r2: R2Bucket, prefix: string, includeMetadata = false): Promise<R2Object[]> {
   const objects: R2Object[] = [];
   let cursor: string | undefined;
 
   do {
-    const listed = await r2.list({ prefix, cursor });
+    const listed = await r2.list({ prefix, cursor, include: includeMetadata ? ['customMetadata'] : undefined });
     objects.push(...listed.objects);
     cursor = listed.truncated ? listed.cursor : undefined;
   } while (cursor);
@@ -146,20 +147,22 @@ export async function deleteOpenClawVersionFiles(
   await deleteOpenClawPrefix(r2, buildOpenClawVersionPrefix(compatSlug, version));
 }
 
-export async function deleteOpenClawCurrentFiles(r2: R2Bucket, nativeSlug: string): Promise<void> {
+/** Roll back a new publish without removing nested skills or legacy files. */
+export async function deleteOpenClawCurrentFiles(r2: R2Bucket, nativeSlug: string, skillId: string): Promise<void> {
   const prefix = buildUploadSkillR2Prefix(nativeSlug);
-  if (prefix) {
-    await deleteOpenClawPrefix(r2, prefix);
-  }
+  if (!prefix) return;
+  const objects = await listAllObjects(r2, prefix, true);
+  const keys = objects.filter((object) => object.customMetadata?.skillId === skillId).map((object) => object.key);
+  if (keys.length) await r2.delete(keys);
 }
 
-async function listTextFilesFromPrefix(r2: R2Bucket, prefix: string): Promise<SkillFile[]> {
+async function listTextFilesFromPrefix(r2: R2Bucket, prefix: string, skillId?: string): Promise<SkillFile[]> {
   const objects = await listAllObjects(r2, prefix);
   const files = await Promise.all(
     objects.map(async (object) => {
       const relativePath = object.key.slice(prefix.length);
       if (!relativePath) return null;
-      const data = await r2.get(object.key);
+      const data = skillId ? await readSkillObject(r2, object.key, 'upload', skillId) : await r2.get(object.key);
       if (!data) return null;
       return {
         path: relativePath,
@@ -325,34 +328,46 @@ export async function readOpenClawVersionFile(
 
 export async function readOpenClawCurrentFiles(
   r2: R2Bucket | undefined,
-  nativeSlug: string
+  nativeSlug: string,
+  skillId: string
 ): Promise<SkillFile[]> {
   if (!r2) return [];
   const prefix = buildUploadSkillR2Prefix(nativeSlug);
   if (!prefix) return [];
-  return listTextFilesFromPrefix(r2, prefix);
+  return listTextFilesFromPrefix(r2, prefix, skillId);
 }
 
 export async function replaceOpenClawCurrentFiles(
   r2: R2Bucket,
   nativeSlug: string,
-  files: SkillFile[]
+  files: SkillFile[],
+  skillId: string,
+  replaceExisting = true
 ): Promise<void> {
   const prefix = buildUploadSkillR2Prefix(nativeSlug);
   if (!prefix) {
     throw new Error('Invalid native skill slug.');
   }
 
-  await deleteOpenClawPrefix(r2, prefix);
-  await Promise.all(
-    files.map((file) =>
-      r2.put(buildUploadSkillR2Key(nativeSlug, file.path), file.content, {
-        httpMetadata: {
-          contentType: 'text/plain; charset=utf-8',
-        },
-      })
-    )
-  );
+  // Old GitHub caches and other skills may share this prefix. Only replace
+  // objects belonging to this upload. Wait for all writes before rollback.
+  const previous = replaceExisting ? await listAllObjects(r2, prefix, true) : [];
+  const owned = new Map(previous.filter((object) => matchesSkillObject(object, 'upload', skillId))
+    .map((object) => [object.key, object.etag]));
+  const writes = await Promise.allSettled(files.map(async (file) => {
+    const key = buildUploadSkillR2Key(nativeSlug, file.path);
+    const etag = owned.get(key);
+    owned.delete(key);
+    const stored = await r2.put(key, file.content, {
+      onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: '*' },
+      customMetadata: { skillId, sourceType: 'upload' },
+      httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+    });
+    if (stored === null) throw new Error('Current skill file changed while publishing.');
+  }));
+  const failed = writes.find((write) => write.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+  if (owned.size) await r2.delete([...owned.keys()]);
 }
 
 export function buildOpenClawFileTree(files: Array<{ path: string; size?: number }>): { fileTree: FileNode[] } {

@@ -75,8 +75,10 @@ vi.mock('../src/lib/server/skill/visibility', () => ({
 
 vi.mock('../src/lib/server/skill/dedup', () => ({
   buildSkillHashStatements: vi.fn(() => [{ kind: 'hash-statement' }]),
-  computeBundleManifestHash: vi.fn(async () => 'bundle-manifest-hash'),
-  computeExactBundleFingerprint: vi.fn(async () => 'bundle-exact-hash'),
+  computeBundleHashes: vi.fn(async () => ({
+    bundleExactHash: 'bundle-exact-hash',
+    bundleManifestHash: 'bundle-manifest-hash',
+  })),
   computeSha256Hex: vi.fn(async () => 'file-hash'),
   computeSkillMdHashes: vi.fn(async () => ({
     fullHash: 'full-hash',
@@ -91,6 +93,7 @@ vi.mock('../src/lib/server/openclaw/clawhub-compat', async (importOriginal) => (
 }));
 
 interface TestDbOptions {
+  existingVisibility?: 'private' | 'unlisted' | 'public';
   batchError?: Error;
 }
 
@@ -108,7 +111,9 @@ function createDb(options: TestDbOptions = {}) {
         sql,
         bindings,
         first: async () => {
-          if (sql.includes('FROM skills')) return null;
+          if (sql.includes('FROM skills')) return options.existingVisibility ? {
+            id: 'prev', visibility: options.existingVisibility, sourceType: 'upload', ownerId: 'owner', orgId: null, createdAt: 1,
+          } : null;
           throw new Error(`Unexpected first SQL: ${sql}`);
         },
       }),
@@ -287,6 +292,16 @@ describe('OpenClaw publish route', () => {
     expect(mocks.resolveOpenClawVersionState).toHaveBeenCalledTimes(2);
     expect(mocks.resolveOpenClawVersionState.mock.calls[0]?.[0]?.r2).toBeUndefined();
     expect(mocks.resolveOpenClawVersionState.mock.calls[1]?.[0]?.r2).toBe(r2);
+  });
+
+  it.each(['private', 'unlisted'] as const)('does not publish %s content through an ordinary version update', async (existingVisibility) => {
+    const db = createDb({ existingVisibility });
+    const { POST } = await import('../src/routes/openclaw/api/v1/skills/+server');
+    await expect(POST({
+      request: publishRequest(), platform: { env: { DB: db, R2: {} } }, locals: {},
+    } as never)).rejects.toMatchObject({ status: 409 });
+    expect(mocks.events).toEqual(['release-lock']);
+    expect(db.batch).not.toHaveBeenCalled();
   });
 
   it('writes R2 artifacts before committing the D1 batch', async () => {

@@ -14,6 +14,7 @@ export interface SkillSourceInfo {
   name: string;
   slug: string;
   source_type: string;
+  file_structure?: string | null;
   repo_owner: string | null;
   repo_name: string | null;
   skill_path: string | null;
@@ -48,6 +49,7 @@ async function fetchSkillSourceInfo(db: D1Database, slug: string): Promise<Skill
       name,
       slug,
       source_type,
+      CASE WHEN source_type = 'upload' THEN file_structure END AS file_structure,
       repo_owner,
       repo_name,
       skill_path,
@@ -170,7 +172,7 @@ export async function resolveSkillSourceInfo(
 
     return {
       skill,
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
       cacheStatus: 'BYPASS',
       status: 200,
     };
@@ -179,7 +181,7 @@ export async function resolveSkillSourceInfo(
   if (skill.visibility === 'unlisted') {
     return {
       skill,
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
       cacheStatus: 'BYPASS',
       status: 200,
     };

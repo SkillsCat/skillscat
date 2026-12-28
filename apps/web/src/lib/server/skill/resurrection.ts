@@ -1,3 +1,4 @@
+import { markSearchDirty } from '$lib/server/ranking/search-precompute';
 import { buildGithubSkillR2Key, buildUploadSkillR2Key } from '$lib/skill-path';
 import { invalidateCategoryCaches } from '$lib/server/cache/categories';
 import { syncCategoryPublicStats } from '$lib/server/db/business/stats';
@@ -90,6 +91,7 @@ export async function restoreArchivedSkillFromR2(params: {
   if (archiveData.skillMdContent && skillMdPath) {
     await r2.put(skillMdPath, archiveData.skillMdContent, {
       httpMetadata: { contentType: 'text/markdown' },
+      customMetadata: { skillId, sourceType: skillLocation.source_type },
     });
   }
 
@@ -126,6 +128,7 @@ export async function restoreArchivedSkillFromR2(params: {
     await invalidateCategoryCaches(categorySlugs);
   }
 
+  await markSearchDirty(db, skillId, now);
   await r2.delete(archivePath);
   return true;
 }

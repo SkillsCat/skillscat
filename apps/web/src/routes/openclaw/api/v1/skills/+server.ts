@@ -1,5 +1,8 @@
+import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
+import { assertDistinctUploadPaths, computeUploadBundleMetadata } from '$lib/server/skill/upload-bundle';
+import { buildMarkSearchDocumentDirtyStatement } from '$lib/server/ranking/search-precompute';
 import { licenseChangeStatements } from '$lib/server/cache/license-discovery';
-import { assessUploadLicense, isDiscoverableLicenseStatus } from '$lib/server/skill/license';
+import { assessUploadLicense } from '$lib/server/skill/license';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import {
@@ -48,10 +51,6 @@ import { parseSkillSlug } from '$lib/skill-path';
 import { resolveOpenClawOwnerContext } from '$lib/server/openclaw/identity';
 import { getCurrentPublicSkillSlugs } from '$lib/server/skill/visibility';
 import {
-  computeBundleManifestHash,
-  computeExactBundleFingerprint,
-  computeSha256Hex,
-  computeSkillMdHashes,
   buildSkillHashStatements,
   findSkillsByExactHashGroup,
 } from '$lib/server/skill/dedup';
@@ -117,17 +116,19 @@ interface OpenClawSkillListResponse {
 }
 
 function normalizeUploadPath(value: string): string {
-  return value
+  const normalized = value
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
     .replace(/\/{2,}/g, '/')
     .trim();
+  return normalized.toLowerCase() === 'skill.md' ? 'SKILL.md' : normalized;
 }
 
 function isValidUploadPath(value: string): boolean {
   return Boolean(
     value &&
       !value.startsWith('/') &&
+      !/[:\x00-\x1f\x7f]/.test(value) &&
       !value.split('/').some((segment) => !segment || segment === '.' || segment === '..')
   );
 }
@@ -207,37 +208,18 @@ async function collectUploadedFiles(formData: FormData): Promise<Array<{ path: s
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-async function computeOpenClawSkillHashes(
-  files: Array<{ path: string; content: string; size: number }>,
-  skillMdContent: string
-): Promise<{ fullHash: string; normalizedHash: string; bundleExactHash: string; bundleManifestHash: string }> {
-  const { fullHash, normalizedHash } = await computeSkillMdHashes(skillMdContent);
-  const bundleFiles = await Promise.all(files.map(async (file) => ({
-    path: file.path,
-    sha: await computeSha256Hex(file.content),
-    size: file.size,
-    type: 'text',
-  })));
-
-  return {
-    fullHash,
-    normalizedHash,
-    bundleExactHash: await computeExactBundleFingerprint(bundleFiles),
-    bundleManifestHash: await computeBundleManifestHash(bundleFiles, normalizedHash),
-  };
-}
-
 async function rollbackOpenClawPublishArtifacts(input: {
   r2: R2Bucket;
   nativeSlug: string;
   compatSlug: string;
   version: string;
+  skillId: string;
   previousCurrentFiles: Array<{ path: string; content: string }>;
   previousManifest: OpenClawCompatManifest | null;
 }): Promise<void> {
   const currentFilesRollback = input.previousCurrentFiles.length > 0
-    ? replaceOpenClawCurrentFiles(input.r2, input.nativeSlug, input.previousCurrentFiles)
-    : deleteOpenClawCurrentFiles(input.r2, input.nativeSlug);
+    ? replaceOpenClawCurrentFiles(input.r2, input.nativeSlug, input.previousCurrentFiles, input.skillId)
+    : deleteOpenClawCurrentFiles(input.r2, input.nativeSlug, input.skillId);
   const manifestRollback = input.previousManifest
     ? writeOpenClawManifest(input.r2, input.previousManifest)
     : deleteOpenClawManifest(input.r2, input.compatSlug);
@@ -278,7 +260,7 @@ async function fetchOpenClawSkillListPage(input: {
         s.created_at as createdAt,
         COALESCE(s.last_commit_at, s.updated_at) as updatedAt
       FROM skills s INDEXED BY ${indexHint}
-      WHERE s.visibility = 'public' AND s.license_status NOT IN ('restricted', 'unavailable')
+      WHERE ${PUBLIC_DISCOVERY_SKILL_SQL}
       ORDER BY ${orderBySql}
       LIMIT ? OFFSET ?
     `)
@@ -356,19 +338,21 @@ export const GET: RequestHandler = async ({ url, platform }) => {
     const nativeSlugs = cached.data.items.map((item) => decodeClawHubCompatSlug(item.slug));
     const currentPublicSlugs = await getCurrentPublicSkillSlugs(db, nativeSlugs);
     if (currentPublicSlugs.size !== new Set(nativeSlugs).size) {
-      await invalidateCache(cacheKey);
+      await invalidateCache(cacheKey).catch(() => {});
       cached = await resolveOpenClawJsonCache({
         cacheKey,
         load: () => fetchOpenClawSkillListPage({ db, r2, limit, offset, sort }),
         waitUntil,
-        cacheControl: cachePolicy.cacheControl,
+        // Avoid a second read of a withdrawn snapshot if eviction failed.
+        cacheControl: 'no-store',
         cacheStatus: 'MISS',
       });
     }
   }
 
   return json(cached.data, {
-    headers: cached.headers,
+    // Only the worker can check if an item has been withdrawn since caching.
+    headers: { ...cached.headers, 'Cache-Control': 'no-store' },
   });
 };
 
@@ -444,6 +428,9 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     throw error(400, 'SKILL.md is required');
   }
 
+  // Keep the historical SKILLS.md alias readable as the canonical entry.
+  readme.path = 'SKILL.md';
+  assertDistinctUploadPaths(new Set(files.map((file) => file.path)));
   const compatSlug = encodeClawHubCompatSlug(nativeSlug);
   const license = assessUploadLicense(readme.content, files, 'MIT-0');
   const fingerprint = await buildClawHubCompatFingerprint(files);
@@ -456,8 +443,8 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     titleCaseFromSlug(repoName) ||
     repoName;
   const summary = extractMarkdownSummary(readme.content);
-  const fileStructure = JSON.stringify(buildOpenClawFileTree(files));
-  const hashes = await computeOpenClawSkillHashes(files, readme.content);
+  const { hashes, manifestFiles } = await computeUploadBundleMetadata(files);
+  const fileStructure = JSON.stringify({ ...buildOpenClawFileTree(files), files: manifestFiles });
   const publishLock = await acquireOpenClawPublishLock(r2, compatSlug);
   if (!publishLock) {
     throw error(409, 'Another publish is already in progress for this skill');
@@ -513,10 +500,13 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
       if (!canWrite) {
         throw error(403, 'You do not have permission to publish a new version for this skill');
       }
+      if (existing.visibility !== 'public') {
+        throw error(409, 'Restore or make this skill public before publishing through OpenClaw');
+      }
     }
 
     const previousCurrentFiles = existing
-      ? await readOpenClawCurrentFiles(r2, nativeSlug)
+      ? await readOpenClawCurrentFiles(r2, nativeSlug, skillId)
       : [];
     const nextManifest: OpenClawCompatManifest = {
       schemaVersion: 1,
@@ -559,9 +549,6 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
             repo_owner = ?,
             repo_name = ?,
             skill_path = ?,
-            visibility = 'public',
-            owner_id = ?,
-            org_id = ?,
             source_type = 'upload',
             readme = ?,
             file_structure = ?,
@@ -577,8 +564,6 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           ownerContext.ownerHandle,
           repoName,
           skillPath,
-          auth.userId,
-          ownerContext.orgId,
           readme.content,
           fileStructure,
           hashes.fullHash,
@@ -635,21 +620,12 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
 
     try {
       await snapshotOpenClawVersionFiles(r2, compatSlug, payload.version, files);
-      await replaceOpenClawCurrentFiles(r2, nativeSlug, files);
+      await replaceOpenClawCurrentFiles(r2, nativeSlug, files, skillId, Boolean(existing));
       await writeOpenClawManifest(r2, nextManifest);
-      const existingBecamePublicDiscoverable = Boolean(
-        existing && existing.visibility !== 'public' && isDiscoverableLicenseStatus(license.status)
-      );
       await db.batch([
         ...(existing ? licenseChangeStatements(db, existing.id, license.status) : []),
-        ...(existingBecamePublicDiscoverable
-          ? [db.prepare(`
-              UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
-              WHERE category_slug IN (SELECT category_slug FROM skill_categories WHERE skill_id = ?)
-                AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)
-            `).bind(existing!.id)]
-          : []),
         skillStatement,
+        buildMarkSearchDocumentDirtyStatement(db, skillId, now),
         ...buildSkillHashStatements(db, skillId, hashes, now),
         ...(ownerContext.orgId
           ? [buildTouchOrganizationStatement(db, ownerContext.orgId, now)]
@@ -663,6 +639,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
           nativeSlug,
           compatSlug,
           version: payload.version,
+          skillId,
           previousCurrentFiles,
           previousManifest: manifest,
         });

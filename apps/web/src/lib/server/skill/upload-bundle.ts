@@ -4,7 +4,7 @@ import {
   computeBundleHashes,
   computeSha256Hex,
   computeSkillMdHashes,
-  type StoredSkillHashes,
+  type SkillMdHashes,
 } from '$lib/server/skill/dedup';
 
 export const MAX_UPLOAD_BUNDLE_FILES = 50;
@@ -19,7 +19,7 @@ export interface UploadBundleFile {
 }
 
 export interface UploadBundleMetadata {
-  hashes: StoredSkillHashes;
+  hashes: SkillMdHashes & Awaited<ReturnType<typeof computeBundleHashes>>;
   manifestFiles: Array<{
     path: string;
     sha: string;
@@ -41,12 +41,24 @@ function validateUploadPath(value: string): string {
   const path = normalizeUploadPath(value);
   if (
     !path
+    || /[:\x00-\x1f\x7f]/.test(path)
     || path.length > MAX_UPLOAD_BUNDLE_PATH_LENGTH
     || path.split('/').some((segment) => !segment || segment === '.' || segment === '..')
   ) {
     throw error(400, `Invalid file path: ${value || '(empty)'}`);
   }
   return path;
+}
+
+export function assertDistinctUploadPaths(paths: Set<string>): void {
+  for (const path of paths) {
+    let separator = path.indexOf('/');
+    while (separator !== -1) {
+      const parent = path.slice(0, separator);
+      if (paths.has(parent)) throw error(400, `A file cannot also be a directory: ${parent}`);
+      separator = path.indexOf('/', separator + 1);
+    }
+  }
 }
 
 function validateBundle(files: UploadBundleFile[]): UploadBundleFile[] {
@@ -73,6 +85,7 @@ function validateBundle(files: UploadBundleFile[]): UploadBundleFile[] {
     }
   }
 
+  assertDistinctUploadPaths(seen);
   if (!seen.has('SKILL.md')) {
     throw error(400, 'SKILL.md is required');
   }

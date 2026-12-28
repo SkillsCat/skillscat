@@ -1,3 +1,4 @@
+import { readSkillObject } from '../src/lib/server/skill/r2-object';
 /**
  * Archive Worker
  *
@@ -191,7 +192,7 @@ export async function archiveSkill(
       : buildGithubSkillR2Keys(skill.repo_owner, skill.repo_name, skill.skill_path, 'SKILL.md');
 
     for (const skillMdKey of skillMdCandidateKeys) {
-      const skillMdObject = await env.R2.get(skillMdKey);
+      const skillMdObject = await readSkillObject(env.R2, skillMdKey, skill.source_type, skill.id);
       if (!skillMdObject) continue;
       skillMdContent = await skillMdObject.text();
       cachedSkillMdKey = skillMdKey;

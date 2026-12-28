@@ -1,7 +1,8 @@
+import { readSkillObject, readUploadedBundle } from '$lib/server/skill/r2-object';
 import { fetchRawGitHubText } from '$lib/server/github-client/raw-file';
 import { getBlob, getRepo, getTreeRecursive } from '$lib/server/github-client/rest';
 import { buildGithubSkillR2Prefixes, buildUploadSkillR2Prefix } from '$lib/skill-path';
-import { buildBundleExpectationFromFileTree, chooseBestR2Bundle } from '$lib/server/skill/r2-bundle';
+import { buildBundleExpectationFromFileTree, chooseBestR2Bundle, flattenFileTree } from '$lib/server/skill/r2-bundle';
 import { resolveSkillRelativePath } from '$lib/server/skill/scope';
 import {
   createMemoizedDurableObjectKvStore,
@@ -73,7 +74,11 @@ async function listAllObjects(r2: R2Bucket, prefix: string): Promise<R2Object[]>
   return objects;
 }
 
-async function readAllTextFilesFromR2(r2: R2Bucket | undefined, prefix: string): Promise<SkillFile[]> {
+async function readAllTextFilesFromR2(
+  r2: R2Bucket | undefined,
+  prefix: string,
+  skill: { sourceType?: string; id?: string }
+): Promise<SkillFile[]> {
   if (!r2 || !prefix) return [];
 
   const objects = await listAllObjects(r2, prefix);
@@ -82,7 +87,7 @@ async function readAllTextFilesFromR2(r2: R2Bucket | undefined, prefix: string):
       const relativePath = normalizeBundlePath(object.key.slice(prefix.length));
       if (!relativePath) return null;
 
-      const data = await r2.get(object.key);
+      const data = await readSkillObject(r2, object.key, skill.sourceType, skill.id);
       if (!data) return null;
 
       const arrayBuffer = await data.arrayBuffer();
@@ -204,7 +209,7 @@ export async function resolveOpenClawBundleFiles(input: {
   skill: Pick<
     SkillDetail,
     'slug' | 'repoOwner' | 'repoName' | 'skillPath' | 'readme' | 'sourceType' | 'fileStructure'
-  >;
+  > & { id?: string };
   r2: R2Bucket | undefined;
   githubToken?: string;
   githubRateLimitKV?: KVNamespace;
@@ -216,7 +221,13 @@ export async function resolveOpenClawBundleFiles(input: {
 
   if (skill.sourceType === 'upload') {
     const prefix = buildUploadSkillR2Prefix(skill.slug);
-    const files = await readAllTextFilesFromR2(r2, prefix);
+    const declared = flattenFileTree(skill.fileStructure);
+    if (declared.length > 0) {
+      const bundle = r2 && prefix && await readUploadedBundle(r2, prefix, declared, skill.id, skill.readme);
+      if (!bundle) throw new Error('Uploaded skill bundle is incomplete.');
+      return bundle.sort((a, b) => a.path.localeCompare(b.path));
+    }
+    const files = await readAllTextFilesFromR2(r2, prefix, skill);
 
     if (files.length > 0) {
       return files;
@@ -233,7 +244,7 @@ export async function resolveOpenClawBundleFiles(input: {
     const candidates: Array<{ files: SkillFile[]; index: number }> = [];
 
     for (const [index, prefix] of buildGithubSkillR2Prefixes(skill.repoOwner, skill.repoName, skill.skillPath).entries()) {
-      const cachedFiles = await readAllTextFilesFromR2(r2, prefix);
+      const cachedFiles = await readAllTextFilesFromR2(r2, prefix, skill);
       if (cachedFiles.length === 0) {
         continue;
       }

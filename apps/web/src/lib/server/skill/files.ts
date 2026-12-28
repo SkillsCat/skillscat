@@ -1,3 +1,5 @@
+import { readSkillObject, readUploadedBundle } from '$lib/server/skill/r2-object';
+import { getSkillFilesCacheKey } from '$lib/server/cache/keys';
 import { error } from '@sveltejs/kit';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import { checkSkillAccess } from '$lib/server/auth/permissions';
@@ -27,6 +29,8 @@ export interface SkillFile {
 }
 
 export interface SkillFilesResult {
+  skillId: string;
+  visibility: string;
   folderName: string;
   files: SkillFile[];
 }
@@ -226,7 +230,7 @@ async function fetchGitHubFiles(
   return files;
 }
 
-async function fetchR2Files(r2: R2Bucket, r2Prefix: string): Promise<SkillFile[]> {
+async function fetchR2Files(r2: R2Bucket, r2Prefix: string, skill: SkillInfo): Promise<SkillFile[]> {
   const files: SkillFile[] = [];
   const listed = await r2.list({ prefix: r2Prefix, limit: 50 });
 
@@ -236,7 +240,7 @@ async function fetchR2Files(r2: R2Bucket, r2Prefix: string): Promise<SkillFile[]
     if (!isTextFile(relativePath)) continue;
     if (obj.size > 512 * 1024) continue;
 
-    const r2Object = await r2.get(obj.key);
+    const r2Object = await readSkillObject(r2, obj.key, skill.source_type, skill.id);
     if (r2Object) {
       const content = await r2Object.text();
       files.push({ path: relativePath, content });
@@ -249,46 +253,33 @@ async function fetchR2Files(r2: R2Bucket, r2Prefix: string): Promise<SkillFile[]
 async function fetchR2FilesFromPrefixes(
   r2: R2Bucket,
   prefixes: string[],
-  fileStructureRaw: string | null
+  skill: SkillInfo
 ): Promise<{ files: SkillFile[]; complete: boolean }> {
   const candidates: Array<{ files: SkillFile[]; index: number }> = [];
 
   for (const [index, prefix] of prefixes.entries()) {
     if (!prefix) continue;
-    const files = await fetchR2Files(r2, prefix);
+    const files = await fetchR2Files(r2, prefix, skill);
     if (files.length === 0) continue;
     candidates.push({ files, index });
   }
 
-  return chooseBestR2Bundle(candidates, buildBundleExpectationFromRawFileStructure(fileStructureRaw));
+  return chooseBestR2Bundle(candidates, buildBundleExpectationFromRawFileStructure(skill.file_structure));
 }
 
 async function updateR2Cache(
   r2: R2Bucket,
   r2Prefix: string,
   files: SkillFile[],
-  commitSha: string
+  commitSha: string,
+  skillId: string
 ): Promise<void> {
   for (const file of files) {
     await r2.put(`${r2Prefix}${file.path}`, file.content, {
       httpMetadata: { contentType: 'text/plain' },
-      customMetadata: { commitSha, updatedAt: new Date().toISOString() }
+      customMetadata: { skillId, sourceType: 'github', commitSha, updatedAt: new Date().toISOString() }
     });
   }
-}
-
-async function getR2CacheSha(r2: R2Bucket, r2Prefixes: string[]): Promise<string | null> {
-  for (const r2Prefix of r2Prefixes) {
-    if (!r2Prefix) continue;
-    const skillMdKey = `${r2Prefix}SKILL.md`;
-    const obj = await r2.head(skillMdKey);
-    const commitSha = obj?.customMetadata?.commitSha || obj?.customMetadata?.sha || null;
-    if (commitSha) {
-      return commitSha;
-    }
-  }
-
-  return null;
 }
 
 async function fetchSkillInfo(db: D1Database, slug: string): Promise<SkillInfo | null> {
@@ -338,9 +329,8 @@ async function buildSkillFilesData(
     const { files: r2Files, complete: hasCompleteR2Bundle } = await fetchR2FilesFromPrefixes(
       r2,
       r2Prefixes,
-      skill.file_structure
+      skill
     );
-    const hasR2Files = r2Files.length > 0;
     // Public downloads serve the indexed bundle. Freshness is maintained by
     // background indexing; a download must not fan out to GitHub merely
     // because an otherwise complete R2 snapshot is old.
@@ -365,33 +355,27 @@ async function buildSkillFilesData(
           throw error(404, 'Repository not found - it may have been deleted');
         }
 
-        const cachedSha = await getR2CacheSha(r2, r2Prefixes);
+        const githubFiles = await fetchGitHubFiles(
+          skill.repo_owner,
+          skill.repo_name,
+          latestCommit.sha || latestCommit.branch,
+          skill.skill_path,
+          githubToken,
+          githubRateLimitKV
+        );
 
-        if (cachedSha === latestCommit.sha && hasR2Files && hasCompleteR2Bundle) {
-          files.push(...r2Files);
-        } else {
-          const githubFiles = await fetchGitHubFiles(
-            skill.repo_owner,
-            skill.repo_name,
-            latestCommit.sha || latestCommit.branch,
-            skill.skill_path,
-            githubToken,
-            githubRateLimitKV
-          );
-
-          if (githubFiles.length > 0) {
-            const cacheWrite = updateR2Cache(r2, r2Prefix, githubFiles, latestCommit.sha).catch(() => {
-              // Best-effort cache refresh; the response already has the fresh files.
-            });
-            if (waitUntil) {
-              waitUntil(cacheWrite);
-            } else {
-              await cacheWrite;
-            }
-            files.push(...githubFiles);
+        if (githubFiles.length > 0) {
+          const cacheWrite = updateR2Cache(r2, r2Prefix, githubFiles, latestCommit.sha, skill.id).catch(() => {
+            // Best-effort cache refresh; the response already has the fresh files.
+          });
+          if (waitUntil) {
+            waitUntil(cacheWrite);
           } else {
-            files.push(...r2Files);
+            await cacheWrite;
           }
+          files.push(...githubFiles);
+        } else {
+          files.push(...r2Files);
         }
       } catch (err: unknown) {
         if (err && typeof err === 'object' && 'status' in err && (err.status === 404 || err.status === 429)) {
@@ -402,8 +386,16 @@ async function buildSkillFilesData(
       }
     }
   } else {
-    const { files: r2Files } = await fetchR2FilesFromPrefixes(r2, r2Prefixes, skill.file_structure);
-    files.push(...r2Files);
+    const expectation = buildBundleExpectationFromRawFileStructure(skill.file_structure);
+    if (skill.source_type === 'upload' && expectation.structured) {
+      const bundle = await readUploadedBundle(r2, r2Prefix, expectation.paths, skill.id, skill.readme);
+      if (!bundle) throw error(503, 'Uploaded skill bundle is incomplete. Try again later.');
+      files.push(...bundle);
+    } else {
+      const bundle = await fetchR2FilesFromPrefixes(r2, r2Prefixes, skill);
+      if (expectation.structured && !bundle.complete) throw error(503, 'Skill bundle is incomplete. Try again later.');
+      files.push(...bundle.files);
+    }
   }
 
   if (files.length === 0 && skill.readme) {
@@ -414,7 +406,7 @@ async function buildSkillFilesData(
     throw error(404, 'Skill files not found');
   }
 
-  return { folderName, files };
+  return { skillId: skill.id, visibility: skill.visibility, folderName, files };
 }
 
 export async function resolveSkillFiles(
@@ -457,7 +449,7 @@ export async function resolveSkillFiles(
   if (currentVisibility === 'public') {
     try {
       const cached = await getCached(
-        `api:skill-files:${input.slug}`,
+        getSkillFilesCacheKey(input.slug),
         async () => {
           const skill = await fetchSkillInfo(db, input.slug);
           if (!skill) {
@@ -531,7 +523,7 @@ export async function resolveSkillFiles(
 
   return {
     data: result,
-    cacheControl: 'private, no-cache',
+    cacheControl: 'private, no-store',
     cacheStatus: 'BYPASS',
   };
 }

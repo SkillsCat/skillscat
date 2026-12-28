@@ -1,3 +1,5 @@
+import { buildBundleExpectationFromRawFileStructure } from '$lib/server/skill/r2-bundle';
+import { readSkillObject } from '$lib/server/skill/r2-object';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getCached } from '$lib/server/cache';
@@ -82,7 +84,7 @@ async function loadSkillFilePayload(
   const { primaryKey, keys } = buildCandidateR2Keys(skill, filePath);
 
   for (const key of keys) {
-    const r2Object = await r2.get(key);
+    const r2Object = await readSkillObject(r2, key, skill.source_type, skill.id);
     if (!r2Object) continue;
 
     return {
@@ -113,6 +115,7 @@ async function loadSkillFilePayload(
         const content = decodeBase64ToUtf8(data.content);
         await r2.put(primaryKey, content, {
           httpMetadata: { contentType: 'text/plain' },
+          customMetadata: { skillId: skill.id, sourceType: 'github' },
         });
 
         return { path: filePath, content };
@@ -158,12 +161,8 @@ export const GET: RequestHandler = async ({ params, platform, request, url, loca
     throw error(400, 'Invalid skill slug format');
   }
 
-  if (filePath.includes('..') || filePath.startsWith('/')) {
+  if (/[\\:\x00-\x1f\x7f]/.test(filePath) || filePath.split('/').some((part) => !part || part === '.' || part === '..')) {
     throw error(400, 'Invalid file path');
-  }
-
-  if (!isTextFile(filePath)) {
-    throw error(400, 'File type not supported');
   }
 
   const resolved = await resolveSkillSourceInfo(
@@ -178,6 +177,15 @@ export const GET: RequestHandler = async ({ params, platform, request, url, loca
 
   if (!resolved.skill) {
     throw error(resolved.status, resolved.error || 'Skill not found');
+  }
+
+  const upload = resolved.skill.source_type === 'upload'
+    ? buildBundleExpectationFromRawFileStructure(resolved.skill.file_structure ?? null)
+    : null;
+  if (upload?.structured) {
+    if (!upload.paths.includes(filePath)) throw error(404, 'File not found');
+  } else if (!isTextFile(filePath)) {
+    throw error(400, 'File type not supported');
   }
 
   if (resolved.skill.visibility === 'public') {

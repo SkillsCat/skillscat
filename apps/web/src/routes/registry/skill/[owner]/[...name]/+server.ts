@@ -1,3 +1,4 @@
+import { readSkillObject } from '$lib/server/skill/r2-object';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getCached } from '$lib/server/cache';
@@ -79,6 +80,7 @@ function responseHeaders(opts: { cacheControl: string; cacheStatus?: string }): 
 }
 
 export interface RegistrySkillItem {
+  id: string;
   slug: string;
   name: string;
   description: string;
@@ -206,7 +208,7 @@ export const GET: RequestHandler = async ({ params, platform, request, locals })
 
     return json(skill, {
       headers: responseHeaders({
-        cacheControl: 'private, no-cache',
+        cacheControl: 'private, no-store',
         cacheStatus: 'BYPASS',
       })
     });
@@ -292,14 +294,14 @@ async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefine
       if (row.sourceType === 'upload') {
         const canonicalPath = buildUploadSkillR2Key(row.slug, 'SKILL.md');
         if (canonicalPath) {
-          const object = await r2.get(canonicalPath);
+          const object = await readSkillObject(r2, canonicalPath, row.sourceType, row.id);
           if (object) {
             content = await object.text();
           }
         }
       } else if (row.owner && row.repo) {
         for (const r2Key of buildGithubSkillR2Keys(row.owner, row.repo, row.skillPath, 'SKILL.md')) {
-          const object = await r2.get(r2Key);
+          const object = await readSkillObject(r2, r2Key, row.sourceType, row.id);
           if (!object) continue;
           content = await object.text();
           break;
@@ -332,6 +334,7 @@ async function buildRegistrySkill(row: RegistrySkillRow, r2: R2Bucket | undefine
     : undefined;
 
   return {
+    id: row.id,
     slug: row.slug,
     name: row.name,
     description: row.description || '',

@@ -96,6 +96,10 @@ describe('skill archive helpers', () => {
         indexed_at INTEGER
       );
 
+      CREATE TABLE skill_search_state (
+        skill_id TEXT PRIMARY KEY, dirty INTEGER, next_update_at INTEGER,
+        precomputed_at INTEGER, fail_count INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER
+      );
       CREATE TABLE skill_categories (
         skill_id TEXT NOT NULL,
         category_slug TEXT NOT NULL,
@@ -190,6 +194,7 @@ describe('skill archive helpers', () => {
     });
 
     expect(restored).toBe(true);
+    expect(sqlite.prepare("SELECT dirty FROM skill_search_state WHERE skill_id = 'skill-123'").get()).toEqual({ dirty: 1 });
     expect(sqlite.prepare("SELECT tier,stars FROM skills WHERE id='sibling'").get()).toEqual({ tier: 'hot', stars: 42 });
     expect(puts).toEqual([{
       key: 'skills/github/alice/toolbox/p:.claude/SKILL.md',
