@@ -1,5 +1,6 @@
 <script lang="ts">
   import { stripSeoLocale } from '$lib/seo/locale-path';
+  import { buildSearchPath, newSearchPath } from '$lib/search-pagination';
   import { goto } from '$app/navigation';
   import { navigating } from '$app/stores';
   import SearchBox from '$lib/components/common/SearchBox.svelte';
@@ -82,9 +83,7 @@
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
 
-  let searchValue = $state('');
-  let viewportColumns = $state(1);
-  const preferredPageSize = $derived(Math.ceil(50 / viewportColumns) * viewportColumns);
+  let searchValue = $derived(data.query);
   const localizedMatchedCategories = $derived(
     data.matchedCategories.map((category) => localizeCategory(category, i18n.locale()))
   );
@@ -104,28 +103,17 @@
       : data.skills.length
   );
 
-  function buildSearchPath(query: string, page: number = 1, pageSize: number = data.pagination?.itemsPerPage ?? preferredPageSize): string {
-    const params = new URLSearchParams({ q: query });
-    if (pageSize !== 50) {
-      params.set('pageSize', String(pageSize));
-    }
-    if (page > 1) {
-      params.set('page', String(page));
-    }
-    return `/search?${params.toString()}`;
-  }
-
   const canonicalPath = $derived(
-    data.query ? buildSearchPath(data.query, currentPage) : '/search'
+    data.query ? buildSearchPath(data.query, currentPage, data.pagination?.itemsPerPage) : '/search'
   );
   const prevUrl = $derived(
     data.query && data.pagination && data.pagination.currentPage > 1
-      ? buildSearchPath(data.query, data.pagination.currentPage - 1)
+      ? buildSearchPath(data.query, data.pagination.currentPage - 1, data.pagination.itemsPerPage)
       : ''
   );
   const nextUrl = $derived(
     data.query && data.pagination && data.pagination.currentPage < data.pagination.totalPages
-      ? buildSearchPath(data.query, data.pagination.currentPage + 1)
+      ? buildSearchPath(data.query, data.pagination.currentPage + 1, data.pagination.itemsPerPage)
       : ''
   );
 
@@ -181,48 +169,6 @@
     'game-dev': GameboyIcon
   };
 
-  $effect(() => {
-    searchValue = data.query;
-  });
-
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-
-    const mediaQueries = [
-      window.matchMedia('(min-width: 1024px)'),
-      window.matchMedia('(min-width: 640px)'),
-    ] as const;
-
-    const updateColumns = () => {
-      viewportColumns = mediaQueries[0].matches ? 3 : mediaQueries[1].matches ? 2 : 1;
-    };
-
-    updateColumns();
-    for (const mediaQuery of mediaQueries) {
-      mediaQuery.addEventListener('change', updateColumns);
-    }
-
-    return () => {
-      for (const mediaQuery of mediaQueries) {
-        mediaQuery.removeEventListener('change', updateColumns);
-      }
-    };
-  });
-
-  $effect(() => {
-    if (!data.query || !data.pagination) return;
-    if (data.pagination.itemsPerPage === preferredPageSize) return;
-
-    const currentOffset = (data.pagination.currentPage - 1) * data.pagination.itemsPerPage;
-    const targetPage = Math.floor(currentOffset / preferredPageSize) + 1;
-
-    void goto(i18n.href(buildSearchPath(data.query, targetPage, preferredPageSize)), {
-      replaceState: true,
-      noScroll: true,
-      keepFocus: true,
-    });
-  });
-
   const pageTitle = $derived(
     data.query
       ? `${i18n.t(messages.searchPage.titleWithQuery, { query: data.query })}${currentPage > 1 ? i18n.t(messages.common.pageSuffix, { page: currentPage }) : ''} - SkillsCat`
@@ -243,7 +189,7 @@
       return;
     }
 
-    void goto(i18n.href(buildSearchPath(normalized, 1, preferredPageSize)));
+    void goto(i18n.href(newSearchPath(normalized)));
   }
 
   function handleCategorySelect(category: { slug: string }) {

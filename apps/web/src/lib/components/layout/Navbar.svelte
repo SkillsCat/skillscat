@@ -6,6 +6,7 @@
   import ThemeToggle from '$lib/components/ui/ThemeToggle.svelte';
   import UserMenu from '$lib/components/common/UserMenu.svelte';
   import { stripSeoLocale } from '$lib/seo/locale-path';
+  import { newSearchPath } from '$lib/search-pagination';
   import { buildSkillPath } from '$lib/skill-path';
   import { useI18n } from '$lib/i18n/runtime';
   import { supportCopy } from '$lib/i18n/support';
@@ -66,7 +67,8 @@
 
   function handleSearch(query: string) {
     if (query.trim()) {
-      goto(i18n.href(`/search?q=${encodeURIComponent(query.trim())}`));
+      mobileMenuOpen = false;
+      void goto(i18n.href(newSearchPath(query)));
     }
   }
 

@@ -52,6 +52,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.resetModules();
 });
 
@@ -198,5 +199,49 @@ describe('/search page', () => {
       itemsPerPage: 51,
       baseUrl: '/search?q=web%20research&pageSize=51',
     });
+  });
+});
+
+describe('search links', () => {
+  it('keeps the original offset on desktop for a 50-item link and on mobile for a 51-item link', async () => {
+    const { buildSearchPath } = await import('$lib/search-pagination');
+    const { load } = await import('../src/routes/search/+page.server');
+    resolveRegistrySearch.mockResolvedValue({ data: { skills: [], total: 130 } });
+    for (const [wide, size, page] of [[true, 50, 2], [true, 50, 3], [false, 51, 2]] as const) {
+      const matchMedia = vi.fn(() => ({ matches: wide }));
+      vi.stubGlobal('window', { matchMedia });
+      const path = buildSearchPath('a+b & 技能', page, size);
+      const result = await load(createInput('https://skills.cat' + path) as never);
+      expect(result.pagination).toMatchObject({
+        currentPage: page,
+        itemsPerPage: size,
+        baseUrl: buildSearchPath('a+b & 技能', 1, size),
+      });
+      expect(resolveRegistrySearch).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        query: 'a+b & 技能', limit: size, offset: (page - 1) * size,
+      }));
+      expect(matchMedia).not.toHaveBeenCalled();
+    }
+  });
+
+  it('chooses the grid size only when submitting a fresh query', async () => {
+    const { newSearchPath } = await import('$lib/search-pagination');
+    expect(newSearchPath('two words')).toBe('/search?q=two%20words');
+    const matchMedia = vi.fn().mockReturnValueOnce({ matches: true }).mockReturnValue({ matches: false });
+    vi.stubGlobal('window', { matchMedia });
+    expect(newSearchPath('  a + b  ')).toBe('/search?q=a%20%2B%20b&pageSize=51');
+    expect(newSearchPath('a + b')).toBe('/search?q=a%20%2B%20b');
+    expect(matchMedia).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not treat malformed page sizes as a request for a different offset', async () => {
+    const { load } = await import('../src/routes/search/+page.server');
+    resolveRegistrySearch.mockResolvedValue({ data: { skills: [], total: 130 } });
+    for (const raw of ['51junk', '51.3', '5000']) {
+      await load(createInput(`https://skills.cat/search?q=abc&page=2&pageSize=${raw}`) as never);
+      expect(resolveRegistrySearch).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+        limit: 50, offset: 50,
+      }));
+    }
   });
 });
