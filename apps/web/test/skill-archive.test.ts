@@ -89,7 +89,8 @@ describe('skill archive helpers', () => {
       );
 
       CREATE TABLE category_public_stats (
-      license_sync_token TEXT,
+        license_sync_token TEXT,
+        refresh_requested_at INTEGER,
         category_slug TEXT PRIMARY KEY NOT NULL,
         public_skill_count INTEGER NOT NULL DEFAULT 0,
         license_reviewed INTEGER NOT NULL DEFAULT 0,

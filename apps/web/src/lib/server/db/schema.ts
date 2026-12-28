@@ -932,12 +932,14 @@ export const categoryPublicStats = sqliteTable('category_public_stats', {
   categorySlug: text('category_slug').primaryKey(),
   licenseReviewed: integer('license_reviewed').notNull().default(0),
   licenseSyncToken: text('license_sync_token'),
+  refreshRequestedAt: integer('refresh_requested_at', { mode: 'timestamp_ms' }),
   publicSkillCount: integer('public_skill_count').notNull().default(0),
   topSkillIdsJson: text('top_skill_ids_json'),
   topRankedSkillIdsJson: text('top_ranked_skill_ids_json'),
   maxFreshnessTs: integer('max_freshness_ts', { mode: 'timestamp_ms' }),
   updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`)
 }, table => [
+  index('category_refresh_requested_idx').on(table.refreshRequestedAt, table.categorySlug).where(sql`${table.refreshRequestedAt} IS NOT NULL`),
   index('category_license_review_age_idx').on(table.updatedAt, table.categorySlug).where(sql`${table.licenseReviewed} = 0`),
 ]);
 

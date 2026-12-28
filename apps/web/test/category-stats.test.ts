@@ -46,6 +46,7 @@ function createCategoryStatsDb(): DatabaseSync {
 
     CREATE TABLE category_public_stats (
       license_sync_token TEXT,
+      refresh_requested_at INTEGER,
       license_reviewed INTEGER NOT NULL DEFAULT 0,
       category_slug TEXT PRIMARY KEY NOT NULL,
       public_skill_count INTEGER NOT NULL DEFAULT 0,

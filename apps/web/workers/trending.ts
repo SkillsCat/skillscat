@@ -9,6 +9,7 @@ import { backfillSkillQuality } from './shared/quality-backfill';
 import { countQualityEligibleSkills, QUALITY_DISCOVERY_COUNT_KEY } from '../src/lib/server/skill/quality-discovery';
 import { firstPublishedSql } from '../src/lib/server/seo/freshness';
 import { buildTrendingSnapshot, TRENDING_SNAPSHOT_KEY } from '../src/lib/server/ranking/trending-snapshot';
+import { invalidateCategoryCaches } from '../src/lib/server/cache/categories';
 import { invalidateCache } from '../src/lib/server/cache';
 /**
  * Trending Worker
@@ -657,6 +658,35 @@ export async function syncUpdatedSkillCategoryStats(
   return categorySlugs;
 }
 
+// Keep the license repair budget independent. Repeated classification of a
+// popular category preserves the first request time, so older work drains.
+export async function refreshPendingCategoryStats(
+  env: Pick<TrendingEnv, 'DB' | 'KV'>,
+  skillIds: string[]
+): Promise<number> {
+  const repairs = await env.DB.prepare(`
+    SELECT category_slug FROM category_public_stats WHERE license_reviewed = 0 ORDER BY updated_at, category_slug LIMIT 4
+  `).all<{ category_slug: string }>();
+  const pending = await env.DB.prepare(`
+    SELECT category_slug FROM category_public_stats WHERE refresh_requested_at IS NOT NULL
+    ORDER BY refresh_requested_at, category_slug LIMIT 12
+  `).all<{ category_slug: string }>();
+  const synced = await syncUpdatedSkillCategoryStatsOncePerDay(env, skillIds);
+  const refreshed = new Set(synced);
+  const requested = new Set([...repairs.results, ...pending.results].map(row => row.category_slug));
+  const remaining = [...requested].filter(slug => !refreshed.has(slug));
+  if (remaining.length) await syncCategoryPublicStats(env.DB, remaining);
+  if (requested.size) {
+    await invalidateCategoryCaches(requested).catch(error => {
+      console.error('Failed to invalidate refreshed category caches:', error);
+    });
+  }
+  if (synced.length || remaining.length) {
+    console.log(`Refreshed category stats for ${synced.length + remaining.length} categories`);
+  }
+  return repairs.results.length;
+}
+
 export async function syncUpdatedSkillCategoryStatsOncePerDay(
   env: Pick<TrendingEnv, 'DB' | 'KV'>,
   skillIds: string[],
@@ -828,6 +858,8 @@ export async function detectReclassificationNeeded(
       FROM skills
       WHERE id IN (${placeholders})
         AND classification_method = 'keyword'
+        AND visibility = 'public' AND github_hidden_visibility IS NULL AND tier <> 'archived'
+        AND license_status NOT IN ('restricted', 'unavailable')
         AND (tier = 'hot' OR stars >= ?)
     `)
       .bind(...chunk, TIER_CONFIG.hot.minStars)
@@ -1312,17 +1344,7 @@ export default {
 
     const uniqueUpdatedIds = Array.from(new Set(allUpdatedIds));
 
-    // Dirty categories share the existing hourly maintenance tick. Initial
-    // grants can accumulate for an hour without rebuilding the same category.
-    const dirtyLicenseCategories = await env.DB.prepare(`
-      SELECT category_slug FROM category_public_stats WHERE license_reviewed = 0 ORDER BY updated_at, category_slug LIMIT 4
-    `).all<{ category_slug: string }>();
-    const syncedCategories = await syncUpdatedSkillCategoryStatsOncePerDay(env, uniqueUpdatedIds);
-    const remaining = dirtyLicenseCategories.results.map(row => row.category_slug).filter(slug => !syncedCategories.includes(slug));
-    if (remaining.length) await syncCategoryPublicStats(env.DB, remaining);
-    if (syncedCategories.length > 0) {
-      console.log(`Refreshed category stats for ${syncedCategories.length} categories`);
-    }
+    const licenseRepairs = await refreshPendingCategoryStats(env, uniqueUpdatedIds);
 
     // 5. Detect skills needing AI reclassification (stars crossed threshold)
     const reclassifications = await detectReclassificationNeeded(env, uniqueUpdatedIds);
@@ -1345,7 +1367,7 @@ export default {
     let shouldRegenerate = visibilityChanges > 0
       || qualityUpdates > 0
       || repoRepair.repaired > 0
-      || dirtyLicenseCategories.results.length > 0
+      || licenseRepairs > 0
       || shouldRegenerateTrendingListCaches({
         markedUpdates: markedResult.count,
         hotUpdates: hotResult.count,

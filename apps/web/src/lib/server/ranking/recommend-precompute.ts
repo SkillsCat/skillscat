@@ -190,8 +190,15 @@ export async function markRecommendDirty(
   skillId: string,
   now: number = Date.now()
 ): Promise<void> {
-  if (!db) return;
-  await db.prepare(`
+  if (db) await buildMarkRecommendDirtyStatement(db, skillId, now).run();
+}
+
+export function buildMarkRecommendDirtyStatement(
+  db: D1Database,
+  skillId: string,
+  now: number
+): D1PreparedStatement {
+  return db.prepare(`
     INSERT INTO skill_recommend_state (
       skill_id, dirty, next_update_at, precomputed_at, algo_version,
       fail_count, last_error_at, last_fallback_at, created_at, updated_at
@@ -203,8 +210,7 @@ export async function markRecommendDirty(
         THEN skill_recommend_state.next_update_at ELSE excluded.next_update_at END,
       updated_at = excluded.updated_at
   `)
-    .bind(skillId, now, now, now)
-    .run();
+    .bind(skillId, now, now, now);
 }
 
 export async function upsertRecommendStateSuccess(

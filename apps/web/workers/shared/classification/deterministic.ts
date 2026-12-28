@@ -1,5 +1,5 @@
-import { markRecommendDirty } from '../../../src/lib/server/ranking/recommend-precompute';
-import { markSearchDirty } from '../../../src/lib/server/ranking/search-precompute';
+import { buildMarkRecommendDirtyStatement } from '../../../src/lib/server/ranking/recommend-precompute';
+import { buildMarkSearchDocumentDirtyStatement } from '../../../src/lib/server/ranking/search-precompute';
 import type {
   ClassificationMethod,
   ClassificationResult,
@@ -431,6 +431,40 @@ export async function runStatementsBatchedOrSequential(
   }
 }
 
+// Compare both sets inside the same batch as the membership replacement.
+// Replaying a message contributes zero to the counters. A full snapshot can
+// cost hundreds of thousands of reads, so the hourly worker refreshes ranks.
+function requestCategoryRefresh(
+  db: D1Database, skillId: string, nextSlugs: string[], now: number
+): D1PreparedStatement {
+  return db.prepare(`
+    WITH previous AS MATERIALIZED (
+      SELECT category_slug FROM skill_categories WHERE skill_id = ?
+    ), assigned AS MATERIALIZED (
+      SELECT value AS category_slug FROM json_each(?)
+    ), affected AS (
+      SELECT category_slug FROM previous UNION SELECT category_slug FROM assigned
+    )
+    INSERT INTO category_public_stats (category_slug, license_reviewed, refresh_requested_at)
+    SELECT category_slug, 0, ? FROM affected
+    WHERE EXISTS (
+      SELECT 1 FROM skills WHERE id = ? AND visibility = 'public'
+        AND github_hidden_visibility IS NULL AND license_status NOT IN ('restricted', 'unavailable')
+    )
+    ON CONFLICT (category_slug) DO UPDATE SET
+      public_skill_count = CASE WHEN license_reviewed = 1 THEN MAX(0, public_skill_count
+        + (excluded.category_slug IN (SELECT category_slug FROM assigned))
+        - (excluded.category_slug IN (SELECT category_slug FROM previous)))
+        ELSE public_skill_count END,
+      refresh_requested_at = COALESCE(refresh_requested_at, excluded.refresh_requested_at),
+      license_sync_token = NULL
+    WHERE refresh_requested_at IS NULL OR license_sync_token IS NOT NULL
+       OR (license_reviewed = 1 AND
+          (excluded.category_slug IN (SELECT category_slug FROM assigned))
+          <> (excluded.category_slug IN (SELECT category_slug FROM previous)))
+  `).bind(skillId, JSON.stringify(nextSlugs), now, skillId);
+}
+
 export async function persistSkillClassification(
   db: D1Database,
   skillId: string,
@@ -506,14 +540,14 @@ export async function persistSkillClassification(
       .bind(method, updatedAt, skillId)
   );
 
-  await runStatementsBatchedOrSequential(db, writeStatements);
-
+  writeStatements.unshift(requestCategoryRefresh(db, skillId, [...assignedCategorySlugs], now));
   if (!options.skipMarkRecommendDirty) {
-    await markRecommendDirty(db, skillId, now);
+    writeStatements.push(buildMarkRecommendDirtyStatement(db, skillId, now));
   }
   if (!options.skipMarkSearchDirty) {
-    await markSearchDirty(db, skillId, now);
+    writeStatements.push(buildMarkSearchDocumentDirtyStatement(db, skillId, now));
   }
+  await runStatementsBatchedOrSequential(db, writeStatements);
 
   const affectedCategorySlugs = new Set<string>([
     ...previousCategorySlugs,

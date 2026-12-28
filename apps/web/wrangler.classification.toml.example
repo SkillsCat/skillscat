@@ -25,6 +25,7 @@ head_sampling_rate = 1
 [[queues.consumers]]
 queue = "skillscat-classification"
 max_batch_size = 5
+max_concurrency = 2
 max_batch_timeout = 60
 max_retries = 3
 dead_letter_queue = "skillscat-classification-dlq"
@@ -68,6 +69,7 @@ name = "skillscat-classification-production"
 [[env.production.queues.consumers]]
 queue = "skillscat-classification"
 max_batch_size = 5
+max_concurrency = 2
 max_batch_timeout = 60
 max_retries = 3
 dead_letter_queue = "skillscat-classification-dlq"

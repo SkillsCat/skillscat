@@ -71,7 +71,6 @@ import {
   getSkillSourceCacheKey,
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
 } from '../src/lib/server/cache/keys';
-import { syncCategoryPublicStats } from '../src/lib/server/db/business/stats';
 import { markSearchDirty } from '../src/lib/server/ranking/search-precompute';
 import { markRecommendDirty } from '../src/lib/server/ranking/recommend-precompute';
 import { deleteSkillArtifactsAndInvalidateCaches } from '../src/lib/server/skill/delete';
@@ -4345,12 +4344,6 @@ export default {
       await invalidatePublicDiscoveryCaches(`indexing batch (${batch.messages.length} messages)`);
     }
     if (batchContext.affectedCategorySlugs.size > 0) {
-      try {
-        await syncCategoryPublicStats(env.DB, batchContext.affectedCategorySlugs);
-      } catch (error) {
-        log.error('Failed to sync category public stats after inline classification:', error);
-      }
-
       try {
         await invalidateCategoryCaches(batchContext.affectedCategorySlugs);
       } catch (error) {

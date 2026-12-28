@@ -479,7 +479,7 @@ async function syncCategoryStatsBatch(db: D1Database, slugs: string[], now: numb
       values.push(topRankedSkillIdsJson);
     }
     writes.push(db.prepare(`
-      UPDATE category_public_stats SET license_reviewed = 1, license_sync_token = NULL,
+      UPDATE category_public_stats SET license_reviewed = 1, license_sync_token = NULL, refresh_requested_at = NULL,
         ${columns.map(column => column + ' = ?').join(', ')}
       WHERE category_slug = ? AND license_sync_token = ?
     `).bind(...values, slug, token));

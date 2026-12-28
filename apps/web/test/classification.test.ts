@@ -6,18 +6,6 @@ vi.mock('../src/lib/server/cache/categories', () => ({
   invalidateCategoryCaches: vi.fn(async () => {}),
 }));
 
-vi.mock('../src/lib/server/db/business/stats', () => ({
-  syncCategoryPublicStats: vi.fn(async () => {}),
-}));
-
-vi.mock('../src/lib/server/ranking/recommend-precompute', () => ({
-  markRecommendDirty: vi.fn(async () => {}),
-}));
-
-vi.mock('../src/lib/server/ranking/search-precompute', () => ({
-  markSearchDirty: vi.fn(async () => {}),
-}));
-
 import classificationWorker, {
   classifyWithAI,
   classifyByKeywords,
@@ -42,6 +30,10 @@ import {
   PRECOMPILED_KEYWORD_PATTERNS,
   countKeywordMatches,
 } from '../workers/shared/classification/deterministic';
+
+function isRefreshStatement(sql: string): boolean {
+  return /INSERT INTO (?:category_public_stats|skill_(?:recommend|search)_state)\b/.test(sql);
+}
 
 describe('classification model helpers', () => {
   it('honors a rate limit reported inside an HTTP 200 response without forwarding provider text to logs', async () => {
@@ -477,7 +469,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -621,7 +613,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -735,7 +727,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -849,7 +841,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -969,7 +961,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1045,7 +1037,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),
@@ -1116,7 +1108,7 @@ describe('classification queue preloading', () => {
           if (sql.includes('FROM skills') && sql.includes('WHERE id IN')) {
             throw new Error('preload failed');
           }
-          if (sql.includes('FROM skills') && sql.includes('WHERE id = ?')) {
+          if (!isRefreshStatement(sql) && sql.includes('FROM skills') && sql.includes('WHERE id = ?')) {
             return {
               bind: () => ({ first: async () => ({
                 slug: 'owner/skill-fallback', source_type: 'github', repo_owner: 'owner', repo_name: 'repo',
@@ -1133,7 +1125,7 @@ describe('classification queue preloading', () => {
             };
           }
 
-          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?') {
+          if (sql === 'DELETE FROM skill_categories WHERE skill_id = ?' || isRefreshStatement(sql)) {
             return {
               bind: () => ({
                 run: async () => ({ success: true }),

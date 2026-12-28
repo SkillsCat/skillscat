@@ -58,7 +58,6 @@ import {
   getSkillPageCacheInvalidationKeys,
   getSkillSourceCacheKey,
 } from '../src/lib/server/cache/keys';
-import { syncCategoryPublicStats } from '../src/lib/server/db/business/stats';
 import { getSkillDetailCacheKeys } from '../src/lib/server/skill/detail';
 import {
   buildIndexNowCategoryUrls,
@@ -1111,7 +1110,7 @@ export default {
       } catch (error) {
         batchMetricStats.retried += 1;
         log.error(`Error processing message ${message.id}:`, error);
-        message.retry();
+        message.retry({ delaySeconds: 60 });
         log.log(`Message scheduled for retry: ${message.id}`);
       }
     }
@@ -1123,12 +1122,6 @@ export default {
     );
 
     if (affectedCategorySlugs.size > 0) {
-      try {
-        await syncCategoryPublicStats(env.DB, affectedCategorySlugs);
-      } catch (error) {
-        log.error('Failed to sync category public stats for classification batch:', error);
-      }
-
       try {
         await invalidateCategoryCaches(affectedCategorySlugs);
       } catch (error) {

@@ -1,0 +1,2 @@
+ALTER TABLE `category_public_stats` ADD `refresh_requested_at` integer;--> statement-breakpoint
+CREATE INDEX `category_refresh_requested_idx` ON `category_public_stats` (`refresh_requested_at`,`category_slug`) WHERE "category_public_stats"."refresh_requested_at" IS NOT NULL;
