@@ -140,6 +140,8 @@
           <li>
             <NavigationMenu.Link
               href={i18n.href(`/category/${category.slug}`)}
+              data-sveltekit-preload-data="off"
+              data-sveltekit-preload-code="hover"
               class="category-item"
             >
               <div class="category-icon">

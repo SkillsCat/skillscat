@@ -251,6 +251,8 @@
         {#each section.categories as category (category.slug)}
           <a
             href={i18n.href(`/category/${category.slug}`)}
+            data-sveltekit-preload-data="off"
+            data-sveltekit-preload-code="hover"
             class="category-card group"
           >
             <div class="category-icon-wrapper">
@@ -281,6 +283,8 @@
         {#each filteredDynamicCategories as category (category.slug)}
           <a
             href={i18n.href(`/category/${category.slug}`)}
+            data-sveltekit-preload-data="off"
+            data-sveltekit-preload-code="hover"
             class="category-card group"
           >
             <div class="category-icon-wrapper category-icon-dynamic">

@@ -43,6 +43,7 @@
   let loadedComponent: SearchBoxComponentType | null = null;
   let fallbackInput = $state<HTMLInputElement>();
   let upgradeTimer: ReturnType<typeof setTimeout> | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
   let composing = false;
   let disposed = false;
   let initialSelection = $state<readonly [number, number] | undefined>();
@@ -62,7 +63,24 @@
     }, 120);
   }
 
+  // Tabbing past the navbar shouldn't download a component just as the
+  // user leaves the page. Pointer and input events still load immediately.
+  function onFallbackFocus() {
+    clearTimeout(focusTimer);
+    if (loadedComponent) return scheduleSearchUpgrade();
+    if (loadingPromise) return;
+    focusTimer = setTimeout(() => {
+      if (!disposed && document.activeElement === fallbackInput) void loadSearchBox();
+    }, 100);
+  }
+
+  function onFallbackInput() {
+    if (loadedComponent) scheduleSearchUpgrade();
+    else if (!loadingPromise) void loadSearchBox();
+  }
+
   async function loadSearchBox(options?: { autofocus?: boolean }) {
+    clearTimeout(focusTimer);
     if (options?.autofocus) {
       shouldAutofocusOnUpgrade = true;
     }
@@ -87,7 +105,7 @@
         loadedComponent = module.default;
         scheduleSearchUpgrade();
       } catch (error) {
-        console.error('Failed to load search box enhancement:', error);
+        if (!disposed) console.error('Failed to load search box enhancement:', error);
       } finally {
         loadingPromise = null;
       }
@@ -133,6 +151,7 @@
     }
     return () => {
       disposed = true;
+      clearTimeout(focusTimer);
       clearTimeout(upgradeTimer);
     };
   });
@@ -165,7 +184,7 @@
         enterkeyhint="search"
         bind:this={fallbackInput}
         bind:value
-        oninput={scheduleSearchUpgrade}
+        oninput={onFallbackInput}
         oncompositionstart={() => { composing = true; clearTimeout(upgradeTimer); }}
         oncompositionend={() => { composing = false; scheduleSearchUpgrade(); }}
         placeholder={placeholder}
@@ -173,7 +192,8 @@
         class="deferred-search-input"
         autocomplete="off"
         onkeydown={handleFallbackKeydown}
-        onfocus={() => void loadSearchBox({ autofocus: true })}
+        onfocus={onFallbackFocus}
+        onblur={() => clearTimeout(focusTimer)}
         onpointerdown={() => void loadSearchBox({ autofocus: true })}
       />
 
