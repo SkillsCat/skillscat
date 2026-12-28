@@ -4,34 +4,17 @@ import { getCliAuthSession } from '$lib/server/auth/cli';
 export const load: PageServerLoad = async ({ url, platform, locals }) => {
   const session = await locals.auth?.();
   const sessionId = url.searchParams.get('session');
-
   const db = platform?.env?.DB;
-
-  let cliSession = null;
-  let error = null;
-
-  if (sessionId && db) {
-    const info = await getCliAuthSession(db, sessionId);
-    if (info) {
-      if (info.status !== 'pending') {
-        error = 'This session has already been processed';
-      } else {
-        cliSession = {
-          sessionId: info.id,
-          clientInfo: info.clientInfo,
-          scopes: info.scopes,
-          expiresAt: info.expiresAt,
-        };
-      }
-    } else {
-      error = 'Invalid or expired session';
-    }
-  }
+  const info = sessionId && db ? await getCliAuthSession(db, sessionId) : null;
+  const user = session?.user;
 
   return {
-    user: session?.user ?? null,
-    cliSession,
-    error,
-    sessionId,
+    user: user ? { name: user.name, email: user.email, image: user.image } : null,
+    cliSession: info?.status === 'pending' ? {
+      sessionId: info.id,
+      scopes: info.scopes,
+      remainingMs: Math.max(0, info.expiresAt - Date.now()),
+    } : null,
+    processed: Boolean(info && info.status !== 'pending'),
   };
 };

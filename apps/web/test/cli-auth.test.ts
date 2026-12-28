@@ -5,6 +5,7 @@ import {
   createCliAuthSession,
   exchangeCliAuthCode,
 } from '../src/lib/server/auth/cli';
+import { load } from '../src/routes/registry/auth/login/+page.server';
 import { POST as init } from '../src/routes/registry/auth/init/+server';
 import { POST as authorize } from '../src/routes/registry/auth/authorize/+server';
 import { POST as token } from '../src/routes/registry/auth/token/+server';
@@ -63,6 +64,25 @@ function counts() {
 }
 
 describe('CLI login lifecycle', () => {
+  it('only exposes the current decision, account display and lifetime to the browser', async () => {
+    const id = await pending();
+    const url = new URL('https://skills.cat/registry/auth/login');
+    url.searchParams.set('session', id);
+    const loadPage = () => load({
+      url, platform: { env: { DB: fixture.db } },
+      locals: { auth: async () => ({ user: { id: 'local', name: 'Test', email: 'test@example.com' } }) },
+    } as never);
+    expect(await loadPage()).toEqual({
+      user: { name: 'Test', email: 'test@example.com' },
+      cliSession: { sessionId: id, scopes: ['read', 'write', 'publish'], remainingMs: expect.any(Number) },
+      processed: false,
+    });
+    await authorizeCliSession(fixture.db, id, 'local', 'deny');
+    expect(await loadPage()).toMatchObject({ cliSession: null, processed: true });
+    url.searchParams.delete('session');
+    expect(await loadPage()).toMatchObject({ cliSession: null, processed: false });
+  });
+
   it('leaves pending sessions unchanged if the user signs out before submitting', async () => {
     const id = await pending();
     const request = new Request('https://skills.cat/registry/auth/authorize', {

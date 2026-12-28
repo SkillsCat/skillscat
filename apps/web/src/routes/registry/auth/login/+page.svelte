@@ -1,86 +1,119 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import type { PageProps } from './$types';
   import { signIn } from '$lib/auth-client';
+  import { notifyCli } from '$lib/cli-callback';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
-  import { toast } from '$lib/components/ui/toast-store';
   import { useI18n } from '$lib/i18n/runtime';
   import { getSettingsCopy } from '$lib/i18n/settings';
 
-  interface Props {
-    data: {
-      user: { id: string; name?: string; email?: string; image?: string } | null;
-      cliSession: {
-        sessionId: string;
-        clientInfo: { os?: string; hostname?: string; version?: string } | null;
-        scopes: string[];
-        expiresAt: number;
-      } | null;
-      error: string | null;
-      sessionId: string | null;
-    };
-  }
-
-  let { data }: Props = $props();
+  type Decision = 'approve' | 'deny';
+  let { data }: PageProps = $props();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
-  const copy = $derived(getSettingsCopy(i18n.locale()));
+  const copy = $derived(getSettingsCopy(i18n.locale()).registryAuth);
+  const session = $derived(data.cliSession);
 
-  let loading = $state(false);
-  let success = $state(false);
-  let denied = $state(false);
+  let action = $state<Decision | null>(null);
+  let status = $state<'ready' | 'saving' | 'sending' | 'retry' | 'received' | 'closed' | 'signed-out'>('ready');
+  let requestFailed = $state(false);
+  let elapsed = $state(0);
+  let resultTitle: HTMLElement | undefined = $state();
+  let callback: string | undefined;
+  let active: AbortController | undefined;
+  const seconds = $derived(Math.max(0, Math.ceil(((session?.remainingMs ?? 0) - elapsed) / 1000)));
+  const time = $derived(`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`);
+  const busy = $derived(status === 'saving' || status === 'sending');
 
-  // Initialize error from data
   $effect(() => {
-    if (data.error) toast(data.error, 'error');
+    const duration = session?.remainingMs ?? 0;
+    const start = Date.now();
+    elapsed = 0;
+    action = null;
+    callback = undefined;
+    requestFailed = false;
+    status = 'ready';
+    if (!duration) return;
+
+    const timer = setInterval(() => {
+      elapsed = Date.now() - start;
+      if (elapsed >= duration) {
+        clearInterval(timer);
+        callback = undefined;
+      }
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      active?.abort();
+      active = undefined;
+      callback = undefined;
+    };
   });
 
-  async function authorize(action: 'approve' | 'deny') {
-    if (!data.cliSession) return;
+  async function focusResult() {
+    await tick();
+    resultTitle?.focus();
+  }
 
-    loading = true;
+  async function deliver() {
+    if (!callback || status === 'sending') return;
+    status = 'sending';
+    const controller = new AbortController();
+    active = controller;
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const received = await notifyCli(callback, controller.signal);
+    clearTimeout(timer);
+    if (active !== controller) return;
+    active = undefined;
+    if (received || seconds <= 0) callback = undefined;
+    status = received ? 'received' : 'retry';
+    await focusResult();
+  }
 
+  async function authorize(decision: Decision) {
+    if (!session || status !== 'ready' || seconds <= 0) return;
+    action = decision;
+    requestFailed = false;
+    status = 'saving';
+    const controller = new AbortController();
+    active = controller;
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const res = await fetch('/registry/auth/authorize', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          session_id: data.cliSession.sessionId,
-          action,
-        }),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ session_id: session.sessionId, action: decision }),
+        signal: controller.signal,
       });
-
-      const result = await res.json() as { redirect_url?: string; error?: string };
-
-      if (result.redirect_url) {
-        // Send callback to CLI as a fetch request (not a redirect)
-        try {
-          await fetch(result.redirect_url, { mode: 'no-cors' });
-        } catch {
-          // Ignore fetch errors - the CLI server may close before response
-        }
-
-        if (action === 'approve') {
-          success = true;
-        } else {
-          denied = true;
-        }
-      } else {
-        toast(result.error || messages.device.authorizationFailed, 'error');
+      if (active !== controller) return;
+      if (res.status === 400 || res.status === 401) {
+        status = res.status === 400 ? 'closed' : 'signed-out';
+        await focusResult();
+        return;
       }
+      if (!res.ok) throw new Error();
+      const result = await res.json() as { redirect_url?: string };
+      if (active !== controller) return;
+      if (!result.redirect_url) throw new Error();
+      callback = result.redirect_url;
     } catch {
-      toast(messages.device.authorizeFailed, 'error');
+      if (active !== controller) return;
+      requestFailed = true;
+      status = 'ready';
+      return;
     } finally {
-      loading = false;
+      clearTimeout(timer);
+      if (active === controller) active = undefined;
     }
+    await deliver();
   }
 
   function handleSignIn() {
-    const callbackUrl = data.sessionId
-      ? `/registry/auth/login?session=${encodeURIComponent(data.sessionId)}`
-      : '/registry/auth/login';
+    if (!session || seconds <= 0) return;
     signIn.social({
       provider: 'github',
-      callbackURL: callbackUrl,
+      callbackURL: `/registry/auth/login?session=${encodeURIComponent(session.sessionId)}`,
     });
   }
 
@@ -92,58 +125,49 @@
       default: return scope;
     }
   }
-
-  function getTimeRemaining(): string {
-    if (!data.cliSession?.expiresAt) return '';
-    const remaining = data.cliSession.expiresAt - Date.now();
-    if (remaining <= 0) return messages.common.expired;
-    const minutes = Math.floor(remaining / 60000);
-    return minutes === 1
-      ? i18n.t(messages.common.minuteRemaining, { count: minutes })
-      : i18n.t(messages.common.minutesRemaining, { count: minutes });
-  }
 </script>
 
 <svelte:head>
-  <title>{copy.registryAuth.title}</title>
+  <title>{copy.title}</title>
   <meta name="robots" content="noindex, nofollow" />
 </svelte:head>
 
 <div class="cli-auth-page">
   <div class="cli-auth-card">
-    <div class="logo-centered">
-      <img src="/favicon-256x256.png" alt="SkillsCat" width="88" height="88" />
+    <div class="title">
+      <img src="/favicon-256x256.png" alt="" width="52" height="52" />
+      <h1>{copy.heading}</h1>
     </div>
 
-    <h1>{copy.registryAuth.heading}</h1>
-
-    {#if success}
-      <div class="success-state">
-        <div class="success-icon">
-          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    {#if status === 'received'}
+      <div class:success-state={action === 'approve'} class:denied-state={action === 'deny'}>
+        <div class="receipt" aria-hidden="true">
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="10"/>
-            <path d="M9 12l2 2 4-4"/>
+            <path d={action === 'approve' ? 'M9 12l2 2 4-4' : 'M15 9l-6 6M9 9l6 6'}/>
           </svg>
         </div>
-        <h2>{copy.registryAuth.successTitle}</h2>
-        <p>{copy.registryAuth.successDescription}</p>
+        <h2 tabindex="-1" bind:this={resultTitle}>{action === 'approve' ? copy.successTitle : copy.deniedTitle}</h2>
+        <p class="description">{action === 'approve' ? copy.successDescription : copy.deniedDescription}</p>
       </div>
-    {:else if denied}
-      <div class="denied-state">
-        <div class="denied-icon">
-          <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"/>
-            <path d="M15 9l-6 6M9 9l6 6"/>
-          </svg>
-        </div>
-        <h2>{copy.registryAuth.deniedTitle}</h2>
-        <p>{copy.registryAuth.deniedDescription}</p>
+    {:else if status === 'sending'}
+      <p role="status">{copy.sending}</p>
+    {:else if !session || status === 'closed' || (seconds <= 0 && !busy)}
+      <div class="closed-state" role="status">
+        <h2 tabindex="-1" bind:this={resultTitle}>
+          {data.processed ? copy.processed : session && seconds <= 0 ? messages.common.expired : copy.noValidSession}
+        </h2>
+        <p class="hint">{copy.runLoginHint}</p>
       </div>
-    {:else if !data.user}
-      <!-- Not logged in -->
-      <p class="description">
-        {copy.registryAuth.signInDescription}
-      </p>
+    {:else if status === 'retry'}
+      <div class="retry-state">
+        <h2 tabindex="-1" bind:this={resultTitle}>{copy.disconnected}</h2>
+        <p class="description">{action === 'approve' ? copy.checkTerminal : copy.denyPending}</p>
+        <Button variant="outline" onclick={deliver}>{copy.retryDelivery}</Button>
+        {#if action === 'approve'}<p class="hint">{copy.runLoginHint}</p>{/if}
+      </div>
+    {:else if !data.user || status === 'signed-out'}
+      <p class="description" tabindex="-1" bind:this={resultTitle}>{copy.signInDescription}</p>
 
       <button type="button" onclick={handleSignIn} class="login-button">
         <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
@@ -151,19 +175,27 @@
         </svg>
         <span>{messages.device.signInWithGithub}</span>
       </button>
-    {:else if data.cliSession}
-      <!-- Logged in with valid session -->
+    {:else}
       <p class="description">
-        {copy.registryAuth.requestDescription}
+        {copy.requestDescription}
       </p>
 
       <div class="permissions">
-        <h3>{copy.registryAuth.permissionsRequested}</h3>
+        <div class="permissions-heading">
+          <h2>{copy.permissionsRequested}</h2>
+          <div class="session-expires" role="timer" aria-label={i18n.t(copy.expiresIn, { time })}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 6v6l4 2"/>
+            </svg>
+            {time}
+          </div>
+        </div>
         <ul>
-          {#each data.cliSession.scopes as scope}
+          {#each session.scopes as scope}
             <li>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M9 12l2 2 4-4"/>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+                <path d="M4 12l5 5L20 6"/>
               </svg>
               {getScopeDescription(scope)}
             </li>
@@ -171,15 +203,11 @@
         </ul>
       </div>
 
-      <div class="session-expires">
-        {getTimeRemaining()}
-      </div>
-
       <div class="user-info">
         <span>{messages.device.authorizingAs}</span>
         <Avatar
           src={data.user.image}
-          alt={data.user.name || ''}
+          alt=""
           fallback={data.user.name || ''}
           size="xs"
           border={false}
@@ -188,35 +216,16 @@
         <strong>{data.user.name || data.user.email}</strong>
       </div>
 
-      <div class="actions">
-        <Button variant="cute" onclick={() => authorize('approve')} disabled={loading}>
-          {loading ? messages.common.authorizing : messages.common.authorize}
+      {#if requestFailed}
+        <p class="failure" role="alert">{copy.requestFailed}</p>
+      {/if}
+      <div class="actions" aria-busy={busy}>
+        <Button variant="cute" onclick={() => authorize('approve')} disabled={busy}>
+          {busy && action === 'approve' ? messages.common.authorizing : messages.common.authorize}
         </Button>
-        <Button variant="outline" onclick={() => authorize('deny')} disabled={loading}>
-          {messages.common.deny}
+        <Button variant="outline" onclick={() => authorize('deny')} disabled={busy}>
+          {busy && action === 'deny' ? messages.common.processing : messages.common.deny}
         </Button>
-      </div>
-    {:else}
-      <!-- Logged in but no valid session -->
-      <p class="description">
-        {copy.registryAuth.noValidSession}
-      </p>
-
-      <p class="hint">
-        {copy.registryAuth.runLoginHint}
-      </p>
-
-      <div class="user-info">
-        <span>{messages.device.signedInAs}</span>
-        <Avatar
-          src={data.user.image}
-          alt={data.user.name || ''}
-          fallback={data.user.name || ''}
-          size="xs"
-          border={false}
-          useGithubFallback
-        />
-        <strong>{data.user.name || data.user.email}</strong>
       </div>
     {/if}
   </div>
@@ -224,7 +233,8 @@
 
 <style>
   .cli-auth-page {
-    min-height: 100vh;
+    min-height: calc(100vh - 4.5rem);
+    min-height: calc(100svh - 4.5rem);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -234,7 +244,9 @@
 
   .cli-auth-card {
     width: 100%;
-    max-width: 400px;
+    max-width: 448px;
+    min-width: 0;
+    overflow-wrap: anywhere;
     padding: 2rem;
     background: var(--card);
     border-radius: 1rem;
@@ -242,23 +254,18 @@
     text-align: center;
   }
 
-  .logo-centered {
+  .title {
     display: flex;
+    align-items: center;
     justify-content: center;
-    margin-bottom: 1.25rem;
-  }
-
-  .logo-centered img {
-    width: 88px;
-    height: 88px;
-    border-radius: 16px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+    gap: 0.75rem;
+    margin-bottom: 1rem;
   }
 
   h1 {
     font-size: 1.5rem;
     font-weight: 700;
-    margin-bottom: 0.5rem;
+    line-height: 1.25;
   }
 
   h2 {
@@ -267,16 +274,27 @@
     margin: 1rem 0 0.5rem;
   }
 
-  h3 {
-    font-size: 0.875rem;
-    font-weight: 600;
+  .permissions-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.375rem;
+    flex-wrap: wrap;
     margin-bottom: 0.5rem;
-    text-align: left;
+  }
+
+  .permissions h2 {
+    margin: 0;
+    font-size: 0.875rem;
   }
 
   .description {
     color: var(--muted-foreground);
-    margin-bottom: 1.5rem;
+    text-wrap: balance;
+  }
+
+  .description:not(:last-child) {
+    margin-bottom: 1.25rem;
   }
 
   .permissions {
@@ -301,27 +319,32 @@
     padding: 0.25rem 0;
   }
 
-  .permissions svg {
-    color: var(--primary);
+  .permissions li svg {
+    color: var(--primary-text);
     flex-shrink: 0;
   }
 
   .session-expires {
-    font-size: 0.75rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
     color: var(--muted-foreground);
-    margin-bottom: 1rem;
   }
 
   .user-info {
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 0.5rem;
     font-size: 0.875rem;
     color: var(--muted-foreground);
-    margin-top: 1.5rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--border);
+  }
+
+  .user-info strong {
+    color: var(--fg);
   }
 
   .login-button {
@@ -361,7 +384,7 @@
   .actions {
     display: flex;
     gap: 0.75rem;
-    margin-top: 1.5rem;
+    margin-top: 1.25rem;
   }
 
   .actions :global(.btn) {
@@ -373,25 +396,93 @@
     font-size: 0.875rem;
   }
 
-  .success-state, .denied-state {
-    padding: 1rem 0;
-  }
-
-  .success-icon {
-    color: #22c55e;
-    margin-bottom: 0.5rem;
+  .receipt {
     display: flex;
     justify-content: center;
+    margin-top: 1.25rem;
   }
 
-  .denied-icon {
-    color: #ef4444;
-    margin-bottom: 0.5rem;
-    display: flex;
-    justify-content: center;
+  .success-state .receipt {
+    color: var(--primary);
   }
 
-  .success-state p, .denied-state p {
-    color: var(--muted-foreground);
+  .denied-state .receipt {
+    color: var(--fg);
+  }
+
+  .retry-state .hint, .failure {
+    margin-top: 1.25rem;
+  }
+
+  .failure {
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+
+  .cli-auth-card :global(button) {
+    min-height: 44px;
+    height: auto;
+    white-space: normal;
+    max-width: 100%;
+  }
+
+  .cli-auth-card :global(button:focus-visible) {
+    outline: 3px solid var(--fg);
+    outline-offset: 5px;
+  }
+
+  .cli-auth-card [tabindex="-1"] {
+    border-radius: 0.375rem;
+    scroll-margin-block: 6rem;
+  }
+
+  @media (max-width: 420px), (max-height: 640px) {
+    .cli-auth-page {
+      padding: 0.75rem;
+    }
+
+    .cli-auth-card {
+      padding: 1rem 0.875rem 1.25rem;
+    }
+
+    .title {
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .title img {
+      width: 40px;
+      height: 40px;
+    }
+
+    h1 {
+      font-size: 1.25rem;
+    }
+
+    .description {
+      font-size: 0.9375rem;
+    }
+
+    .permissions {
+      padding: 0.75rem;
+    }
+
+    .permissions li {
+      padding-block: 0.125rem;
+    }
+
+    .description:not(:last-child), .permissions {
+      margin-bottom: 0.875rem;
+    }
+
+    .actions {
+      margin-top: 0.875rem;
+      flex-wrap: wrap;
+    }
+
+    .actions :global(.btn) {
+      flex: 1 1 7rem;
+      padding-inline: 0.5rem;
+    }
   }
 </style>

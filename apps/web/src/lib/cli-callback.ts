@@ -10,3 +10,21 @@ export function isCliCallbackUrl(value: string): boolean {
     return false;
   }
 }
+
+/** The CLI acknowledges receipt before it exchanges the code for tokens. */
+export async function notifyCli(url: string, signal: AbortSignal): Promise<boolean> {
+  if (!isCliCallbackUrl(url)) return false;
+  try {
+    const response = await fetch(url, {
+      mode: 'cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+      signal,
+    });
+    return response.status === 200 && (await response.text()) === 'OK';
+  } catch {
+    return false;
+  }
+}

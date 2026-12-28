@@ -181,25 +181,19 @@ export async function getCliAuthSession(
   sessionId: string
 ): Promise<{
   id: string;
-  callbackUrl: string;
-  state: string;
   status: string;
-  clientInfo: ClientInfo | null;
   scopes: string[];
   expiresAt: number;
 } | null> {
   const result = await db.prepare(`
-    SELECT id, callback_url, state, status, client_info, scopes, expires_at
+    SELECT id, status, scopes, expires_at
     FROM cli_auth_sessions
     WHERE id = ? AND expires_at > ?
   `)
     .bind(sessionId, Date.now())
     .first<{
       id: string;
-      callback_url: string;
-      state: string;
       status: string;
-      client_info: string | null;
       scopes: string;
       expires_at: number;
     }>();
@@ -208,10 +202,7 @@ export async function getCliAuthSession(
 
   return {
     id: result.id,
-    callbackUrl: result.callback_url,
-    state: result.state,
     status: result.status,
-    clientInfo: result.client_info ? JSON.parse(result.client_info) : null,
     scopes: JSON.parse(result.scopes),
     expiresAt: result.expires_at,
   };
