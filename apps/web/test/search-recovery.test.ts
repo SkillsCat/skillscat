@@ -32,6 +32,19 @@ function suggestions(db: D1Database, query: string) {
   return suggest({ url, request: new Request(url), platform: { env: { DB: db } } } as never);
 }
 
+function expectIndexedWindows(plan: string) {
+  // Walking the beginning of each ordered index is intentional. A scan of
+  // either base table or any unrelated index would scale with the catalogue.
+  const scans = plan.split('\n').filter(line => /^SCAN (s|ss|skills|skill_search_state)\b/.test(line));
+  expect(scans.sort()).toEqual([
+    'SCAN s USING INDEX skills_public_non_archived_indexed_idx',
+    'SCAN skills USING INDEX skills_catalog_top_idx',
+    'SCAN skills USING INDEX skills_catalog_trending_idx',
+  ]);
+  expect(plan).toContain('SEARCH skills USING INDEX skills_public_tier_due_idx (tier=?)');
+  expect(plan.match(/SEARCH ss .* \(skill_id=\?\)/g)).toHaveLength(5);
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -61,12 +74,58 @@ describe('search indexing under backlog', () => {
       const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(r => r.detail).join('\n');
       expect(plan).toContain('skill_search_state_pending_document_idx');
       expect(plan).toContain('skill_search_state_due_idx');
-      expect(plan).not.toMatch(/SCAN (?:skills|skill_search_state)\b/);
+      expectIndexedWindows(plan);
       const indexed = sqlite.prepare('SELECT DISTINCT skill_id FROM skill_search_terms').all().map(r => r.skill_id);
       expect(indexed).toEqual(expect.arrayContaining(['s1199', 's1200', 's1', 's99']));
       expect(indexed).not.toContain('s100');
       expect((await registry(db, 'quasar1200')).data.skills[0].id).toBe('s1200');
       expect(sqlite.prepare("SELECT fail_count FROM skill_search_state WHERE skill_id = 's100'").get()?.fail_count).toBe(1);
+    } finally { sqlite.close(); }
+  });
+
+  it('builds missing popular documents inside a backlog without preempting retries, arrivals or edits', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    try {
+      sqlite.exec(`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+        INSERT INTO skills(id,name,slug,description,indexed_at,license_status,quality_status,tier)
+          SELECT 's'||i,'Skill '||i,'owner/s'||i,'magnetar'||i,i,'permissive','pending','cold' FROM n;
+        UPDATE skills SET quality_status='eligible' WHERE rowid IN (601,602,604);
+        UPDATE skills SET trending_score=500 WHERE rowid IN (601,604);
+        UPDATE skills SET stars=50000 WHERE rowid IN (602,604);
+        UPDATE skills SET tier='hot',next_update_at=rowid WHERE rowid IN (603,604);
+        UPDATE skills SET indexed_at=9000 WHERE rowid=620;
+
+        UPDATE skills SET trending_score=5000,stars=90000,tier='hot',quality_status='eligible'
+          WHERE rowid BETWEEN 605 AND 614;
+        UPDATE skills SET visibility='private' WHERE rowid=605;
+        UPDATE skills SET github_hidden_visibility='public' WHERE rowid=606;
+        UPDATE skills SET tier='archived' WHERE rowid=607;
+        UPDATE skills SET license_status='restricted' WHERE rowid=608;
+        UPDATE skills SET license_status='unavailable' WHERE rowid=609;
+        UPDATE skills SET visibility='unlisted' WHERE rowid=610;
+        INSERT INTO skill_search_state(skill_id,dirty,next_update_at,precomputed_at,algo_version,fail_count)
+          SELECT id,1,CASE WHEN rowid=611 THEN 9999999999999 ELSE rowid END,
+            CASE WHEN rowid<=600 OR rowid=612 THEN 1 END,
+            CASE WHEN rowid<>620 AND (rowid NOT BETWEEN 601 AND 614 OR rowid=613) THEN 'edited' END,
+            CASE WHEN rowid=611 THEN 1 ELSE 0 END
+          FROM skills;
+        UPDATE skill_search_state SET dirty=0 WHERE skill_id='s614';
+        INSERT INTO skill_search_terms(skill_id,term,source) VALUES ('s612','existing','name'),('s613','existing','name');
+        INSERT INTO skill_search_prefixes(skill_id,prefix) VALUES ('s612','ex'),('s613','ex');
+      `);
+      const result = await worker(db, 24);
+      expect(result).toMatchObject({ attempted: 24, succeeded: 24, failed: 0, skipped: 0 });
+      const built = sqlite.prepare("SELECT DISTINCT skill_id FROM skill_search_terms WHERE term<>'existing'").all().map(r => r.skill_id);
+      expect(built).toHaveLength(24);
+      expect(built).toEqual(expect.arrayContaining(['s1', 's601', 's602', 's603', 's604', 's620', 's1500']));
+      for (let n = 605; n <= 614; n++) expect(built).not.toContain('s' + n);
+      expect(sqlite.prepare("SELECT fail_count,next_update_at FROM skill_search_state WHERE skill_id='s611'").get())
+        .toMatchObject({ fail_count: 1, next_update_at: 9999999999999 });
+      const [selection] = queries.filter(item => item.sql.includes('WITH work AS'));
+      expect(selection.sql.match(/FROM skills INDEXED BY skills_(?:public_tier_due|catalog_trending|catalog_top)_idx[^;]*?LIMIT 24/g))
+        .toHaveLength(3);
+      expect((await registry(db, 'magnetar603')).data.skills[0]?.id).toBe('s603');
     } finally { sqlite.close(); }
   });
 
@@ -103,7 +162,7 @@ describe('search indexing under backlog', () => {
       const q = queries.find(item => item.sql.includes('WITH work AS'))!;
       const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + q.sql).all(...q.params).map(r => r.detail).join('\n');
       expect(plan).toContain('skills_public_non_archived_indexed_idx');
-      expect(plan).not.toMatch(/SCAN (?:skills|skill_search_state)\b(?! USING INDEX skills_public_non_archived_indexed_idx)/);
+      expectIndexedWindows(plan);
     } finally { sqlite.close(); }
   });
 

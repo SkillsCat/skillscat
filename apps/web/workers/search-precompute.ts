@@ -14,6 +14,7 @@ import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '../src/lib/server/db/sha
 import { invalidateCache } from '../src/lib/server/cache';
 import { getLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
 import { getRecommendedSkills } from '../src/lib/server/db/business/recommend';
+import { buildRecentActivitySortSql, buildTopRatedSortScoreSql } from '../src/lib/server/ranking';
 import { buildRecommendPrecomputedCacheKey } from '../src/lib/server/ranking/recommend-cache';
 import {
   buildRecommendPrecomputedPayload,
@@ -692,6 +693,55 @@ function parseJsonStringArray(value: string | null | undefined): string[] {
   }
 }
 
+// Older popular skills can fall between the newest arrivals and oldest due
+// jobs. Interleave the public lists and recently refreshed hot skills with
+// those jobs. Overlapping windows still count only once towards the limit.
+const CATALOG_FILTER = `visibility = 'public' AND quality_status = 'eligible'
+  AND license_status NOT IN ('restricted', 'unavailable')`;
+const FIRST_BUILD_WINDOWS = [
+  {
+    index: 'skills_catalog_trending_idx',
+    filter: CATALOG_FILTER,
+    order: 'trending_score DESC, id',
+    first: 2, spacing: 6,
+  },
+  {
+    index: 'skills_catalog_top_idx',
+    filter: CATALOG_FILTER,
+    order: `${buildTopRatedSortScoreSql('stars', 'download_count_90d', 'trending_score')} DESC,
+      stars DESC, download_count_90d DESC, download_count_30d DESC, trending_score DESC,
+      ${buildRecentActivitySortSql('last_commit_at', 'updated_at')} DESC`,
+    first: 4, spacing: 8,
+  },
+  {
+    // The hourly trending update rotates this window, including skills that
+    // are in neither curated list. Keep it behind the public list windows.
+    index: 'skills_public_tier_due_idx',
+    filter: "visibility = 'public' AND tier = 'hot'",
+    order: 'next_update_at DESC',
+    first: 6, spacing: 12,
+  },
+] as const;
+
+function firstBuildWindowsSql(limit: number): string {
+  // Limit each ordered index walk before joining, even when
+  // almost every entry already has a document or is waiting for a retry.
+  return FIRST_BUILD_WINDOWS.map(({ index, filter, order, first, spacing }) => `
+    SELECT ss.skill_id, ${first} + ${spacing} *
+      (row_number() OVER (ORDER BY ss.next_update_at, ss.skill_id) - 1) AS slot
+    FROM (
+      SELECT id, tier, github_hidden_visibility, license_status
+      FROM skills INDEXED BY ${index}
+      WHERE ${filter} ORDER BY ${order} LIMIT ${Math.min(limit, 100)}
+    ) listed
+    CROSS JOIN skill_search_state ss ON ss.skill_id = listed.id
+    WHERE listed.tier <> 'archived' AND listed.github_hidden_visibility IS NULL
+      AND listed.license_status NOT IN ('restricted','unavailable')
+      AND ss.dirty = 1 AND ss.precomputed_at IS NULL AND ss.algo_version IS NULL
+      AND ss.next_update_at <= ?
+  `).join(' UNION ALL ');
+}
+
 export async function processSearchPrecomputeBatch(
   env: SearchPrecomputeEnv
 ) {
@@ -764,6 +814,8 @@ export async function processSearchPrecomputeBatch(
           WHERE next_update_at IS NULL AND dirty = 1
           ORDER BY skill_id LIMIT ${limit}
         )
+        UNION ALL
+        SELECT skill_id, slot FROM (${firstBuildWindowsSql(limit)})
       ),
       state_candidates AS MATERIALIZED (
         SELECT skill_id, MIN(slot) AS slot FROM work
@@ -808,7 +860,7 @@ export async function processSearchPrecomputeBatch(
       FROM ranked_candidates rc
       ORDER BY rc.slot, rc.id
     `)
-      .bind(now, now, now, limit)
+      .bind(now, now, now, ...FIRST_BUILD_WINDOWS.map(() => now), limit)
       .all<SearchPrecomputeCandidate>();
   } catch (err) {
     throw new Error('Search precompute query failed. Check pending D1 migrations.', { cause: err });
