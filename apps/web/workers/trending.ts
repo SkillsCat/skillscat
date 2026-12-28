@@ -46,7 +46,7 @@ import {
   graphqlBatchRepoMetadata,
 } from '../src/lib/server/github-client/queries';
 import { buildRecentActivitySortSql, getNonlinearStarScore, buildTopRatedSortScoreSql } from '../src/lib/server/ranking';
-import { markSearchDirtyBatch } from '../src/lib/server/ranking/search-precompute';
+import { buildMarkSearchDirtyStatements } from '../src/lib/server/ranking/search-precompute';
 import {
   buildSecurityAnalysisMessage,
   markSkillSecurityPremiumDue,
@@ -490,15 +490,18 @@ export async function applySkillRefreshUpdates(
 
     for (let i = 0; i < allUpdates.length; i += D1_SKILL_UPDATE_BATCH_SIZE) {
       const chunk = allUpdates.slice(i, i + D1_SKILL_UPDATE_BATCH_SIZE);
-      await env.DB.batch(
-        chunk.flatMap(u => {
+      // A later tier or API call may fail. Never advance next_update_at
+      // without scheduling the matching search score refresh.
+      await env.DB.batch([
+        ...chunk.flatMap(u => {
           const score = statement.bind(u.starSnapshots, u.score, u.tier, u.nextUpdateAt, u.id);
           return u.changedLicenseHead ? [score, env.DB.prepare(`
             UPDATE skills SET license_next_check_at = 1 WHERE id = ? AND source_type = 'github'
               AND license_checked_head IS NOT NULL AND license_checked_head <> ? AND license_next_check_at > ?
           `).bind(u.id, u.changedLicenseHead, Date.now())] : [score];
-        })
-      );
+        }),
+        ...buildMarkSearchDirtyStatements(env.DB, chunk.map(u => u.id)),
+      ]);
     }
   }
 
@@ -1308,11 +1311,6 @@ export default {
     allUpdatedIds.push(...coolResult.updatedIds);
 
     const uniqueUpdatedIds = Array.from(new Set(allUpdatedIds));
-
-    // Mark updated skills as dirty for search score recomputation.
-    if (uniqueUpdatedIds.length > 0) {
-      await markSearchDirtyBatch(env.DB, uniqueUpdatedIds);
-    }
 
     // Dirty categories share the existing hourly maintenance tick. Initial
     // grants can accumulate for an hour without rebuilding the same category.

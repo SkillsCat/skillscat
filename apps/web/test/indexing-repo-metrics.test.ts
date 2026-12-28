@@ -66,6 +66,35 @@ describe('GitHub repository metrics', () => {
     } finally { sqlite.close(); }
   });
 
+  it('keeps score changes and search scheduling together across a failed refresh batch', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const env = { DB: db } as Parameters<typeof applySkillRefreshUpdates>[0];
+    const updates = Array.from({ length: 60 }, (_, i) => ({
+      id: 's' + i, stars: 24, forks: 1, starSnapshots: '[]', score: 7, tier: 'warm' as const, nextUpdateAt: 900,
+    }));
+    try {
+      sqlite.exec(`
+        WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<59)
+        INSERT INTO skills (id,name,slug,visibility,trending_score,next_update_at)
+        SELECT 's'||i,'name','team/s'||i,CASE WHEN i=1 THEN 'private' ELSE 'public' END,1,100 FROM seq;
+        CREATE TRIGGER reject_search BEFORE INSERT ON skill_search_state WHEN NEW.skill_id='s55'
+        BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;
+      `);
+      const state = sqlite.prepare(`
+        SELECT s.trending_score AS score, s.next_update_at AS due, ss.dirty
+        FROM skills s LEFT JOIN skill_search_state ss ON ss.skill_id=s.id WHERE s.id=?
+      `);
+      await expect(applySkillRefreshUpdates(env, updates, [])).rejects.toThrow('synthetic write failure');
+      expect(state.get('s0')).toEqual({ score: 7, due: 900, dirty: 1 });
+      expect(state.get('s1')).toEqual({ score: 7, due: 900, dirty: null });
+      expect(state.get('s55')).toEqual({ score: 1, due: 100, dirty: null });
+      sqlite.exec('DROP TRIGGER reject_search');
+      await applySkillRefreshUpdates(env, updates, []);
+      expect(state.get('s55')).toEqual({ score: 7, due: 900, dirty: 1 });
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skill_search_state WHERE dirty=1').get()).toEqual({ n: 59 });
+    } finally { sqlite.close(); }
+  });
+
   it('finds divergent cold repositories across a page boundary and advances past a large repository', async () => {
     const { db, sqlite } = createMigratedDb();
     try {

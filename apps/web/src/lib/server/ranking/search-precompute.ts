@@ -462,19 +462,28 @@ export async function markSearchDirty(
   await buildMarkSearchDocumentDirtyStatement(db, skillId, now).run();
 }
 
+export function buildMarkSearchDirtyStatements(
+  db: D1Database,
+  skillIds: string[],
+  now: number = Date.now()
+): D1PreparedStatement[] {
+  const uniqueIds = Array.from(new Set(skillIds.filter(Boolean)));
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < uniqueIds.length; i += SEARCH_STATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + SEARCH_STATE_BATCH_SIZE);
+    statements.push(db.prepare(MARK_SEARCH_DIRTY_SQL).bind(now, now, now, JSON.stringify(chunk)));
+  }
+  return statements;
+}
+
 export async function markSearchDirtyBatch(
   db: D1Database | undefined,
   skillIds: string[],
   now: number = Date.now()
 ): Promise<void> {
-  if (!db || skillIds.length === 0) return;
-
-  const uniqueIds = Array.from(new Set(skillIds.filter(Boolean)));
-  if (uniqueIds.length === 0) return;
-
-  for (let i = 0; i < uniqueIds.length; i += SEARCH_STATE_BATCH_SIZE) {
-    const chunk = uniqueIds.slice(i, i + SEARCH_STATE_BATCH_SIZE);
-    await db.prepare(MARK_SEARCH_DIRTY_SQL).bind(now, now, now, JSON.stringify(chunk)).run();
+  if (!db) return;
+  for (const statement of buildMarkSearchDirtyStatements(db, skillIds, now)) {
+    await statement.run();
   }
 }
 

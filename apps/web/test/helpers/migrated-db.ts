@@ -14,20 +14,26 @@ export function wrapSqliteD1(sqlite: DatabaseSync) {
   const batches: number[] = [];
   const queries: Array<{ sql: string; params: unknown[] }> = [];
   function prepare(sql: string) {
-    let params: unknown[] = [];
-    const record = { sql, params };
+    const record = { sql, params: [] as unknown[] };
     queries.push(record);
-    return {
-      bind(...values: unknown[]) { params = values; record.params = values; return this; },
-      async first<T>() { return (sqlite.prepare(sql).get(...params) as T) ?? null; },
-      async all<T>() { return { results: sqlite.prepare(sql).all(...params) as T[], success: true, meta: {} }; },
-      async raw() {
-        const statement = sqlite.prepare(sql);
-        statement.setReturnArrays(true);
-        return statement.all(...params);
-      },
-      async run() { const result = sqlite.prepare(sql).run(...params); return { success: true, results: [], meta: { changes: Number(result.changes) } }; },
-    };
+    // D1 permits several independently bound copies in the same batch.
+    function bound(params: unknown[]) {
+      return {
+        bind(...values: unknown[]) {
+          record.params = values;
+          return bound(values);
+        },
+        async first<T>() { return (sqlite.prepare(sql).get(...params) as T) ?? null; },
+        async all<T>() { return { results: sqlite.prepare(sql).all(...params) as T[], success: true, meta: {} }; },
+        async raw() {
+          const statement = sqlite.prepare(sql);
+          statement.setReturnArrays(true);
+          return statement.all(...params);
+        },
+        async run() { const result = sqlite.prepare(sql).run(...params); return { success: true, results: [], meta: { changes: Number(result.changes) } }; },
+      };
+    }
+    return bound([]);
   }
   const db = { prepare, async batch(statements: Array<ReturnType<typeof prepare>>) {
     batches.push(statements.length);
