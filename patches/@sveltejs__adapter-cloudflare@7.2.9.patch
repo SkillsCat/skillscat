@@ -1,5 +1,5 @@
 diff --git a/files/worker.js b/files/worker.js
-index 9dd161380da52a922be882bc6f001986108c0cd9..e28e7a1df74f0969238955d4ba25c93912ac450f 100644
+index 9dd161380da52a922be882bc6f001986108c0cd9..724d039ef6516b83f2b92c27182e93b84a51ecf7 100644
 --- a/files/worker.js
 +++ b/files/worker.js
 @@ -10,8 +10,15 @@ async function e(e3, t2) {
@@ -38,12 +38,13 @@ index 9dd161380da52a922be882bc6f001986108c0cd9..e28e7a1df74f0969238955d4ba25c939
      try {
        pathname = decodeURIComponent(pathname);
      } catch {
-@@ -86,9 +92,19 @@ var worker_default = {
+@@ -86,9 +92,28 @@ var worker_default = {
        is_static_asset = manifest.assets.has(filename) || manifest.assets.has(filename + "/index.html") || filename in manifest._.server_assets || filename + "/index.html" in manifest._.server_assets;
      }
      let location = pathname.at(-1) === "/" ? stripped_pathname : pathname + "/";
 -    if (is_static_asset || prerendered.has(pathname) || pathname === version_file || pathname.startsWith(immutable)) {
-+    const serve_asset = is_static_asset || prerendered.has(pathname) || pathname === version_file || pathname.startsWith(immutable);
++    const immutable_asset = pathname.startsWith(immutable);
++    const serve_asset = is_static_asset || prerendered.has(pathname) || pathname === version_file || immutable_asset;
 +    const redirect_asset = location && prerendered.has(location);
 +    // SkillsCat checks skill visibility and negotiates the representation in its hooks.
 +    // A URL-only cache entry cannot replace that lookup. Keep Kit data and assets on the normal path.
@@ -52,15 +53,23 @@ index 9dd161380da52a922be882bc6f001986108c0cd9..e28e7a1df74f0969238955d4ba25c939
 +      !stripped_pathname.endsWith("/__data.json") && !stripped_pathname.endsWith(".html__data.json") &&
 +      !stripped_pathname.endsWith("/__route.js");
 +    let res = !skill_document && !pragma.includes("no-cache") && await r2(req);
-+    if (res) return res;
++    if (res && !(immutable_asset && res.status >= 400)) return res;
 +    if (serve_asset) {
        res = await env2.ASSETS.fetch(req);
 -    } else if (location && prerendered.has(location)) {
++      // The generated _headers rule also gives missing chunks a year-long immutable lifetime.
++      // While versions propagate, a retry may already be served by a different asset manifest.
++      if (immutable_asset && res.status >= 400) {
++        res = new Response(res.body, res);
++        res.headers.set("Cache-Control", "no-store");
++        res.headers.set("CDN-Cache-Control", "no-store");
++        res.headers.set("Cloudflare-CDN-Cache-Control", "no-store");
++      }
 +    } else if (redirect_asset) {
        if (search) location += search;
        res = new Response("", {
          status: 308,
-@@ -117,7 +133,7 @@ var worker_default = {
+@@ -117,7 +142,7 @@ var worker_default = {
        });
      }
      pragma = res.headers.get("cache-control") || "";
