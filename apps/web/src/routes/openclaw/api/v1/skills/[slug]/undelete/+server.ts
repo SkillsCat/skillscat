@@ -1,8 +1,9 @@
+import { buildMarkSearchDocumentDirtyStatement } from '$lib/server/ranking/search-precompute';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { decodeClawHubCompatSlug } from '$lib/server/openclaw/clawhub-compat';
 import { getAuthContext, requireSubmitPublishScope } from '$lib/server/auth/middleware';
-import { canWriteSkill } from '$lib/server/auth/permissions';
+import { canManageSkill } from '$lib/server/auth/permissions';
 import { buildOpenClawResponseHeaders } from '$lib/server/openclaw/registry';
 import { invalidateOpenClawSkillCaches } from '$lib/server/openclaw/cache';
 import {
@@ -67,7 +68,7 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
         o.slug as orgSlug
       FROM skills s
       LEFT JOIN organizations o ON o.id = s.org_id
-      WHERE s.slug = ?
+      WHERE s.slug = ? AND (s.org_id IS NULL OR o.visibility = 'public')
       LIMIT 1
     `)
     .bind(nativeSlug)
@@ -80,11 +81,11 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
     throw error(400, 'Only uploaded SkillsCat skills can be restored through the ClawHub compatibility API.');
   }
 
-  const canWrite = await canWriteSkill(skill.id, {
+  const canManage = await canManageSkill(skill.id, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to restore this skill.');
   }
 
@@ -136,6 +137,7 @@ export const POST: RequestHandler = async ({ params, platform, request, locals }
           SET visibility = 'public', updated_at = ?, indexed_at = ?
           WHERE id = ?
         `).bind(now, now, skill.id),
+        buildMarkSearchDocumentDirtyStatement(db, skill.id, now),
       ];
       if (skill.orgId) {
         statements.push(buildTouchOrganizationStatement(db, skill.orgId, now));

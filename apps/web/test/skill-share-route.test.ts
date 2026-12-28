@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getAuthContext: vi.fn(),
   requireScope: vi.fn(),
-  canWriteSkill: vi.fn(),
+  canManageSkill: vi.fn(),
   grantSkillPermission: vi.fn(),
   revokeSkillPermission: vi.fn(),
   listSkillPermissions: vi.fn(),
@@ -17,7 +17,7 @@ vi.mock('../src/lib/server/auth/middleware', () => ({
 }));
 
 vi.mock('../src/lib/server/auth/permissions', () => ({
-  canWriteSkill: mocks.canWriteSkill,
+  canManageSkill: mocks.canManageSkill,
   grantSkillPermission: mocks.grantSkillPermission,
   revokeSkillPermission: mocks.revokeSkillPermission,
   listSkillPermissions: mocks.listSkillPermissions,
@@ -63,6 +63,7 @@ function createDb(options: { withNotifications?: boolean } = {}) {
   sqlite.exec(`
     CREATE TABLE user (
       id TEXT PRIMARY KEY NOT NULL,
+      email_verified INTEGER NOT NULL DEFAULT 1,
       name TEXT,
       email TEXT
     );
@@ -70,7 +71,8 @@ function createDb(options: { withNotifications?: boolean } = {}) {
     CREATE TABLE skills (
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
-      slug TEXT NOT NULL
+      slug TEXT NOT NULL,
+      visibility TEXT NOT NULL DEFAULT 'private'
     );
 
     INSERT INTO user (id, name, email) VALUES
@@ -140,7 +142,7 @@ function userAuth(userId: string, name: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getAuthContext.mockResolvedValue(orgAuth());
-  mocks.canWriteSkill.mockResolvedValue(true);
+  mocks.canManageSkill.mockResolvedValue(true);
   mocks.grantSkillPermission.mockResolvedValue('permission-1');
   mocks.revokeSkillPermission.mockResolvedValue(true);
   mocks.listSkillPermissions.mockResolvedValue([]);
@@ -162,7 +164,7 @@ describe('skill share route', () => {
 
     expect(response.status).toBe(200);
     expect(mocks.requireScope).toHaveBeenCalledWith(expect.objectContaining({ orgId: 'org-1' }), 'write');
-    expect(mocks.canWriteSkill).toHaveBeenCalledWith('skill-1', {
+    expect(mocks.canManageSkill).toHaveBeenCalledWith('skill-1', {
       userId: null,
       orgId: 'org-1',
     }, db);
@@ -233,7 +235,7 @@ describe('skill share route', () => {
       request: request('POST', { userId: 'user-2' }),
     } as never)).rejects.toMatchObject({ status: 401 });
 
-    mocks.canWriteSkill.mockResolvedValueOnce(false);
+    mocks.canManageSkill.mockResolvedValueOnce(false);
     await expect(GET({
       locals: {},
       platform: { env: { DB: db } },
@@ -261,6 +263,19 @@ describe('skill share route', () => {
     } as never)).rejects.toMatchObject({ status: 400 });
     expect(mocks.grantSkillPermission).not.toHaveBeenCalled();
   });
+
+  it.each([{ email: 5 }, { email: {} }, { userId: [] }, { email: ' ' }, { userId: 'u', email: '' }, { userId: null }])(
+    'rejects an invalid recipient %j before any grant or revoke', async (body) => {
+      const { POST, DELETE } = await import('../src/routes/api/skills/[id]/share/+server');
+      for (const [method, handler] of [['POST', POST], ['DELETE', DELETE]] as const) {
+        await expect(handler({
+          locals: {}, platform: { env: { DB: db } }, params: { id: 'skill-1' }, request: request(method, body),
+        } as never)).rejects.toMatchObject({ status: 400 });
+      }
+      expect(mocks.grantSkillPermission).not.toHaveBeenCalled();
+      expect(mocks.revokeSkillPermission).not.toHaveBeenCalled();
+    }
+  );
 
   it('returns a client error for malformed or non-object JSON bodies', async () => {
     const { POST, DELETE } = await import('../src/routes/api/skills/[id]/share/+server');
@@ -331,6 +346,7 @@ describe('skill share notifications', () => {
     expect(JSON.parse(rows[0].metadata!)).toEqual({
       skillId: 'skill-1',
       skillSlug: 'cool-skill',
+      privateSkill: true,
       skillName: 'Cool Skill',
       sharerId: 'owner',
       sharerName: 'Owner',
@@ -360,6 +376,15 @@ describe('skill share notifications', () => {
       permission: 'read',
       expiresAt: null,
     });
+  });
+
+  it('keeps private skill metadata out of notifications for unverified email addresses', async () => {
+    const database = createDb();
+    database.sqlite.exec('UPDATE user SET email_verified=0');
+    mocks.getAuthContext.mockResolvedValueOnce(userAuth('owner', 'Owner'));
+    const response = await shareAsOwner(database as unknown as D1Database, { email: 'grantee@example.com' });
+    expect(response.status).toBe(200);
+    expect(notificationsFor(database, 'grantee')).toEqual([]);
   });
 
   it('does not create a notification when the email matches no registered user', async () => {

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getAuthContext: vi.fn(),
   requireSubmitPublishScope: vi.fn(),
-  canWriteSkill: vi.fn(),
+  canManageSkill: vi.fn(),
   getRepo: vi.fn(),
   invalidateCache: vi.fn(),
   invalidateOpenClawSkillCaches: vi.fn(),
@@ -17,7 +17,7 @@ vi.mock('../src/lib/server/auth/middleware', () => ({
 }));
 
 vi.mock('../src/lib/server/auth/permissions', () => ({
-  canWriteSkill: mocks.canWriteSkill,
+  canManageSkill: mocks.canManageSkill,
 }));
 
 vi.mock('../src/lib/server/github-client/rest', () => ({
@@ -126,6 +126,7 @@ function createDb(skillOverrides: Partial<SkillRow> = {}, accountId: string | nu
             updates.push(bindings);
             return { meta: { changes: 1 } };
           }
+          if (sql.includes('skill_search_')) return { meta: { changes: 1 } };
           if (sql.includes('INSERT INTO github_visibility_preferences')) return { meta: { changes: 1 } };
           if (sql.includes('INSERT INTO license_discovery_state')) return { meta: { changes: 1 } };
           if (sql.includes('UPDATE category_public_stats')) return { meta: { changes: 1 } };
@@ -166,7 +167,7 @@ function visibilityRequest(
 
 beforeEach(() => {
   mocks.getAuthContext.mockResolvedValue(userPrincipal());
-  mocks.canWriteSkill.mockResolvedValue(true);
+  mocks.canManageSkill.mockResolvedValue(true);
   mocks.invalidateCache.mockResolvedValue(undefined);
   mocks.invalidateOpenClawSkillCaches.mockResolvedValue(undefined);
   mocks.syncCategoryPublicStats.mockResolvedValue(undefined);
@@ -382,7 +383,7 @@ describe('uploaded skill visibility transitions', () => {
       expect(securityUpdates[0].bindings[1]).toBe('skill-1');
       // Revoke discovery snapshots, update visibility, save preference, and reset VT in the same transaction.
       expect(db.batch).toHaveBeenCalledTimes(1);
-      expect(db.batch.mock.calls[0][0]).toHaveLength(5);
+      expect(db.batch.mock.calls[0][0]).toHaveLength(8);
     }
   );
 

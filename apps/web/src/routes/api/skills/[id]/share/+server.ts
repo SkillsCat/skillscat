@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
 import {
-  canWriteSkill,
+  canManageSkill,
   grantSkillPermission,
   revokeSkillPermission,
   listSkillPermissions,
@@ -21,6 +21,20 @@ async function readJsonObject(request: Request): Promise<Record<string, unknown>
   }
 
   return value as Record<string, unknown>;
+}
+
+function readGrantee({ email, userId }: Record<string, unknown>): { granteeType: 'email' | 'user'; granteeId: string } {
+  if ((email === undefined) === (userId === undefined)) throw error(400, 'Provide exactly one of email or userId');
+  if (email !== undefined) {
+    if (typeof email !== 'string' || email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      throw error(400, 'Invalid email address');
+    }
+    return { granteeType: 'email', granteeId: email.trim().toLowerCase() };
+  }
+  if (typeof userId !== 'string' || !userId.trim() || userId.length > 256 || /[\x00-\x1f\x7f]/.test(userId)) {
+    throw error(400, 'Invalid userId');
+  }
+  return { granteeType: 'user', granteeId: userId.trim() };
 }
 
 /**
@@ -43,56 +57,25 @@ export const POST: RequestHandler = async ({ locals, platform, request, params }
     throw error(400, 'Skill ID is required');
   }
 
-  // Check write permission
-  const canWrite = await canWriteSkill(skillId, {
+  // Only skill managers can change access or list recipients.
+  const canManage = await canManageSkill(skillId, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to share this skill');
   }
 
-  const body = await readJsonObject(request) as {
-    email?: string;
-    userId?: string;
-    permission?: 'read' | 'write';
-    expiresInDays?: number;
-  };
-
-  const { email, userId, permission = 'read', expiresInDays } = body;
-
-  if ((!email && !userId) || (email && userId)) {
-    throw error(400, 'Provide exactly one of email or userId');
-  }
-
-  if (!['read', 'write'].includes(permission)) {
-    throw error(400, 'permission must be read or write');
-  }
-
-  if (
-    expiresInDays !== undefined
-    && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 365)
-  ) {
+  const body = await readJsonObject(request);
+  const { granteeType, granteeId } = readGrantee(body);
+  const { permission = 'read', expiresInDays } = body;
+  if (permission !== 'read' && permission !== 'write') throw error(400, 'permission must be read or write');
+  if (expiresInDays !== undefined && (typeof expiresInDays !== 'number'
+    || !Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 365)) {
     throw error(400, 'expiresInDays must be an integer between 1 and 365');
   }
 
-  const normalizedEmail = email?.trim().toLowerCase();
-  const normalizedUserId = userId?.trim();
-  if (normalizedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-    throw error(400, 'Invalid email address');
-  }
-  if (userId && !normalizedUserId) {
-    throw error(400, 'userId cannot be empty');
-  }
-
-  if (!normalizedEmail && !normalizedUserId) {
-    throw error(400, 'Either email or userId is required');
-  }
-
-  const granteeType = normalizedUserId ? 'user' : 'email';
-  const granteeId = normalizedUserId || normalizedEmail!;
-
-  await grantSkillPermission(
+  const permissionId = await grantSkillPermission(
     skillId,
     granteeType,
     granteeId,
@@ -110,14 +93,14 @@ export const POST: RequestHandler = async ({ locals, platform, request, params }
           SELECT id FROM user WHERE id = ? LIMIT 1
         `).bind(granteeId).first<{ id: string }>()
       : await db.prepare(`
-          SELECT id FROM user WHERE LOWER(email) = LOWER(?) LIMIT 1
+          SELECT id FROM user WHERE email_verified = 1 AND LOWER(email) = ? LIMIT 1
         `).bind(granteeId).first<{ id: string }>();
 
     // Never notify the sharer about their own share
     if (granteeUser && granteeUser.id !== auth.userId) {
       const skill = await db.prepare(`
-        SELECT name, slug FROM skills WHERE id = ? LIMIT 1
-      `).bind(skillId).first<{ name: string; slug: string }>();
+        SELECT name, slug, visibility FROM skills WHERE id = ? LIMIT 1
+      `).bind(skillId).first<{ name: string; slug: string; visibility: string }>();
 
       let sharerName = auth.user?.name || auth.user?.email || null;
       if (!sharerName && auth.userId) {
@@ -137,6 +120,8 @@ export const POST: RequestHandler = async ({ locals, platform, request, params }
       const metadata = JSON.stringify({
         skillId,
         skillSlug: skill?.slug ?? null,
+        // This records the original share, not the recipient's current access.
+        privateSkill: skill?.visibility === 'private',
         skillName,
         sharerId: auth.principalId,
         sharerName,
@@ -164,6 +149,7 @@ export const POST: RequestHandler = async ({ locals, platform, request, params }
 
   return json({
     success: true,
+    permissionId,
     message: `Permission granted to ${granteeId}`,
   });
 };
@@ -188,12 +174,12 @@ export const GET: RequestHandler = async ({ locals, platform, request, params })
     throw error(400, 'Skill ID is required');
   }
 
-  // Check write permission
-  const canWrite = await canWriteSkill(skillId, {
+  // Only skill managers can change access or list recipients.
+  const canManage = await canManageSkill(skillId, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to view shares for this skill');
   }
 
@@ -225,35 +211,16 @@ export const DELETE: RequestHandler = async ({ locals, platform, request, params
     throw error(400, 'Skill ID is required');
   }
 
-  // Check write permission
-  const canWrite = await canWriteSkill(skillId, {
+  // Only skill managers can change access or list recipients.
+  const canManage = await canManageSkill(skillId, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to manage shares for this skill');
   }
 
-  const body = await readJsonObject(request) as {
-    email?: string;
-    userId?: string;
-  };
-
-  const { email, userId } = body;
-
-  if ((!email && !userId) || (email && userId)) {
-    throw error(400, 'Provide exactly one of email or userId');
-  }
-
-  const normalizedEmail = email?.trim().toLowerCase();
-  const normalizedUserId = userId?.trim();
-  if (!normalizedEmail && !normalizedUserId) {
-    throw error(400, 'Either email or userId is required');
-  }
-
-  const granteeType = normalizedUserId ? 'user' : 'email';
-  const granteeId = normalizedUserId || normalizedEmail!;
-
+  const { granteeType, granteeId } = readGrantee(await readJsonObject(request));
   const revoked = await revokeSkillPermission(skillId, granteeType, granteeId, db);
 
   if (!revoked) {

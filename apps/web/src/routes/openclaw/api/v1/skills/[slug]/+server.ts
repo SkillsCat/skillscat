@@ -1,3 +1,4 @@
+import { buildRemoveSearchDocumentStatements } from '$lib/server/ranking/search-precompute';
 import { error, json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import {
@@ -22,7 +23,7 @@ import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
 import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
 import { TRENDING_SNAPSHOT_KEY } from '$lib/server/ranking/trending-snapshot';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
-import { canWriteSkill } from '$lib/server/auth/permissions';
+import { canManageSkill } from '$lib/server/auth/permissions';
 import {
   acquireOpenClawPublishLock,
   readOpenClawManifest,
@@ -205,11 +206,11 @@ export const DELETE: RequestHandler = async ({ params, platform, request, locals
     throw error(400, 'Only uploaded SkillsCat skills can be soft-deleted through the ClawHub compatibility API.');
   }
 
-  const canWrite = await canWriteSkill(skill.id, {
+  const canManage = await canManageSkill(skill.id, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to delete this skill.');
   }
 
@@ -263,6 +264,7 @@ export const DELETE: RequestHandler = async ({ params, platform, request, locals
       if (skill.orgId) {
         statements.push(buildTouchOrganizationStatement(db, skill.orgId, now));
       }
+      statements.push(...buildRemoveSearchDocumentStatements(db, skill.id));
       await db.batch(statements);
     } catch (dbError) {
       try {

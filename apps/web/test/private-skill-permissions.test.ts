@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { describe, expect, it } from 'vitest';
 import {
+  canManageSkill,
   canWriteSkill,
   checkSkillAccess,
   grantSkillPermission,
@@ -58,6 +59,7 @@ function createDb(): D1Database {
 
     CREATE TABLE user (
       id TEXT PRIMARY KEY NOT NULL,
+      email_verified INTEGER NOT NULL DEFAULT 1,
       email TEXT NOT NULL
     );
 
@@ -120,6 +122,29 @@ describe('private skill permissions', () => {
       db
     )).toBe(true);
     expect(await checkSkillAccess('shared', 'shared-user', db)).toBe(false);
+  });
+
+  it('requires verified email and keeps the permission identifier stable across renewals', async () => {
+    const db = createDb();
+    const first = await grantSkillPermission('shared', 'email', 'SHARED.user@example.com', 'read', 'owner-1', db);
+    expect(await grantSkillPermission('shared', 'email', 'shared.user@example.com', 'write', 'owner-1', db, 7)).toBe(first);
+    expect(await canWriteSkill('shared', 'shared-user', db)).toBe(true);
+    expect(await canManageSkill('shared', 'shared-user', db)).toBe(false);
+    await db.prepare("UPDATE user SET email_verified = 0 WHERE id = 'shared-user'").run();
+    expect(await checkSkillAccess('shared', 'shared-user', db)).toBe(false);
+    expect(await canWriteSkill('shared', 'shared-user', db)).toBe(false);
+  });
+
+  it('separates explicit edits from sharing, visibility and deletion', async () => {
+    const db = createDb();
+    await grantSkillPermission('shared', 'user', 'shared-user', 'write', 'owner-1', db);
+    expect(await canWriteSkill('shared', 'shared-user', db)).toBe(true);
+    expect(await canManageSkill('shared', 'shared-user', db)).toBe(false);
+    expect(await canManageSkill('shared', 'owner-1', db)).toBe(true);
+    expect(await canManageSkill('org-skill', 'org-owner', db)).toBe(true);
+    expect(await canManageSkill('org-skill', 'member-1', db)).toBe(true);
+    expect(await canManageSkill('org-skill', 'org-member', db)).toBe(false);
+    expect(await canManageSkill('former-org-skill', 'former-member', db)).toBe(false);
   });
 
   it('lets an organization token access and manage only its organization skills', async () => {

@@ -108,7 +108,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
                 OR (
                   sp.grantee_type = 'email'
                   AND LOWER(sp.grantee_id) = (
-                    SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+                    SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
                   )
                 )
               )
@@ -151,7 +151,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
                   OR (
                     sp.grantee_type = 'email'
                     AND LOWER(sp.grantee_id) = (
-                      SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+                      SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
                     )
                   )
                 )

@@ -2,7 +2,7 @@ import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import type { ApiResponse } from '$lib/types';
 import { getAuthContext, requireScope } from '$lib/server/auth/middleware';
-import { canWriteSkill } from '$lib/server/auth/permissions';
+import { canManageSkill } from '$lib/server/auth/permissions';
 import { resolveSkillDetail } from '$lib/server/skill/detail';
 import { normalizeSkillSlug } from '$lib/skill-path';
 import {
@@ -127,11 +127,11 @@ export const DELETE: RequestHandler = async ({ locals, platform, request, params
     throw error(404, 'Skill not found');
   }
 
-  const canWrite = await canWriteSkill(skill.id, {
+  const canManage = await canManageSkill(skill.id, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to delete this skill');
   }
 

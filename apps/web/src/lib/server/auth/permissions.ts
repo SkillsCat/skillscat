@@ -113,7 +113,7 @@ export async function checkSkillAccess(
         OR (
           grantee_type = 'email'
           AND LOWER(grantee_id) = (
-            SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+            SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
           )
         )
       )
@@ -142,13 +142,20 @@ export async function isSkillOwner(
   return skill?.owner_id === userId;
 }
 
-/**
- * Check if a user can write to a skill (skill owner or organization owner)
- */
-export async function canWriteSkill(
+/** Delegated content edits never include sharing, visibility, ownership, or deletion. */
+export function canManageSkill(skillId: string, principal: SkillPrincipalInput, db: D1Database): Promise<boolean> {
+  return checkWriteAccess(skillId, principal, db, false);
+}
+
+export function canWriteSkill(skillId: string, principal: SkillPrincipalInput, db: D1Database): Promise<boolean> {
+  return checkWriteAccess(skillId, principal, db, true);
+}
+
+async function checkWriteAccess(
   skillId: string,
   principalInput: SkillPrincipalInput,
-  db: D1Database
+  db: D1Database,
+  allowDelegation: boolean
 ): Promise<boolean> {
   const principal = normalizePrincipal(principalInput);
   const skill = await db.prepare(`
@@ -188,7 +195,7 @@ export async function canWriteSkill(
   }
 
   // Check explicit write permission
-  if (!principal.userId) {
+  if (!allowDelegation || !principal.userId) {
     return false;
   }
 
@@ -200,7 +207,7 @@ export async function canWriteSkill(
         OR (
           grantee_type = 'email'
           AND LOWER(grantee_id) = (
-            SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+            SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
           )
         )
       )
@@ -231,18 +238,22 @@ export async function grantSkillPermission(
     ? null
     : now + expiresInDays * 24 * 60 * 60 * 1000;
 
-  await db.prepare(`
+  const saved = await db.prepare(`
     INSERT INTO skill_permissions (id, skill_id, grantee_type, grantee_id, permission, granted_by, created_at, expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(skill_id, grantee_type, grantee_id) DO UPDATE SET
       permission = excluded.permission,
       granted_by = excluded.granted_by,
+      created_at = excluded.created_at,
       expires_at = excluded.expires_at
+    RETURNING id
   `)
-    .bind(id, skillId, granteeType, granteeId, permission, grantedBy, now, expiresAt)
-    .run();
+    .bind(id, skillId, granteeType, granteeType === 'email' ? granteeId.trim().toLowerCase() : granteeId,
+      permission, grantedBy, now, expiresAt)
+    .first<{ id: string }>();
 
-  return id;
+  if (!saved) throw new Error('Failed to save skill permission');
+  return saved.id;
 }
 
 /**

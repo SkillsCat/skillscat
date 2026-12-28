@@ -61,7 +61,7 @@ function mockMutationDependencies(indexNow: {
     requireSubmitPublishScope: vi.fn(),
   }));
   vi.doMock('$lib/server/auth/permissions', () => ({
-    canWriteSkill: async () => true,
+    canManageSkill: async () => true,
   }));
   vi.doMock('$lib/server/openclaw/cache', async (importOriginal) => ({
     ...await importOriginal<typeof import('../src/lib/server/openclaw/cache')>(),

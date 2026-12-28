@@ -246,7 +246,7 @@ export async function resolveRegistryRepo(
 
   return {
     data: await fetchRepoSkills(db, { ...input, access }),
-    cacheControl: 'private, no-cache',
+    cacheControl: 'private, no-store',
     cacheStatus: 'BYPASS',
   };
 }
@@ -294,7 +294,7 @@ async function fetchRepoSkills(
             OR (
               grantee_type = 'email'
               AND LOWER(grantee_id) = (
-                SELECT LOWER(email) FROM user WHERE id = ? LIMIT 1
+                SELECT LOWER(email) FROM user WHERE id = ? AND email_verified = 1 LIMIT 1
               )
             )
           )

@@ -14,7 +14,7 @@ async function getGithubOwner(db: D1Database, userId: string, orgSlug?: string):
     const org = await db.prepare(`
       SELECT o.github_org_id AS githubId, o.id AS orgId FROM organizations o
       JOIN org_members m ON m.org_id = o.id AND m.user_id = ? AND m.role = 'owner'
-      WHERE o.slug = ? COLLATE NOCASE AND o.verified_at IS NOT NULL AND o.github_org_id > 0
+      WHERE o.slug = ? COLLATE NOCASE AND o.visibility = 'public' AND o.verified_at IS NOT NULL AND o.github_org_id > 0
     `).bind(userId, orgSlug).first<{ githubId: number; orgId: string }>();
     return org && { ...org, userId: null };
   }

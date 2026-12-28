@@ -1,3 +1,4 @@
+import { buildMarkSearchDocumentDirtyStatement, buildRemoveSearchDocumentStatements } from '$lib/server/ranking/search-precompute';
 import { getHomeSnapshotR2Key } from '$lib/server/cache/home-snapshot';
 import { revokePublicDiscoveryStatements } from '$lib/server/cache/license-discovery';
 import { ACTIVE_GITHUB_SOURCE_SQL, saveSkillVisibilityPreference } from '$lib/server/skill/github-index-policy';
@@ -8,7 +9,7 @@ import { getGitHubRateLimitKVFromEnv, getGitHubRequestAuthFromEnv } from '$lib/s
 import { invalidateCache } from '$lib/server/cache';
 import { getCategoryPageCacheInvalidationKeys } from '$lib/server/cache/categories';
 import { getAuthContext, requireSubmitPublishScope } from '$lib/server/auth/middleware';
-import { canWriteSkill } from '$lib/server/auth/permissions';
+import { canManageSkill } from '$lib/server/auth/permissions';
 import { getRepo } from '$lib/server/github-client/rest';
 import {
   buildIndexNowSkillUrls,
@@ -90,7 +91,10 @@ function buildVirusTotalStateStatement(
   if (previousVisibility !== 'public' && nextVisibility === 'public') {
     return db.prepare(`
       UPDATE skill_security_state
-      SET vt_eligibility = 'unknown',
+      SET dirty = 1,
+          status = 'pending',
+          next_update_at = NULL,
+          vt_eligibility = 'unknown',
           vt_status = 'pending',
           vt_priority = 0,
           vt_next_attempt_at = NULL,
@@ -204,11 +208,11 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
     throw error(400, 'Skill ID is required');
   }
 
-  const canWrite = await canWriteSkill(skillId, {
+  const canManage = await canManageSkill(skillId, {
     userId: auth.userId,
     orgId: auth.orgId,
   }, db);
-  if (!canWrite) {
+  if (!canManage) {
     throw error(403, 'You do not have permission to change visibility');
   }
 
@@ -239,6 +243,7 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       s.indexed_at AS indexed_at,
       (TRIM(COALESCE(s.readme, '')) <> '') AS has_readme,
       o.slug AS org_slug,
+      o.visibility AS org_visibility,
       o.github_org_id AS github_org_id,
       o.verified_at AS org_verified_at,
       a.username AS owner_username
@@ -262,6 +267,7 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
       indexed_at: number | null;
       has_readme: number | null;
       org_slug: string | null;
+      org_visibility: 'public' | 'private' | null;
       github_org_id: number | null;
       org_verified_at: number | null;
       owner_username: string | null;
@@ -269,6 +275,10 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
 
   if (!skill) {
     throw error(404, 'Skill not found');
+  }
+
+  if (skill.org_visibility === 'private' && visibility !== 'private') {
+    throw error(403, 'Skills in private organizations must remain private');
   }
 
   const previousIndexNowUrls = buildIndexNowSkillUrls({
@@ -282,6 +292,8 @@ export const PUT: RequestHandler = async ({ locals, platform, request, params })
   const now = Date.now();
   const vtStateStatement = buildVirusTotalStateStatement(db, skillId, skill.visibility, visibility, now);
   const vtExtraStatements = vtStateStatement ? [vtStateStatement] : [];
+  if (becamePublic) vtExtraStatements.push(buildMarkSearchDocumentDirtyStatement(db, skillId, now));
+  if (leftPublic) vtExtraStatements.push(...buildRemoveSearchDocumentStatements(db, skillId));
   const preStatements: D1PreparedStatement[] = leftPublic
     ? revokePublicDiscoveryStatements(
         db,
