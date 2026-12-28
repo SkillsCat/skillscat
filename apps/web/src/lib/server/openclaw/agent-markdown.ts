@@ -12,6 +12,7 @@ function buildOpenClawInstallCommand(skill: SkillDetail): string {
     skillName: skill.name,
     skillPath: skill.skillPath,
     sourceType: skill.sourceType,
+    visibility: skill.visibility,
     repoOwner: skill.repoOwner,
     repoName: skill.repoName,
   };

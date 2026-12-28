@@ -62,11 +62,11 @@ export function buildSkillscatRepoInstallCommand(target: SkillInstallTarget): st
   if (repoSource && target.sourceType === 'github' && target.slug === repoSource) {
     return `npx skillscat add ${repoSource}`;
   }
-  return `npx skillscat add ${target.slug}`;
+  return `npx skillscat add ${quoteShellArgument(target.slug)}`;
 }
 
 export function buildSkillscatInstallCommand(target: SkillInstallTarget): string {
-  return `npx skillscat add ${target.slug}`;
+  return `npx skillscat add ${quoteShellArgument(target.slug)}${target.visibility === 'private' ? ' --private' : ''}`;
 }
 
 export function buildVercelSkillsInstallCommand(target: SkillInstallTarget): string | null {

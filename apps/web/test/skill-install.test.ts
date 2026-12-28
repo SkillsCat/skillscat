@@ -126,7 +126,7 @@ describe('buildAgentInstallPrompt', () => {
     expect(prompt).toContain('Instal·la aquest skill de SkillsCat');
     expect(prompt).toContain('Skill: Original Skill Name');
     expect(prompt).toContain('Repositori: testowner/multi-skill-repo');
-    expect(prompt).toContain('Ordre:\nnpx skillscat add testowner/nested-skill --yes');
+    expect(prompt).toContain(`Ordre:\nnpx skillscat add testowner/nested-skill${visibility === 'private' ? ' --private' : ''} --yes`);
     expect(prompt).not.toContain('--skill');
     expect(prompt.match(/https:\/\/\S+/g)).toEqual(english.match(/https:\/\/\S+/g));
     if (visibility === 'private') {
@@ -194,7 +194,7 @@ describe('buildSkillInstallData', () => {
       repoName: 'private-skill',
       visibility: 'private',
     }).cli).toEqual([
-      { id: 'skillscat', command: 'npx skillscat add testowner/private-skill' },
+      { id: 'skillscat', command: 'npx skillscat add testowner/private-skill --private' },
     ]);
   });
 });

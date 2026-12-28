@@ -1,592 +1,373 @@
 <script lang="ts">
-  /**
-   * SkillManageDialog - Visibility switching and share permission management
-   * for a skill the caller can write to. Used by SkillsList.
-   */
+  import { onMount, tick, untrack } from 'svelte';
+  import Modal from '$lib/components/ui/Modal.svelte';
   import Button from '$lib/components/ui/Button.svelte';
-  import VisibilityBadge from '$lib/components/ui/VisibilityBadge.svelte';
+  import { getUiCopy } from '$lib/i18n/ui';
   import { useI18n } from '$lib/i18n/runtime';
   import { getSettingsCopy } from '$lib/i18n/settings';
+  import type { SettingsSkill } from '$lib/types';
 
-  type Visibility = 'public' | 'private' | 'unlisted';
-
-  interface ManageableSkill {
-    id: string;
-    name: string;
-    visibility: Visibility;
-  }
-
+  type Visibility = SettingsSkill['visibility'];
   interface SharePermission {
     id: string;
-    granteeType: string;
+    granteeType: 'user' | 'email';
     granteeId: string;
-    permission: string;
-    createdAt: number;
+    permission: 'read' | 'write';
     expiresAt: number | null;
   }
 
   interface Props {
-    skill: ManageableSkill | null;
+    skill: SettingsSkill;
+    organization: boolean;
     onClose: () => void;
-    onVisibilityChanged?: () => void | Promise<void>;
+    onVisibilityChanged: () => void | Promise<void>;
   }
 
-  let { skill, onClose, onVisibilityChanged }: Props = $props();
-
+  let { skill, organization, onClose, onVisibilityChanged }: Props = $props();
   const i18n = useI18n();
-  const copy = $derived(getSettingsCopy(i18n.locale()));
+  const copy = $derived(getSettingsCopy(i18n.locale()).skillManage);
+  const visibility = $derived(getUiCopy(i18n.locale()).visibility);
+  const retry = $derived(getSettingsCopy(i18n.locale()).skillsList.retry);
+  const id = $props.id();
+  const options: Visibility[] = ['private', 'unlisted', 'public'];
+  const expiryOptions = $derived([
+    [0, copy.expiresNever], [7, copy.expires7Days], [30, copy.expires30Days],
+    [90, copy.expires90Days], [365, copy.expires365Days],
+  ] as const);
 
-  const VISIBILITIES: Visibility[] = ['public', 'unlisted', 'private'];
-  const EXPIRY_OPTIONS = [0, 7, 30, 90, 365] as const;
-
-  let currentVisibility = $state<Visibility>('private');
-  let updatingVisibility = $state(false);
-  let visibilityError = $state<string | null>(null);
+  // The parent keys this instance by skill ID. A previous dialog's requests
+  // must never update another skill's list or reuse a recipient's form input.
+  const controller = new AbortController();
+  const base = $derived(`/api/skills/${encodeURIComponent(skill.id)}`);
+  let current = $state<Visibility>(untrack(() => skill.visibility));
+  let selected = $state<Visibility>(untrack(() => skill.visibility));
   let repoUrl = $state('');
-  let showRepoUrl = $state(false);
-
+  const needsRepository = $derived(selected === 'public' && selected !== current
+    && !organization && skill.sourceType === 'upload');
+  let pending = $state<'visibility' | 'grant' | 'revoke' | null>(null);
+  let visibilityError = $state('');
+  let visibilityStatus = $state('');
   let shares = $state<SharePermission[]>([]);
-  let sharesLoading = $state(false);
-  let sharesError = $state<string | null>(null);
-  let shareEmail = $state('');
-  let sharePermission = $state<'read' | 'write'>('read');
-  let shareExpiryDays = $state<number>(0);
-  let addingShare = $state(false);
-  let shareFormError = $state<string | null>(null);
-  let revokingKey = $state<string | null>(null);
+  let loading = $state(true);
+  let loadFailed = $state(false);
+  let email = $state('');
+  let emailField = $state<HTMLInputElement>();
+  let permission = $state<'read' | 'write'>('read');
+  let days = $state(0);
+  let shareError = $state('');
+  let shareStatus = $state('');
+  let shareTitle: HTMLHeadingElement;
 
-  function expiryLabel(days: number): string {
-    const labels: Record<number, string> = {
-      0: copy.skillManage.expiresNever,
-      7: copy.skillManage.expires7Days,
-      30: copy.skillManage.expires30Days,
-      90: copy.skillManage.expires90Days,
-      365: copy.skillManage.expires365Days,
-    };
-    return labels[days] ?? copy.skillManage.expiresNever;
-  }
-
-  function formatExpiry(expiresAt: number | null): string {
-    if (!expiresAt) return copy.skillManage.expiresNever;
-    const date = i18n.formatDate(expiresAt, {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-    });
-    return i18n.t(copy.skillManage.expiresOn, { date });
-  }
-
-  async function readErrorMessage(res: Response, fallback: string): Promise<string> {
-    try {
-      const data = (await res.json()) as { message?: string };
-      return data.message || fallback;
-    } catch {
-      return fallback;
-    }
-  }
-
-  async function loadShares(skillId: string) {
-    sharesLoading = true;
-    sharesError = null;
-    try {
-      const res = await fetch(`/api/skills/${skillId}/share`);
-      if (res.ok) {
-        const data = (await res.json()) as { permissions?: SharePermission[] };
-        shares = data.permissions || [];
-      } else {
-        sharesError = await readErrorMessage(res, copy.skillManage.shareLoadFailed);
-      }
-    } catch {
-      sharesError = copy.skillManage.shareLoadFailed;
-    } finally {
-      sharesLoading = false;
-    }
-  }
-
-  async function selectVisibility(next: Visibility) {
-    if (!skill || next === currentVisibility || updatingVisibility) return;
-    updatingVisibility = true;
-    visibilityError = null;
-    try {
-      const body: { visibility: Visibility; repoUrl?: string } = { visibility: next };
-      if (next === 'public' && showRepoUrl && repoUrl.trim()) {
-        body.repoUrl = repoUrl.trim();
-      }
-      const res = await fetch(`/api/skills/${skill.id}/visibility`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        currentVisibility = next;
-        showRepoUrl = false;
-        repoUrl = '';
-        await onVisibilityChanged?.();
-      } else {
-        visibilityError = await readErrorMessage(res, copy.skillManage.visibilityUpdateFailed);
-        if (next === 'public' && /repository url/i.test(visibilityError)) {
-          showRepoUrl = true;
-        }
-      }
-    } catch {
-      visibilityError = copy.skillManage.visibilityUpdateFailed;
-    } finally {
-      updatingVisibility = false;
-    }
-  }
-
-  async function addShare() {
-    if (!skill || addingShare) return;
-    const email = shareEmail.trim().toLowerCase();
-    if (!email) return;
-    addingShare = true;
-    shareFormError = null;
-    try {
-      const body: { email: string; permission: string; expiresInDays?: number } = {
-        email,
-        permission: sharePermission,
-      };
-      if (shareExpiryDays > 0) {
-        body.expiresInDays = shareExpiryDays;
-      }
-      const res = await fetch(`/api/skills/${skill.id}/share`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        shareEmail = '';
-        await loadShares(skill.id);
-      } else {
-        shareFormError = await readErrorMessage(res, copy.skillManage.addShareFailed);
-      }
-    } catch {
-      shareFormError = copy.skillManage.addShareFailed;
-    } finally {
-      addingShare = false;
-    }
-  }
-
-  async function revokeShare(permission: SharePermission) {
-    if (!skill || revokingKey) return;
-    revokingKey = permission.id;
-    shareFormError = null;
-    try {
-      const body = permission.granteeType === 'user'
-        ? { userId: permission.granteeId }
-        : { email: permission.granteeId };
-      const res = await fetch(`/api/skills/${skill.id}/share`, {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        shares = shares.filter((item) => item.id !== permission.id);
-      } else {
-        shareFormError = await readErrorMessage(res, copy.skillManage.revokeFailed);
-      }
-    } catch {
-      shareFormError = copy.skillManage.revokeFailed;
-    } finally {
-      revokingKey = null;
-    }
-  }
-
-  $effect(() => {
-    const skillId = skill?.id;
-    if (!skill || !skillId) return;
-    currentVisibility = skill.visibility;
-    updatingVisibility = false;
-    visibilityError = null;
-    repoUrl = '';
-    showRepoUrl = false;
-    shares = [];
-    shareEmail = '';
-    sharePermission = 'read';
-    shareExpiryDays = 0;
-    shareFormError = null;
-    revokingKey = null;
-    void loadShares(skillId);
+  onMount(() => {
+    void loadShares();
+    return () => controller.abort();
   });
+
+  function expiry(timestamp: number | null): string {
+    if (timestamp === null) return copy.expiresNever;
+    const date = i18n.formatDate(timestamp, { dateStyle: 'medium', timeStyle: 'short' });
+    return Date.now() >= timestamp ? `${copy.expired} · ${date}` : i18n.t(copy.expiresOn, { date });
+  }
+
+  async function send(path: string, method: string, body?: object) {
+    return fetch(`${base}/${path}`, {
+      method,
+      cache: 'no-store',
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    });
+  }
+
+  async function failure(response: Response, fallback: string) {
+    if (response.status >= 500) return fallback;
+    const data = await response.json().catch(() => null) as { message?: unknown } | null;
+    return typeof data?.message === 'string' && data.message ? data.message : fallback;
+  }
+
+  async function loadShares() {
+    loading = true;
+    loadFailed = false;
+    try {
+      const response = await send('share', 'GET');
+      if (!response.ok) throw new Error();
+      const data = await response.json() as { permissions: SharePermission[] };
+      if (!Array.isArray(data.permissions)) throw new Error();
+      shares = data.permissions;
+    } catch {
+      loadFailed = true;
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function saveVisibility(event: SubmitEvent) {
+    event.preventDefault();
+    if (pending || current === selected) return;
+    pending = 'visibility';
+    visibilityError = visibilityStatus = '';
+    try {
+      const response = await send('visibility', 'PUT', {
+        visibility: selected,
+        ...(needsRepository ? { repoUrl: repoUrl.trim() } : {}),
+      });
+      if (!response.ok) {
+        visibilityError = await failure(response, copy.visibilityUpdateFailed);
+        return;
+      }
+      if (controller.signal.aborted) return;
+      current = selected;
+      repoUrl = '';
+      visibilityStatus = copy.saved;
+      await onVisibilityChanged();
+    } catch {
+      visibilityError = current === selected ? copy.refreshFailed : copy.visibilityUpdateFailed;
+    } finally {
+      pending = null;
+    }
+  }
+
+  async function grant(event: SubmitEvent) {
+    event.preventDefault();
+    if (pending || loading || loadFailed || current === 'public') return;
+    pending = 'grant';
+    shareError = shareStatus = '';
+    const address = email.trim().toLowerCase();
+    try {
+      const response = await send('share', 'POST', {
+        email: address, permission, ...(days ? { expiresInDays: days } : {}),
+      });
+      if (!response.ok) {
+        shareError = await failure(response, copy.addShareFailed);
+        return;
+      }
+      shareStatus = i18n.t(copy.granted, { id: address });
+      email = '';
+      permission = 'read';
+      days = 0;
+      await loadShares();
+    } catch {
+      shareError = copy.addShareFailed;
+    } finally {
+      pending = null;
+      await tick();
+      if (!controller.signal.aborted) emailField?.focus();
+    }
+  }
+
+  async function revoke(share: SharePermission) {
+    if (pending || loading) return;
+    pending = 'revoke';
+    shareError = shareStatus = '';
+    try {
+      const response = await send('share', 'DELETE', share.granteeType === 'user'
+        ? { userId: share.granteeId } : { email: share.granteeId });
+      if (!response.ok && response.status !== 404) {
+        shareError = await failure(response, copy.revokeFailed);
+        return;
+      }
+      shares = shares.filter(row => row.id !== share.id);
+      shareStatus = i18n.t(copy.revoked, { id: share.granteeId });
+      if (response.status === 404) await loadShares();
+    } catch {
+      shareError = copy.revokeFailed;
+    } finally {
+      pending = null;
+      if (!controller.signal.aborted) shareTitle.focus();
+    }
+  }
 </script>
 
-{#if skill}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="dialog-overlay" role="presentation" onclick={onClose}>
-    <div
-      class="dialog"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="skill-manage-dialog-title"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-    >
-      <div class="dialog-header">
-        <h2 id="skill-manage-dialog-title">{copy.skillManage.dialogTitle}</h2>
-        <span class="skill-name" title={skill.name}>{skill.name}</span>
-      </div>
+<Modal titleId={id} {onClose} busy={!!pending}>
+  <header>
+    <div>
+      <h1 {id}>{copy.dialogTitle}</h1>
+      <p>{skill.name}</p>
+    </div>
+    <form method="dialog">
+      <Button variant="ghost" type="submit" disabled={!!pending}>{copy.close}</Button>
+    </form>
+  </header>
 
-      <section class="dialog-section">
-        <h3>{copy.skillManage.visibilityTitle}</h3>
-        <p class="section-hint">{copy.skillManage.visibilityHint}</p>
-        <div class="visibility-options" role="radiogroup" aria-label={copy.skillManage.visibilityTitle}>
-          {#each VISIBILITIES as option (option)}
-            <button
-              type="button"
-              class="visibility-option"
-              class:selected={option === currentVisibility}
-              role="radio"
-              aria-checked={option === currentVisibility}
-              disabled={updatingVisibility}
-              onclick={() => selectVisibility(option)}
-            >
-              <VisibilityBadge visibility={option} />
-            </button>
+  {#if skill.privateOrganization}
+    <p class="hint">{getSettingsCopy(i18n.locale()).organizations.privateSkillsOnly}</p>
+  {:else}
+    <form method="post" action="{base}/visibility" onsubmit={saveVisibility}>
+      <fieldset disabled={!!pending}>
+        <legend>{copy.visibilityTitle}</legend>
+        <div class="visibility-options">
+          {#each options as option (option)}
+            <label class:selected={option === selected}>
+              <input
+                type="radio"
+                name="visibility"
+                value={option}
+                bind:group={selected}
+                onchange={() => { visibilityError = visibilityStatus = ''; }}
+              />
+              {visibility[option]}
+            </label>
           {/each}
         </div>
-        {#if showRepoUrl}
-          <div class="repo-url-field">
-            <label for="skill-manage-repo-url">{copy.skillManage.repoUrlLabel}</label>
+        <p class="hint">{selected === 'public' ? copy.publicHint
+          : selected === 'unlisted' ? copy.unlistedHint : copy.privateHint}</p>
+        {#if needsRepository}
+          <label for="{id}-repo">{copy.repoUrlLabel}</label>
+          <input id="{id}-repo" name="repoUrl" type="url" inputmode="url" autocomplete="url" required
+            autocapitalize="none" spellcheck="false" bind:value={repoUrl} placeholder={copy.repoUrlPlaceholder}
+            aria-describedby="{id}-repo-hint" />
+          <p class="hint" id="{id}-repo-hint">{copy.repoUrlRequired}</p>
+        {/if}
+        {#if current !== selected}
+          <Button variant="cute" type="submit" disabled={!!pending}>
+            {pending === 'visibility' ? copy.visibilityUpdating : copy.saveVisibility}
+          </Button>
+        {/if}
+      </fieldset>
+      <p role="status">{visibilityStatus}</p>
+      {#if visibilityError}<p role="alert">{visibilityError}</p>{/if}
+    </form>
+  {/if}
+
+  <section>
+    <h2 tabindex="-1" bind:this={shareTitle}>{copy.shareTitle}</h2>
+    <p class="hint">{current === 'public' ? copy.sharePublicHint : copy.verifiedHint}</p>
+    {#if current !== 'public'}
+      <form method="post" action="{base}/share" onsubmit={grant}>
+        <fieldset class="share-fields" disabled={!!pending || loading || loadFailed}>
+          <div class="recipient">
+            <label for="{id}-email">{copy.emailLabel}</label>
             <input
-              id="skill-manage-repo-url"
-              type="url"
-              bind:value={repoUrl}
-              placeholder={copy.skillManage.repoUrlPlaceholder}
-              disabled={updatingVisibility}
+              id="{id}-email" name="email" type="email" inputmode="email" autocomplete="section-recipient email"
+              autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254"
+              bind:this={emailField} bind:value={email} placeholder={copy.shareEmailPlaceholder} required
             />
-            <p class="section-hint">{copy.skillManage.repoUrlRequired}</p>
           </div>
-        {/if}
-        {#if updatingVisibility}
-          <p class="section-hint">{copy.skillManage.visibilityUpdating}</p>
-        {/if}
-        {#if visibilityError}
-          <p class="error-message">{visibilityError}</p>
-        {/if}
-      </section>
-
-      <section class="dialog-section">
-        <h3>{copy.skillManage.shareTitle}</h3>
-        {#if currentVisibility === 'public'}
-          <p class="section-hint">{copy.skillManage.sharePublicHint}</p>
-        {:else}
-          <p class="section-hint">{copy.skillManage.shareHint}</p>
-
-          {#if sharesLoading}
-            <p class="section-hint">{copy.skillManage.shareLoading}</p>
-          {:else if sharesError}
-            <p class="error-message">{sharesError}</p>
-          {:else if shares.length === 0}
-            <p class="section-hint">{copy.skillManage.shareEmpty}</p>
-          {:else}
-            <ul class="share-list">
-              {#each shares as permission (permission.id)}
-                <li class="share-item">
-                  <div class="share-info">
-                    <span class="share-grantee" title={permission.granteeId}>{permission.granteeId}</span>
-                    <span class="share-meta">
-                      {permission.permission === 'write' ? copy.skillManage.permissionWrite : copy.skillManage.permissionRead}
-                      · {formatExpiry(permission.expiresAt)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    class="revoke-btn"
-                    aria-label={i18n.t(copy.skillManage.revokeShare, { id: permission.granteeId })}
-                    disabled={revokingKey === permission.id}
-                    onclick={() => revokeShare(permission)}
-                  >
-                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-                    </svg>
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-
-          <form class="share-form" onsubmit={(e) => { e.preventDefault(); void addShare(); }}>
-            <label class="sr-only" for="skill-manage-share-email">{copy.skillManage.emailLabel}</label>
-            <input
-              id="skill-manage-share-email"
-              type="email"
-              bind:value={shareEmail}
-              placeholder={copy.skillManage.shareEmailPlaceholder}
-              disabled={addingShare}
-              required
-            />
-            <label class="sr-only" for="skill-manage-share-permission">{copy.skillManage.permissionLabel}</label>
-            <select id="skill-manage-share-permission" bind:value={sharePermission} disabled={addingShare}>
-              <option value="read">{copy.skillManage.permissionRead}</option>
-              <option value="write">{copy.skillManage.permissionWrite}</option>
+          <div>
+            <label for="{id}-permission">{copy.permissionLabel}</label>
+            <select id="{id}-permission" name="permission" bind:value={permission}>
+              <option value="read">{copy.permissionRead}</option>
+              <option value="write">{copy.permissionWrite}</option>
             </select>
-            <label class="sr-only" for="skill-manage-share-expiry">{copy.skillManage.expirationLabel}</label>
-            <select id="skill-manage-share-expiry" bind:value={shareExpiryDays} disabled={addingShare}>
-              {#each EXPIRY_OPTIONS as days (days)}
-                <option value={days}>{expiryLabel(days)}</option>
+          </div>
+          <div>
+            <label for="{id}-expiry">{copy.expirationLabel}</label>
+            <select id="{id}-expiry" name="expiresInDays" bind:value={days}>
+              {#each expiryOptions as [value, label] (value)}
+                <option {value}>{label}</option>
               {/each}
             </select>
-            <Button variant="cute" size="sm" type="submit" disabled={addingShare || !shareEmail.trim()}>
-              {addingShare ? copy.skillManage.addingShare : copy.skillManage.addShare}
-            </Button>
-          </form>
-          {#if shareFormError}
-            <p class="error-message">{shareFormError}</p>
-          {/if}
-        {/if}
-      </section>
-
-      <div class="dialog-actions">
-        <Button variant="ghost" onclick={onClose}>{copy.skillManage.close}</Button>
-      </div>
-    </div>
-  </div>
-{/if}
+          </div>
+          <Button type="submit" variant="cute" disabled={!!pending || loading || loadFailed}>
+            {pending === 'grant' ? copy.addingShare : copy.addShare}
+          </Button>
+        </fieldset>
+        {#if permission === 'write'}<p class="hint">{copy.writeHint}</p>{/if}
+      </form>
+    {/if}
+    <p role="status">{shareStatus}</p>
+    {#if shareError}<p role="alert">{shareError}</p>{/if}
+    {#if loading}
+      <p class="hint" role="status">{copy.shareLoading}</p>
+    {:else if loadFailed}
+      <p role="alert">{copy.shareLoadFailed}</p>
+      <Button variant="outline" onclick={loadShares} disabled={!!pending}>{retry}</Button>
+    {:else if shares.length}
+      <ul>
+        {#each shares as share (share.id)}
+          <li>
+            <div>
+              <strong>{share.granteeId}</strong>
+              <p>{share.permission === 'write' ? copy.permissionWrite : copy.permissionRead} · {expiry(share.expiresAt)}</p>
+            </div>
+            <button type="button" class="revoke" disabled={!!pending}
+              aria-label={i18n.t(copy.revokeShare, { id: share.granteeId })}
+              onclick={() => revoke(share)}>{copy.revoke}</button>
+          </li>
+        {/each}
+      </ul>
+    {:else if current !== 'public'}
+      <p class="hint">{copy.shareEmpty}</p>
+    {/if}
+  </section>
+</Modal>
 
 <style>
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
+  header, li {
     display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    padding: 1rem;
-  }
-
-  .dialog {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 480px;
-    max-height: calc(100vh - 2rem);
-    overflow-y: auto;
-  }
-
-  .dialog-header {
-    margin-bottom: 1.25rem;
-  }
-
-  .dialog-header h2 {
-    font-size: 1.25rem;
-    font-weight: 600;
-    color: var(--foreground);
-  }
-
-  .skill-name {
-    display: block;
-    font-size: 0.875rem;
-    color: var(--muted-foreground);
-    margin-top: 0.25rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .dialog-section {
-    margin-bottom: 1.25rem;
-  }
-
-  .dialog-section h3 {
-    font-size: 0.9375rem;
-    font-weight: 600;
-    color: var(--foreground);
-    margin-bottom: 0.25rem;
-  }
-
-  .section-hint {
-    font-size: 0.8125rem;
-    color: var(--muted-foreground);
-    margin-bottom: 0.5rem;
-  }
-
-  .visibility-options {
-    display: flex;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-  }
-
-  .visibility-option {
-    padding: 0.25rem;
-    border: 2px solid transparent;
-    border-radius: var(--radius-full);
-    background: transparent;
-    cursor: pointer;
-    transition: border-color 0.15s ease;
-  }
-
-  .visibility-option:hover:not(:disabled) {
-    border-color: var(--border);
-  }
-
-  .visibility-option.selected {
-    border-color: var(--primary);
-  }
-
-  .visibility-option:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
-
-  .visibility-option:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 3px var(--primary-subtle);
-  }
-
-  .repo-url-field {
-    margin-top: 0.75rem;
-  }
-
-  .repo-url-field label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 600;
-    color: var(--foreground);
-    margin-bottom: 0.375rem;
-  }
-
-  .repo-url-field input {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    font-size: 0.875rem;
-    color: var(--foreground);
-    background: var(--background);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    margin-bottom: 0.375rem;
-  }
-
-  .repo-url-field input:focus {
-    outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-subtle);
-  }
-
-  .share-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-    margin-bottom: 0.75rem;
-  }
-
-  .share-item {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
-    padding: 0.5rem 0.75rem;
-    background: var(--background);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    gap: 0.875rem;
+    align-items: center;
   }
 
-  .share-info {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .share-grantee {
-    display: block;
-    font-size: 0.875rem;
-    font-weight: 500;
-    color: var(--foreground);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .share-meta {
-    font-size: 0.75rem;
-    color: var(--muted-foreground);
-  }
-
-  .revoke-btn {
+  header { align-items: flex-start; padding-bottom: 1rem; }
+  h1 { font-size: 1.25rem; font-weight: 700; }
+  h2, legend { font-weight: 650; font-size: 1rem; }
+  section { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 1rem; }
+  p { font-size: 0.875rem; color: var(--muted-foreground); line-height: 1.5; }
+  .hint { margin-block: 0.5rem 0.75rem; }
+  [role="status"]:not(:empty), [role="alert"] { margin-top: 0.75rem; font-weight: 600; color: var(--foreground); }
+  [role="alert"] { color: var(--destructive-text); }
+  fieldset { padding: 0; border: 0; min-width: 0; }
+  label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: 0.3rem; }
+  .visibility-options { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+  .visibility-options label {
     display: flex;
+    flex: 1 1 auto;
     align-items: center;
     justify-content: center;
-    width: 1.75rem;
-    height: 1.75rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-full);
-    background: var(--background);
-    color: var(--muted-foreground);
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: color 0.15s ease, border-color 0.15s ease;
-  }
-
-  .revoke-btn:hover:not(:disabled) {
-    color: var(--destructive);
-    border-color: var(--destructive);
-  }
-
-  .revoke-btn:disabled {
-    cursor: not-allowed;
-    opacity: 0.6;
-  }
-
-  .revoke-btn:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 3px var(--primary-subtle);
-  }
-
-  .share-form {
-    display: flex;
     gap: 0.5rem;
-    flex-wrap: wrap;
-    align-items: center;
-  }
-
-  .share-form input[type='email'] {
-    flex: 1;
-    min-width: 10rem;
-    padding: 0.5rem 0.75rem;
-    font-size: 0.875rem;
-    color: var(--foreground);
-    background: var(--background);
-    border: 1px solid var(--border);
+    padding: 0.4rem 0.625rem;
+    min-height: 2.75rem;
     border-radius: var(--radius-md);
-  }
-
-  .share-form input[type='email']:focus {
-    outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-subtle);
-  }
-
-  .share-form select {
-    padding: 0.5rem 0.5rem;
-    font-size: 0.8125rem;
-    color: var(--foreground);
+    border: 2px solid var(--border);
     background: var(--background);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    cursor: pointer;
+    margin: 0;
   }
 
-  .error-message {
-    font-size: 0.8125rem;
-    color: var(--error);
-    margin-top: 0.5rem;
-  }
-
-  .dialog-actions {
-    display: flex;
-    justify-content: flex-end;
+  .visibility-options label.selected { border-color: var(--primary); background: var(--primary-subtle); }
+  input[type="radio"] { width: 1rem; height: 1rem; accent-color: var(--foreground); }
+  .share-fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) auto;
+    align-items: end;
     gap: 0.75rem;
+    padding-bottom: 0.25rem;
+  }
+  .recipient { grid-column: 1 / -1; }
+  input:not([type="radio"]), select {
+    width: 100%;
+    min-width: 0;
+    min-height: 2.75rem;
+    font: inherit;
+    font-size: 1rem;
+    color: var(--foreground);
+    background: var(--background);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.5rem 0.625rem;
   }
 
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
+  ul { list-style: none; margin-top: 0.875rem; }
+  li { border-top: 1px solid var(--border); padding-block: 0.5rem; font-size: 0.875rem; }
+  li strong { font-weight: 600; }
+  .revoke {
+    color: var(--destructive-text);
+    font-size: 0.875rem;
+    font-weight: 600;
+    flex-shrink: 0;
+    min-width: 2.75rem;
+    cursor: pointer;
+  }
+
+  @container (max-width: 25rem) {
+    .share-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+    .share-fields :global(button) { grid-column: 1 / -1; }
+    .visibility-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .visibility-options label { flex-direction: column; gap: 0.25rem; padding-inline: 0.25rem; }
+  }
+
+  @container (max-width: 18rem) {
+    .share-fields { grid-template-columns: 1fr; }
   }
 </style>

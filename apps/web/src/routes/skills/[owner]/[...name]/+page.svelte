@@ -1,6 +1,7 @@
 <script lang="ts">
   import { rightsCopy } from '$lib/i18n/rights';
-  import { onMount, tick } from 'svelte';
+  import { tick } from 'svelte';
+  import { goto } from '$app/navigation';
   import SEO from '$lib/components/common/SEO.svelte';
   import ReadmeBody from '$lib/components/skill/ReadmeBody.svelte';
   import CopyButton from '$lib/components/ui/CopyButton.svelte';
@@ -15,7 +16,7 @@
   import { getLocalizedCategoryBySlug } from '$lib/i18n/categories';
   import { buildAgentInstallPrompt, splitShellCommand } from '$lib/skill-install';
   import { encodeSkillSlugForPath } from '$lib/skill-path';
-  import { createLazyAuthSession } from '$lib/auth-session';
+  import { getAuthSession, resolveSessionUser, type SessionUserSnapshot } from '$lib/auth-session';
   import type {
     ReadmeContent,
     SkillDetail,
@@ -33,6 +34,7 @@
   interface Props {
     data: {
       skill: SkillDetail | null;
+      currentUser: SessionUserSnapshot | null;
       install?: SkillInstallData;
       recommendSkills: SkillCardData[];
       streamedRecommendations?: Promise<SkillCardData[]>;
@@ -62,7 +64,12 @@
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
   const copy = $derived(getSkillPageCopy(i18n.locale()));
-  const { session, start: startAuthSession } = createLazyAuthSession();
+  const session = getAuthSession();
+  const accountChanged = $derived(data.skill?.visibility === 'private' && data.currentUser
+    && resolveSessionUser($session, data.currentUser)?.id !== data.currentUser.id);
+  $effect(() => {
+    if (accountChanged && !$session.isPending) void goto('/', { replaceState: true });
+  });
   const securitySummary = $derived(data.skill?.security ?? null);
   const shouldShowDerivedFromCallout = $derived(
     Boolean(data.skill?.originSlug && data.skill.originRelationType === 'modified_from')
@@ -188,13 +195,6 @@
   let shareMenuRoot = $state<HTMLDivElement | null>(null);
   let shareMenuTrigger = $state<HTMLButtonElement | null>(null);
   let shareMenuCloseTimeout = $state<ReturnType<typeof setTimeout> | null>(null);
-
-  onMount(() => {
-    // Resolve the auth session only when there is evidence of one (server-side
-    // isAuthenticated flag or a better-auth cookie); anonymous visitors never
-    // load the better-auth client bundle.
-    return startAuthSession(Boolean(data.isAuthenticated));
-  });
 
   $effect(() => {
     data.skill?.id;
@@ -915,7 +915,15 @@
   );
 </script>
 
-{#if data.skill}
+{#if data.skill?.visibility === 'private'}
+  <SEO
+    title={copy.privateSkillTitle}
+    description={copy.privateSkillDescription}
+    noindex
+    robots="noindex, nofollow, noarchive"
+    structuredData={null}
+  />
+{:else if data.skill}
   <SEO
     title={skillSeoTitle}
     description={skillDescription}
@@ -943,7 +951,7 @@
   />
 {/if}
 
-{#if data.skill}
+{#if !accountChanged && data.skill}
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 skill-detail-container">
     <!-- Breadcrumb -->
     <nav class="breadcrumb">
