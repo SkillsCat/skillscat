@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { wrapSqliteD1 } from './helpers/migrated-db';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   getCategoryStats,
@@ -85,6 +85,27 @@ function createCategoryStatsDb(): DatabaseSync {
 }
 
 describe('category public stats', () => {
+  it('does not fall back to live aggregation on a disconnected database', async () => {
+    const cause = new Error('D1_ERROR: Network connection lost.');
+    const prepare = vi.fn(() => { throw cause; });
+    await expect(getCategoryStats({ DB: { prepare } as never })).rejects.toBe(cause);
+    expect(prepare).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an unavailable directory out of the API cache', async () => {
+    const { GET } = await import('../src/routes/api/categories/+server');
+    const prepare = vi.fn(() => { throw new Error('D1_ERROR: Replica disconnected from primary.'); });
+    const response = await GET({
+      platform: { env: { DB: { prepare } } }, request: new Request('https://skills.cat/api/categories'),
+    } as never);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(response.status).toBe(503);
+    expect(response.headers.get('Retry-After')).toBe('10');
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.get('X-Cache')).toBe('BYPASS');
+    expect(await response.json()).toEqual({ success: false, error: 'Failed to fetch categories' });
+  });
+
   it('refreshes more categories than D1 can bind at once and keeps public counts scoped to each batch', async () => {
     const sqlite = createCategoryStatsDb();
     try {

@@ -1,4 +1,4 @@
-import { isD1Overloaded } from '$lib/server/db/shared/overload';
+import { isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import { GLOBAL_RANK_SCAN_MIN_CATEGORY_SKILLS, PREDEFINED_CATEGORY_SLUGS } from '$lib/server/db/shared/constants';
 import { buildListCacheKeys } from '$lib/server/db/shared/cache';
 import type { DbEnv } from '$lib/server/db/shared/types';
@@ -399,7 +399,7 @@ export async function getCategoryStats(
     const rows = await readStoredCategoryStats(env.DB, PREDEFINED_CATEGORY_SLUGS);
     return buildCategoryStatsRecord(rows);
   } catch (error) {
-    if (isD1Overloaded(error)) throw error;
+    if (isD1ReadUnavailable(error)) throw error;
     console.error('Failed to load cached category public stats, falling back to live aggregation:', error);
     const aggregateMap = await loadCategoryAggregates(env.DB, PREDEFINED_CATEGORY_SLUGS);
     return buildCategoryStatsRecordFromAggregates(PREDEFINED_CATEGORY_SLUGS, aggregateMap);

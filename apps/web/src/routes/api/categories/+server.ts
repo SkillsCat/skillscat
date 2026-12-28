@@ -1,3 +1,4 @@
+import { D1_RETRY_AFTER_SECONDS, isD1ReadUnavailable } from '$lib/server/db/shared/overload';
 import { getLicenseDiscoveryRevision } from '$lib/server/cache/license-discovery';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
@@ -58,6 +59,14 @@ export const GET: RequestHandler = async ({ platform, request }) => {
     return json({
       success: false,
       error: 'Failed to fetch categories'
-    } satisfies ApiResponse<never>, { status: 500 });
+    } satisfies ApiResponse<never>, isD1ReadUnavailable(error) ? {
+      status: 503,
+      headers: {
+        'Retry-After': String(D1_RETRY_AFTER_SECONDS),
+        'Cache-Control': 'no-store',
+        'CDN-Cache-Control': 'no-store',
+        'X-Cache': 'BYPASS',
+      },
+    } : { status: 500 });
   }
 };
