@@ -82,8 +82,9 @@
     margin: 0 auto;
     padding: 2rem 1rem;
     display: grid;
-    grid-template-columns: 220px minmax(0, 1fr);
-    gap: 2rem;
+    /* Leave room for the full team handle while keeping the content aligned. */
+    grid-template-columns: 14.5rem minmax(0, 1fr);
+    gap: 2rem 1.25rem;
   }
 
   .settings-sidebar {
@@ -95,8 +96,8 @@
   .org-header {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
-    padding: 0.75rem;
+    gap: 0.5rem;
+    padding: 0.75rem 0.625rem;
     margin-bottom: 1.5rem;
     background: var(--card);
     border: 1px solid var(--border);
@@ -124,6 +125,7 @@
   }
 
   .org-slug {
+    font-family: var(--font-mono);
     overflow-wrap: anywhere;
     font-size: 0.75rem;
     color: var(--muted-foreground);
