@@ -1,3 +1,4 @@
+import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
 import { STREAMED_README_PARAM } from '$lib/markdown/readme-protocol';
 import { streamReadmeOpening } from '$lib/server/skill/progressive-readme';
 import { getReadmeOpeningSource } from '$lib/markdown/readme-opening';
@@ -143,7 +144,8 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
     errorKind: 'not_found' as SkillPageErrorKind,
   });
 
-  const createTemporaryFailureResult = () => ({
+  const createTemporaryFailureResult = (unavailable: boolean) => ({
+    unavailable,
     skill: null,
     recommendSkills: [] as SkillCardData[],
     error: 'Failed to load skill',
@@ -540,18 +542,23 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
     const install = buildSkillInstallData(skillForClient);
     const seo = buildSkillSeoPayload(localizedSkill, locals.locale === 'zh-CN' || locals.locale === 'ca' ? locals.locale : 'en');
 
-    setPublicPageCache({
-      setHeaders,
-      request,
-      isAuthenticated: shouldDeferUserState ? false : Boolean(readPrincipal),
-      sMaxAge: 300,
-      staleWhileRevalidate: 1800,
-      varyByLanguageHeader: false,
-      varyByCookie: !shouldDeferUserState,
-    });
-
     if (shouldDeferUserState) {
+      setPublicPageCache({
+        setHeaders,
+        request,
+        isAuthenticated: false,
+        sMaxAge: 300,
+        staleWhileRevalidate: 1800,
+        varyByLanguageHeader: false,
+        varyByCookie: false,
+      });
       setHeaders({ [PUBLIC_SKILL_HTML_CACHE_HEADER]: '1' });
+    } else {
+      setHeaders({
+        'Cache-Control': 'private, no-store',
+        'CDN-Cache-Control': 'no-store',
+        Vary: 'Cookie, Authorization',
+      });
     }
 
     const streamRecommendations = isDataRequest && shouldDeferUserState && !readyRecommendations;
@@ -577,10 +584,12 @@ export const load: PageServerLoad = async ({ params, platform, locals, request, 
   } catch (error) {
     if (isRedirect(error)) throw error;
     console.error('Error loading skill:', error);
+    const unavailable = isD1Overloaded(error);
     setHeaders({
-      'X-Skillscat-Status-Override': '500',
+      'X-Skillscat-Status-Override': unavailable ? '503' : '500',
+      ...(unavailable && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),
       'Cache-Control': 'no-store',
     });
-    return finish(createTemporaryFailureResult());
+    return finish(createTemporaryFailureResult(unavailable));
   }
 };

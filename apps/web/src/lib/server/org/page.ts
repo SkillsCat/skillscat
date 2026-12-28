@@ -1,3 +1,4 @@
+import { isD1Overloaded } from '$lib/server/db/shared/overload';
 import { MEMBER_AUTHOR_USERNAME_SQL } from '$lib/server/org/members';
 import { PUBLIC_DISCOVERY_SKILL_SQL } from '$lib/server/security/discovery';
 import { getCached, invalidateCache } from '$lib/server/cache';
@@ -485,30 +486,21 @@ export async function resolveOrgPagePayload(
       };
     }
 
-    try {
-      const overlayPayload = await applyMemberOverlay(db, publicPayload, session.user.id, offset);
-      return {
-        data: overlayPayload,
-        cacheControl: overlayPayload.org?.userRole ? 'private, no-store' : 'private, no-cache',
-        cacheStatus: offset || overlayPayload.org?.userRole ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
-        status: 200,
-      };
-    } catch (error) {
-      console.error(`Failed to apply org member overlay for ${normalizedSlug}:`, error);
-      return {
-        data: publicPayload,
-        cacheControl: 'private, no-cache',
-        cacheStatus: offset ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
-        status: 200,
-      };
-    }
+    // A failed membership check must not make a signed-in member look like a visitor.
+    const overlayPayload = await applyMemberOverlay(db, publicPayload, session.user.id, offset);
+    return {
+      data: overlayPayload,
+      cacheControl: overlayPayload.org?.userRole ? 'private, no-store' : 'private, no-cache',
+      cacheStatus: offset || overlayPayload.org?.userRole ? 'BYPASS' : (cacheHit ? 'HIT' : 'MISS'),
+      status: 200,
+    };
   } catch (error) {
-    console.error(`Failed to resolve org page payload for ${normalizedSlug}:`, error);
+    console.error('Failed to resolve org page payload:', error);
     return {
       data: buildTemporaryFailurePayload(normalizedSlug),
       cacheControl: 'no-store',
       cacheStatus: 'BYPASS',
-      status: 500,
+      status: isD1Overloaded(error) ? 503 : 500,
     };
   }
 }

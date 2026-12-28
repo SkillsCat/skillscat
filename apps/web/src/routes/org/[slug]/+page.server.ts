@@ -1,3 +1,4 @@
+import { D1_RETRY_AFTER_SECONDS, isD1Overloaded } from '$lib/server/db/shared/overload';
 import type { PageServerLoad } from './$types';
 import {
   ORG_PAGE_SKILLS_LIMIT,
@@ -59,7 +60,8 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
         setHeaders({ 'X-Skillscat-Status-Override': '404' });
       } else {
         setHeaders({
-          'X-Skillscat-Status-Override': '500',
+          'X-Skillscat-Status-Override': resolved.status === 503 ? '503' : '500',
+          ...(resolved.status === 503 && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),
         });
       }
     }
@@ -78,12 +80,15 @@ export const load: PageServerLoad = async ({ params, platform, setHeaders, local
       skills: data.skills ?? [],
       error: data.error ?? null,
       errorKind: data.errorKind ?? null,
+      unavailable: resolved.status === 503,
     };
   } catch (err) {
     if (isRedirect(err)) throw err;
+    const unavailable = isD1Overloaded(err);
     setHeaders({
-      'X-Skillscat-Status-Override': '500',
+      'X-Skillscat-Status-Override': unavailable ? '503' : '500',
+      ...(unavailable && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),
     });
-    return fallback;
+    return { ...fallback, unavailable };
   }
 };

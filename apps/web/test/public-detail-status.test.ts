@@ -223,7 +223,7 @@ afterAll(() => {
 });
 
 describe('public detail status overrides', () => {
-  it('returns a rendered org fallback with 500 override on temporary upstream failures', async () => {
+  it('preserves a 503 and retry guidance on temporary organization failures', async () => {
     const { headers, setHeaders } = createHeadersRecorder();
     const fetch = vi.fn();
     resolveOrgPagePayload.mockResolvedValue({
@@ -257,7 +257,9 @@ describe('public detail status overrides', () => {
       errorKind: 'temporary_failure',
       error: 'Failed to load organization',
     });
-    expect(headers.get('X-Skillscat-Status-Override')).toBe('500');
+    expect(result).toMatchObject({ unavailable: true });
+    expect(headers.get('X-Skillscat-Status-Override')).toBe('503');
+    expect(headers.get('Retry-After')).toBe('10');
     expect(headers.get('Cache-Control')).toBe('no-store');
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -425,6 +427,45 @@ describe('public detail status overrides', () => {
     });
     expect(headers.get('X-Skillscat-Status-Override')).toBe('500');
     expect(headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it.each([false, true])('returns a retryable 503 for D1 overload without retrying it on the page (data: %s)', async (isDataRequest) => {
+    getSkillBySlug.mockRejectedValue(new Error('query failed', {
+      cause: new Error('D1_ERROR: D1 DB is overloaded. Too many requests queued.'),
+    }));
+    const { headers, setHeaders } = createHeadersRecorder();
+    const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
+    const result = await load({
+      params: { owner: 'acme', name: 'demo' }, platform: createPlatform(),
+      locals: { user: null }, request: new Request('https://skills.cat/skills/acme/demo'),
+      fetch: vi.fn(), setHeaders, isDataRequest,
+    } as never);
+    expect(getSkillBySlug).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ skill: null, unavailable: true, errorKind: 'temporary_failure' });
+    expect(headers.get('X-Skillscat-Status-Override')).toBe('503');
+    expect(headers.get('Cache-Control')).toBe('no-store');
+    expect(headers.get('Retry-After')).toBe('10');
+  });
+
+  it.each(['private', 'unlisted'])('keeps %s skill responses out of browser and CDN caches', async (visibility) => {
+    getSkillBySlug.mockResolvedValue({
+      id: 'demo', name: 'Demo', slug: 'acme/demo', description: 'Demo',
+      repoOwner: 'acme', repoName: 'demo', skillPath: '', sourceType: 'upload',
+      visibility, categories: [], readme: null, indexedAt: 123, updatedAt: 123, stars: 0, forks: 0,
+    });
+    loadSkillReadmeFromR2.mockResolvedValue(null);
+    getLightweightRecommendedSkills.mockResolvedValue([]);
+    const { headers, setHeaders } = createHeadersRecorder();
+    const { load } = await import('../src/routes/skills/[owner]/[...name]/+page.server');
+    const result = await load({
+      params: { owner: 'acme', name: 'demo' }, platform: createPlatform(),
+      locals: { user: { id: 'member' }, locale: 'en', authPrincipal: { userId: 'member', scopes: ['read'] } },
+      request: new Request('https://skills.cat/skills/acme/demo'), fetch: vi.fn(), setHeaders, isDataRequest: true,
+    } as never);
+    expect(result.skill?.visibility).toBe(visibility);
+    expect(setPublicPageCache).not.toHaveBeenCalled();
+    expect(headers.get('Cache-Control')).toBe('private, no-store');
+    expect(headers.get('CDN-Cache-Control')).toBe('no-store');
   });
 
   it('keeps skill not-found responses as 404 overrides', async () => {

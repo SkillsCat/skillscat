@@ -72,6 +72,7 @@
       skills: Skill[];
       error: string | null;
       errorKind: OrgPageErrorKind | null;
+      unavailable?: boolean;
     };
   }
 
@@ -223,7 +224,7 @@
   const errorMessage = $derived(
     isTemporaryFailure ? copy.org.temporaryUnavailableMessage : copy.org.notFoundMessage
   );
-  const errorCode = $derived(isTemporaryFailure ? 500 : 404);
+  const errorCode = $derived(isTemporaryFailure ? (data.unavailable ? 503 : 500) : 404);
   const orgSeoKeywords = $derived((() => {
     const keywords: string[] = [];
     const seen = new Set<string>();

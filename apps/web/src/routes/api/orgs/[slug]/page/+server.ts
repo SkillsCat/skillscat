@@ -1,3 +1,4 @@
+import { D1_RETRY_AFTER_SECONDS } from '$lib/server/db/shared/overload';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { resolveOrgPagePayload } from '$lib/server/org/page';
@@ -45,6 +46,7 @@ export const GET: RequestHandler = async ({ params, platform, locals }) => {
       'CDN-Cache-Control': 'no-store',
       Vary: 'Cookie, Authorization',
       'X-Cache': resolved.cacheStatus,
+      ...(resolved.status === 503 && { 'Retry-After': String(D1_RETRY_AFTER_SECONDS) }),
     },
   });
 };

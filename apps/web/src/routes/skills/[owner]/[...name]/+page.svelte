@@ -40,6 +40,7 @@
       streamedRecommendations?: Promise<SkillCardData[]>;
       error?: string;
       errorKind?: SkillPageErrorKind;
+      unavailable?: boolean;
       isOwner?: boolean;
       isBookmarked?: boolean;
       isAuthenticated?: boolean;
@@ -847,7 +848,7 @@
   const errorMessage = $derived(
     getSkillPageErrorMessage(i18n.locale(), skillErrorKind, data.error)
   );
-  const errorCode = $derived(isTemporaryFailure ? 500 : 404);
+  const errorCode = $derived(isTemporaryFailure ? (data.unavailable ? 503 : 500) : 404);
   const seoImageAlt = $derived(
     data.skill
       ? i18n.t(copy.seoImageAlt, { name: data.skill.name })

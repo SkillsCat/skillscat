@@ -15,6 +15,19 @@ afterEach(() => {
 });
 
 describe('organization page cache', () => {
+  it('keeps the temporary error state when membership is unavailable instead of showing a public profile', async () => {
+    mocks.getCached.mockResolvedValue({ data: { org: { id: 'team', slug: 'team' }, members: [], skills: [] }, hit: false });
+    const db = { prepare: () => { throw new Error('D1_ERROR: D1 DB is overloaded. Requests queued for too long.'); } };
+    const { resolveOrgPagePayload } = await import('../src/lib/server/org/page');
+    const result = await resolveOrgPagePayload({
+      db: db as never, locals: { auth: async () => ({ user: { id: 'member' } }) } as never,
+    }, 'team');
+    expect(result).toMatchObject({
+      status: 503, cacheControl: 'no-store', cacheStatus: 'BYPASS',
+      data: { org: null, members: [], skills: [], errorKind: 'temporary_failure' },
+    });
+  });
+
   it('rechecks a cached miss so a newly created organization is immediately visible', async () => {
     mocks.getCached.mockResolvedValue({ data: null, hit: true });
     const db = {
