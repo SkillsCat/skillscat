@@ -23,17 +23,111 @@ const oldSkill = {
 };
 
 describe('tier recalculation scheduling', () => {
+  it('leaves archiving to the Worker that writes a recoverable snapshot', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills (id, name, slug, visibility, source_type, tier, created_at, indexed_at)
+        VALUES ('fresh', 'Fresh', 'acme/fresh', 'public', 'upload', 'cold', unixepoch() * 1000, unixepoch() * 1000),
+               ('old', 'Old', 'acme/old', 'public', 'github', 'warm', 1, 1),
+               ('saved', 'Saved', 'acme/saved', 'public', 'github', 'archived', 1, 1);
+      `);
+      const result = await recalculateTiers({ DB: db, KV: kv, R2: {} as R2Bucket });
+      expect(result).toMatchObject({ total: 3, changed: 1, byTier: { cold: 2, archived: 1 } });
+      expect(sqlite.prepare('SELECT id, tier FROM skills ORDER BY id').all()).toEqual([
+        { id: 'fresh', tier: 'cold' }, { id: 'old', tier: 'cold' }, { id: 'saved', tier: 'archived' },
+      ]);
+      expect(sqlite.prepare('SELECT skill_id, dirty FROM skill_search_state').all()).toEqual([{ skill_id: 'old', dirty: 1 }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('rolls back tier and recommendation updates if the search marker cannot be saved', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills(id, name, slug, stars, tier) VALUES ('busy', 'Busy', 'acme/busy', 1500, 'cold');
+        CREATE TRIGGER fail_search BEFORE INSERT ON skill_search_state BEGIN SELECT RAISE(ABORT, 'test search unavailable'); END;
+      `);
+      await expect(recalculateTiers({ DB: db, KV: kv, R2: {} as R2Bucket })).rejects.toThrow('test search unavailable');
+      expect(sqlite.prepare("SELECT tier FROM skills WHERE id = 'busy'").get()).toEqual({ tier: 'cold' });
+      expect(sqlite.prepare("SELECT 1 FROM skill_recommend_state WHERE skill_id = 'busy'").get()).toBeUndefined();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('preserves concurrent promotions, visibility, immediate refresh and recommendation backoff', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    try {
+      sqlite.exec(`
+        INSERT INTO skills(id, name, slug, stars, tier)
+        VALUES ('visit','Visit','acme/visit',120,'cold'), ('hidden','Hidden','acme/hidden',130,'cold'),
+               ('retry','Retry','acme/retry',110,'cold');
+        INSERT INTO skill_recommend_state(skill_id, fail_count, next_update_at, created_at, updated_at)
+        VALUES ('retry', 2, 99, 1, 1);
+      `);
+      const batch = db.batch.bind(db);
+      vi.spyOn(db, 'batch').mockImplementationOnce(statements => {
+        sqlite.exec(`
+          UPDATE skills SET tier='hot', last_accessed_at=123, next_update_at=-456 WHERE id='visit';
+          UPDATE skills SET visibility='private' WHERE id='hidden';
+        `);
+        return batch(statements);
+      });
+      const stats = await recalculateTiers({ DB: db, KV: kv, R2: {} as R2Bucket });
+      expect(stats.changed).toBe(1);
+      expect(sqlite.prepare('SELECT id, tier, next_update_at FROM skills WHERE id != ? ORDER BY id').all('retry')).toEqual([
+        { id: 'hidden', tier: 'cold', next_update_at: null },
+        { id: 'visit', tier: 'hot', next_update_at: -456 },
+      ]);
+      expect(sqlite.prepare('SELECT skill_id, next_update_at FROM skill_recommend_state').all()).toEqual([
+        { skill_id: 'retry', next_update_at: 99 },
+      ]);
+      expect(sqlite.prepare("SELECT skill_id FROM skill_search_state WHERE skill_id='hidden'").get()).toBeUndefined();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('uses bounded batches and indexed lookups even when a full page changes tier', async () => {
+    const { db, sqlite, batches, queries } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    try {
+      sqlite.exec(`
+        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 500)
+        INSERT INTO skills(id, name, slug, stars, tier)
+        SELECT 's' || i, 'Item ' || i, 'acme/' || i, 110, 'cold' FROM ids
+      `);
+      const stats = await recalculateTiers({ DB: db, KV: kv, R2: {} as R2Bucket });
+      expect(stats.changed).toBe(500);
+      expect(batches).toEqual([3, 3, 3, 3, 3]);
+      for (const query of queries.filter(q => q.sql.includes('json_each'))) {
+        const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${query.sql}`).all(...query.params);
+        expect(JSON.stringify(plan)).toMatch(/SEARCH s USING (?:COVERING )?INDEX \w+ \((?:visibility=\? AND )?id=\?\)/);
+        expect(JSON.stringify(plan)).not.toMatch(/SCAN (?:skills|s)\b/);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('does not archive skills with recent download activity', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-11T00:00:00.000Z'));
 
-    expect(calculateTier({ ...oldSkill, download_count_90d: 1 })).toBe('cold');
+    const recentDownload = { ...oldSkill, download_count_90d: 1 };
+    expect(calculateTier(recentDownload)).toBe('cold');
 
     vi.useRealTimers();
   });
 
   it('keeps archived skills archived until the resurrection flow restores them', () => {
-    expect(calculateTier({ ...oldSkill, tier: 'archived', download_count_90d: 1 })).toBe('archived');
+    expect(calculateTier({ ...oldSkill, tier: 'archived' })).toBe('archived');
   });
 
   it('preserves immediate refresh markers across tier changes', () => {

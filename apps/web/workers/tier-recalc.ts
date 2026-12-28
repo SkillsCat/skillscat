@@ -10,6 +10,7 @@
 
 import type { BaseEnv, SkillTier } from './shared/types';
 import { TIER_CONFIG } from './shared/types';
+import { buildMarkSearchDirtyStatements } from '../src/lib/server/ranking/search-precompute';
 import { getNextRecommendUpdateAt } from '../src/lib/server/ranking/recommend-precompute';
 import { isImmediateRefreshNextUpdateAt } from '../src/lib/server/db/business/access';
 
@@ -27,17 +28,10 @@ interface TierRecalcCursor {
 
 interface SkillForTierCalc {
   id: string;
-  created_at?: number;
   stars: number;
   tier: SkillTier;
   next_update_at: number | null;
   last_accessed_at: number | null;
-  access_count_7d: number;
-  access_count_30d: number;
-  download_count_7d: number;
-  download_count_30d: number;
-  download_count_90d: number;
-  last_commit_at: number | null;
 }
 
 /**
@@ -46,7 +40,6 @@ interface SkillForTierCalc {
 export function calculateTier(skill: SkillForTierCalc): SkillTier {
   const now = Date.now();
   const lastAccess = skill.last_accessed_at || 0;
-  const lastCommit = skill.last_commit_at || 0;
 
   // Archived rows are restored only through the resurrection flow, which also
   // restores their R2 content and category relations.
@@ -54,23 +47,8 @@ export function calculateTier(skill: SkillForTierCalc): SkillTier {
     return 'archived';
   }
 
-  // Check for archive candidates first
-  // Archived: 1 year no access + stars < 5 + 2 years no commit
-  const oneYearAgo = now - 365 * 24 * 60 * 60 * 1000;
-  const twoYearsAgo = now - 2 * 365 * 24 * 60 * 60 * 1000;
-
-  if (
-    skill.stars < 5 &&
-    lastAccess < oneYearAgo &&
-    lastCommit < twoYearsAgo &&
-    skill.access_count_7d === 0 &&
-    skill.access_count_30d === 0 &&
-    skill.download_count_7d === 0 &&
-    skill.download_count_30d === 0 &&
-    skill.download_count_90d === 0
-  ) {
-    return 'archived';
-  }
+  // Only the archive Worker can suspend indexing. It persists a
+  // recoverable snapshot before atomically changing the tier.
 
   // Hot: stars >= 1000 OR accessed in last 7 days
   if (
@@ -202,10 +180,7 @@ export async function recalculateTiers(env: TierRecalcEnv): Promise<{
     let rows: SkillForTierCalc[] = [];
     if (cursor) {
       const result = await env.DB.prepare(`
-        SELECT id, stars, tier, next_update_at, last_accessed_at,
-               access_count_7d, access_count_30d,
-               download_count_7d, download_count_30d, download_count_90d,
-               last_commit_at
+        SELECT id, stars, tier, next_update_at, last_accessed_at
         FROM skills INDEXED BY skills_visibility_id_idx
         WHERE visibility = 'public'
           AND id > ?
@@ -217,10 +192,7 @@ export async function recalculateTiers(env: TierRecalcEnv): Promise<{
       rows = result.results || [];
     } else {
       const result = await env.DB.prepare(`
-        SELECT id, stars, tier, next_update_at, last_accessed_at,
-               access_count_7d, access_count_30d,
-               download_count_7d, download_count_30d, download_count_90d,
-               last_commit_at
+        SELECT id, stars, tier, next_update_at, last_accessed_at
         FROM skills INDEXED BY skills_visibility_id_idx
         WHERE visibility = 'public'
         ORDER BY id ASC
@@ -237,8 +209,8 @@ export async function recalculateTiers(env: TierRecalcEnv): Promise<{
     }
     scanned += rows.length;
 
-    const updates: Array<{ id: string; tier: SkillTier; nextUpdateAt: number | null }> = [];
-
+    const now = Date.now();
+    const updates = [];
     for (const skill of rows) {
       const newTier = calculateTier(skill);
       byTier[newTier]++;
@@ -246,44 +218,51 @@ export async function recalculateTiers(env: TierRecalcEnv): Promise<{
 
       if (newTier !== skill.tier) {
         updates.push({
-          id: skill.id,
-          tier: newTier,
-          nextUpdateAt: resolveTierRecalcNextUpdateAt(skill.next_update_at, newTier),
+          ...skill,
+          newTier,
+          nextUpdate: resolveTierRecalcNextUpdateAt(skill.next_update_at, newTier),
+          nextRecommend: getNextRecommendUpdateAt(newTier, now),
         });
-        changed++;
       }
     }
 
-    // Batch update changed tiers
-    if (updates.length > 0) {
-      const now = Date.now();
-      const statements = updates.map((u) =>
+    // A concurrent visit can promote a skill or request an immediate refresh.
+    // Compare the inputs, then schedule both derived scores in the same batch.
+    for (let i = 0; i < updates.length; i += 100) {
+      const chunk = updates.slice(i, i + 100);
+      const payload = JSON.stringify(chunk);
+      const [applied] = await env.DB.batch([
         env.DB.prepare(`
-          UPDATE skills SET tier = ?, next_update_at = ?, updated_at = ? WHERE id = ?
-        `).bind(u.tier, u.nextUpdateAt, now, u.id)
-      );
-
-      await env.DB.batch(statements);
-
-      const recommendStateStatements = updates.map((u) =>
+          WITH transitions AS MATERIALIZED (
+            SELECT s.id, json_extract(d.value, '$.newTier') AS new_tier,
+                   json_extract(d.value, '$.nextUpdate') AS next_update
+            FROM json_each(?) d CROSS JOIN skills s ON s.id = json_extract(d.value, '$.id')
+            WHERE s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+              AND s.tier = json_extract(d.value, '$.tier')
+              AND s.stars IS json_extract(d.value, '$.stars')
+              AND s.next_update_at IS json_extract(d.value, '$.next_update_at')
+              AND s.last_accessed_at IS json_extract(d.value, '$.last_accessed_at')
+          )
+          UPDATE skills SET tier = t.new_tier, next_update_at = t.next_update, updated_at = ?
+          FROM transitions t WHERE skills.id = t.id
+        `).bind(payload, now),
         env.DB.prepare(`
           INSERT INTO skill_recommend_state (
             skill_id, dirty, next_update_at, precomputed_at, algo_version,
             fail_count, last_error_at, last_fallback_at, created_at, updated_at
           )
-          VALUES (?, 0, ?, NULL, NULL, 0, NULL, NULL, ?, ?)
+          SELECT s.id, 0, json_extract(d.value, '$.nextRecommend'), NULL, NULL, 0, NULL, NULL, ?, ?
+          FROM json_each(?) d CROSS JOIN skills s ON s.id = json_extract(d.value, '$.id')
+          WHERE s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+            AND s.tier = json_extract(d.value, '$.newTier') AND s.updated_at = ?
           ON CONFLICT(skill_id) DO UPDATE SET
-            next_update_at = excluded.next_update_at,
-            updated_at = excluded.updated_at
-        `).bind(
-          u.id,
-          getNextRecommendUpdateAt(u.tier, now),
-          now,
-          now
-        )
-      );
-
-      await env.DB.batch(recommendStateStatements);
+            next_update_at = excluded.next_update_at, updated_at = excluded.updated_at
+          WHERE skill_recommend_state.dirty = 0 AND skill_recommend_state.fail_count = 0
+            AND (skill_recommend_state.next_update_at IS NULL OR skill_recommend_state.next_update_at > excluded.next_update_at)
+        `).bind(now, now, payload, now),
+        ...buildMarkSearchDirtyStatements(env.DB, chunk.map(row => row.id), now),
+      ]);
+      changed += applied.meta.changes;
     }
 
     if (rows.length < batchSize) {
