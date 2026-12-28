@@ -1103,7 +1103,8 @@
                   size="md"
                   loading="eager"
                   fetchpriority="high"
-                  useGithubFallback={data.skill.sourceType === 'github' && !data.skill.orgSlug}
+                  githubLogin={data.skill.sourceType === 'github' && data.skill.visibility === 'public' && !data.skill.orgSlug
+                    ? data.skill.repoOwner : null}
                 />
               </a>
             {:else}
@@ -1586,7 +1587,7 @@
                         fallback={recommendSkill.repoOwner}
                         alt={recommendSkill.repoOwner}
                         size="sm"
-                        useGithubFallback
+                        githubLogin={recommendSkill.repoOwner}
                       />
                     </div>
 

@@ -219,7 +219,6 @@
                 alt={currentUser.name || messages.userMenu.userAlt}
                 fallback={currentUser.name}
                 size="sm"
-                useGithubFallback
               />
               <div>
                 <div class="mobile-user-name">{currentUser.name}</div>

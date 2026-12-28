@@ -79,15 +79,30 @@ export function buildAvatarProxyUrl(
   return `${AVATAR_PROXY_PATH}?${params.toString()}`;
 }
 
+let segmenter: Intl.Segmenter | undefined;
+
+export function avatarInitial(alt?: string | null, fallback?: string | null): string {
+  const label = alt?.trim() || fallback?.trim();
+  if (!label) return '?';
+
+  // Keep emoji sequences and combining accents together, including during SSR.
+  if (typeof Intl.Segmenter === 'function') {
+    segmenter ??= new Intl.Segmenter('en', { granularity: 'grapheme' });
+    return segmenter.segment(label).containing(0)?.segment.toUpperCase() ?? '?';
+  }
+  return String.fromCodePoint(label.codePointAt(0) ?? 63).toUpperCase();
+}
+
 export function resolvePublicAvatarUrl(options: {
   src?: string | null;
-  fallback?: string | null;
-  useGithubFallback?: boolean;
+  githubLogin?: string | null;
   requestedSize?: number | null;
 }): string | null {
   const size = clampAvatarSize(options.requestedSize);
-  const fallbackUrl = options.useGithubFallback && options.fallback
-    ? `https://${GITHUB_AVATAR_HOST}/${encodeURIComponent(options.fallback)}?s=${size}`
+  // Only callers with a public GitHub login can opt in. Display names stay local.
+  const login = options.githubLogin;
+  const fallbackUrl = login && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(login)
+    ? `https://${GITHUB_AVATAR_HOST}/${login}?s=${size}`
     : null;
   const rawUrl = options.src || fallbackUrl;
   const normalized = normalizePublicAvatarUrl(rawUrl, size);
@@ -100,8 +115,7 @@ export function resolvePublicAvatarUrl(options: {
 
 export function resolvePublicAvatarSources(options: {
   src?: string | null;
-  fallback?: string | null;
-  useGithubFallback?: boolean;
+  githubLogin?: string | null;
   displaySize: number;
 }): { src: string | null; srcset?: string } {
   const src = resolvePublicAvatarUrl({

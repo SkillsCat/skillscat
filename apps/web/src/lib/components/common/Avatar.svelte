@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolvePublicAvatarSources } from '$lib/avatar';
+  import { avatarInitial, resolvePublicAvatarSources } from '$lib/avatar';
 
   type Size = "xs" | "sm" | "md" | "lg" | "xl";
   type Shape = "circle" | "squircle";
@@ -17,8 +17,8 @@
     loading?: "lazy" | "eager";
     /** Image fetch priority hint (default: "auto") */
     fetchpriority?: "high" | "auto";
-    /** Whether to use GitHub avatar as fallback when src is null (default: false) */
-    useGithubFallback?: boolean;
+    /** Public GitHub login, independent of the local display label. */
+    githubLogin?: string | null;
   }
 
   let {
@@ -32,7 +32,7 @@
     class: className = "",
     loading = "lazy",
     fetchpriority = "auto",
-    useGithubFallback = false,
+    githubLogin = null,
   }: Props = $props();
 
   let imageError = $state(false);
@@ -50,14 +50,9 @@
   const imageSources = $derived(
     resolvePublicAvatarSources({
       src,
-      fallback,
-      useGithubFallback,
+      githubLogin,
       displaySize: avatarSize,
     }),
-  );
-
-  const placeholder = $derived(
-    alt ? alt[0].toUpperCase() : fallback?.[0]?.toUpperCase() || "?",
   );
 
   // Retry when a prop change resolves to a different image variant.
@@ -90,7 +85,12 @@
       }}
     />
   {:else}
-    <div class="avatar-placeholder">{placeholder}</div>
+    <div
+      class="avatar-placeholder"
+      role={alt ? 'img' : undefined}
+      aria-label={alt || undefined}
+      aria-hidden={alt ? undefined : 'true'}
+    >{avatarInitial(alt, fallback)}</div>
   {/if}
 </div>
 
@@ -137,7 +137,8 @@
     align-items: center;
     justify-content: center;
     background: linear-gradient(135deg, var(--primary), var(--primary-hover));
-    color: white;
+    color: var(--on-orange);
+    line-height: 1;
     font-weight: 700;
     font-size: calc(var(--avatar-size) * 0.4);
   }

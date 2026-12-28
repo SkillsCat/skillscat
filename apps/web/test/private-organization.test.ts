@@ -6,6 +6,7 @@ import { load as loadProfile } from '../src/routes/org/[slug]/+page.server';
 import { load as loadOrgSettings } from '../src/routes/org/[slug]/settings/+layout.server';
 import { load as loadSettingsSkills } from '../src/routes/org/[slug]/settings/skills/+page.server';
 import { load as loadMembers } from '../src/routes/org/[slug]/settings/members/+page.server';
+import { GET as getFavorites } from '../src/routes/api/favorites/+server';
 import { GET as getPage } from '../src/routes/api/orgs/[slug]/page/+server';
 import { GET as members } from '../src/routes/api/orgs/[slug]/members/+server';
 import { GET as skills } from '../src/routes/api/orgs/[slug]/skills/+server';
@@ -216,6 +217,28 @@ describe('private organizations', () => {
         ownerId: null, ownerName: null, ownerAvatar: null,
       });
       expect(JSON.stringify(shared)).not.toContain('Internal design');
+    } finally { sqlite.close(); }
+  });
+
+  it('keeps GitHub avatars off private bookmarks even for a matching repository owner', async () => {
+    const { sqlite, team, event, network } = scenario();
+    try {
+      await team();
+      sqlite.exec(`
+        UPDATE skills SET repo_owner = 'design' WHERE id = 'upload';
+        INSERT INTO authors(id,github_id,username,avatar_url) VALUES ('a',5,'design','https://example.org/public.png');
+        INSERT INTO skills(id,name,slug,repo_owner,visibility,source_type)
+          VALUES ('pub','Public','design/public','design','public','github');
+        INSERT INTO favorites(user_id,skill_id,created_at) VALUES ('member','upload',2),('member','pub',1);
+      `);
+      const list = async () => (await getFavorites(event('', 'member'))).json();
+      expect(await list()).toMatchObject({ favorites: [
+        { id: 'upload', authorAvatar: null },
+        { id: 'pub', authorAvatar: 'https://example.org/public.png' },
+      ], total: 2 });
+      sqlite.exec("DELETE FROM org_members WHERE user_id = 'member'");
+      expect(await list()).toMatchObject({ favorites: [{ id: 'pub' }], total: 1 });
+      expect(network).not.toHaveBeenCalled();
     } finally { sqlite.close(); }
   });
 

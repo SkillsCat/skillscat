@@ -279,7 +279,7 @@
         <Section title={messages.searchPage.skillsSection}>
           <Grid cols={3}>
             {#each data.skills as skill (skill.id)}
-              <SkillCard {skill} />
+              <SkillCard {skill} githubLogin={skill.repoOwner} />
             {/each}
           </Grid>
         </Section>

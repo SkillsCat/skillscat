@@ -7,8 +7,8 @@ interface FavoriteSkillRow {
   name: string;
   slug: string;
   description: string | null;
-  repoOwner: string;
-  repoName: string;
+  repoOwner: string | null;
+  repoName: string | null;
   stars: number;
   forks: number;
   trendingScore: number;
@@ -90,6 +90,7 @@ export const GET: RequestHandler = async ({ locals, platform, url }) => {
       FROM favorites f
       JOIN skills s ON f.skill_id = s.id
       LEFT JOIN authors a ON s.repo_owner = a.username
+        AND s.source_type = 'github' AND s.visibility = 'public' AND s.org_id IS NULL
       WHERE f.user_id = ?
         AND s.github_hidden_visibility IS NULL
         AND (

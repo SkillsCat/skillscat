@@ -53,7 +53,6 @@
           fallback={$session.data.user.name}
           alt={$session.data.user.name || messages.userMenu.userAlt}
           size="lg"
-          useGithubFallback
         />
         <div class="profile-info">
           <h3 class="profile-name">{$session.data.user.name}</h3>

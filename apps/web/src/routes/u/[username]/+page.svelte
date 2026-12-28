@@ -301,7 +301,7 @@
           shadow
           loading="eager"
           fetchpriority="high"
-          useGithubFallback
+          githubLogin={profile.githubUsername === username ? username : null}
         />
       </div>
 

@@ -228,7 +228,6 @@
           fallback={data.user.name || ''}
           size="xs"
           border={false}
-          useGithubFallback
         />
         <strong>{data.user.name || data.user.email}</strong>
       </div>
@@ -273,7 +272,6 @@
           fallback={data.user.name || ''}
           size="xs"
           border={false}
-          useGithubFallback
         />
         <strong>{data.user.name || data.user.email}</strong>
       </div>

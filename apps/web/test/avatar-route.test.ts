@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  avatarInitial,
   buildAvatarProxyUrl,
   normalizePublicAvatarUrl,
   resolvePublicAvatarSources,
@@ -47,10 +48,31 @@ describe('avatar helpers', () => {
     })).toBe('https://cdn.example.com/avatar.png');
   });
 
+  it('never uses a display label as a remote avatar lookup', () => {
+    const user = { src: null, fallback: 'Personal Name', displaySize: 32 };
+    expect(resolvePublicAvatarSources(user)).toEqual({ src: null });
+    expect(resolvePublicAvatarSources({ ...user, githubLogin: 'Personal Name' })).toEqual({ src: null });
+    expect(resolvePublicAvatarSources({ ...user, githubLogin: 'team_0123456789abcdef' })).toEqual({ src: null });
+    expect(resolvePublicAvatarSources({
+      ...user, githubLogin: 'octocat', src: 'https://cdn.example.com/profile.png',
+    })).toEqual({ src: 'https://cdn.example.com/profile.png' });
+  });
+
+  it.each([
+    [' avery', 'A'], ['  周慧', '周'], ['e\u0301va', 'E\u0301'], ['👩🏽‍💻 Tools', '👩🏽‍💻'],
+    ['🇸🇬 Tools', '🇸🇬'], ['  ', '?'],
+  ])('uses one complete character for the local avatar of %s', (name, expected) => {
+    expect(avatarInitial(name)).toBe(expected);
+  });
+
+  it('uses a local fallback when the accessible name is blank', () => {
+    expect(avatarInitial('  ', ' Studio')).toBe('S');
+    expect(avatarInitial(undefined, null)).toBe('?');
+  });
+
   it('builds proxy URLs for github fallback usernames', () => {
     expect(resolvePublicAvatarUrl({
-      fallback: 'octocat',
-      useGithubFallback: true,
+      githubLogin: 'octocat',
       requestedSize: 64,
     })).toBe(buildAvatarProxyUrl('https://avatars.githubusercontent.com/octocat?s=64', 64));
   });

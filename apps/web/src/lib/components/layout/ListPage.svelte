@@ -95,7 +95,7 @@
     <!-- Skills Grid -->
     <Grid cols={3}>
       {#each filteredSkills as skill, i (skill.id)}
-        <SkillCard {skill} priority={i < 3} />
+        <SkillCard {skill} githubLogin={skill.repoOwner} priority={i < 3} />
       {/each}
     </Grid>
 

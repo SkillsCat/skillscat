@@ -649,7 +649,7 @@
                       alt={item.repoOwner || item.name}
                       size="sm"
                       shape="circle"
-                      useGithubFallback
+                      githubLogin={item.repoOwner}
                     />
                   </span>
                   <span class="suggestion-content">

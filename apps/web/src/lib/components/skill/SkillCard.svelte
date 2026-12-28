@@ -9,12 +9,13 @@
   import { isElementTextTruncated } from './text-truncation';
 
   interface Props {
+    githubLogin?: string | null;
     skill: {
       id: string;
       name: string;
       slug: string;
       description: string | null;
-      repoOwner: string;
+      repoOwner: string | null;
       stars: number;
       updatedAt: number;
       authorAvatar?: string | null;
@@ -27,7 +28,7 @@
     preloadCode?: 'hover' | 'viewport' | 'eager';
   }
 
-  let { skill, hideAvatar = false, priority = false, preloadCode = 'hover' }: Props = $props();
+  let { githubLogin, skill, hideAvatar = false, priority = false, preloadCode = 'hover' }: Props = $props();
   let titleEl: HTMLHeadingElement | null = $state(null);
   let titleTruncated = $state(false);
   const i18n = useI18n();
@@ -81,11 +82,11 @@
       <div class="flex-shrink-0 avatar-wrapper">
         <Avatar
           src={skill.authorAvatar}
-          fallback={skill.repoOwner}
-          alt={skill.repoOwner}
+          fallback={skill.repoOwner || skill.name}
+          alt={skill.repoOwner || ''}
           size="md"
           loading={priority ? 'eager' : 'lazy'}
-          useGithubFallback
+          {githubLogin}
         />
       </div>
     {/if}
@@ -101,10 +102,11 @@
         {skill.name}
       </h3>
 
-      <!-- Author -->
-      <p class="text-sm text-fg-muted font-medium truncate">
-        {formatAuthorLabel(skill.repoOwner)}
-      </p>
+      {#if skill.repoOwner}
+        <p class="text-sm text-fg-muted font-medium truncate">
+          {formatAuthorLabel(skill.repoOwner)}
+        </p>
+      {/if}
 
       <!-- Description -->
       {#if displayDescription}

@@ -8,18 +8,19 @@
   import { isElementTextTruncated } from './text-truncation';
 
   interface Props {
+    githubLogin?: string | null;
     skill: {
       id: string;
       name: string;
       slug: string;
-      repoOwner: string;
+      repoOwner: string | null;
       stars: number;
       updatedAt: number;
       authorAvatar?: string | null;
     };
   }
 
-  let { skill }: Props = $props();
+  let { githubLogin, skill }: Props = $props();
   let titleEl: HTMLSpanElement | null = $state(null);
   let authorEl: HTMLDivElement | null = $state(null);
   let titleTruncated = $state(false);
@@ -28,7 +29,7 @@
   let measureFrame = 0;
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
-  const authorLabel = $derived(formatAuthorLabel(skill.repoOwner));
+  const authorLabel = $derived(skill.repoOwner ? formatAuthorLabel(skill.repoOwner) : '');
   const tooltipLabel = $derived.by(() => {
     if (!titleTruncated && !authorTruncated) return undefined;
     return `${skill.name}\n${authorLabel}`;
@@ -112,10 +113,10 @@
   <div class="flex-shrink-0 avatar-wrapper">
     <Avatar
       src={skill.authorAvatar}
-      fallback={skill.repoOwner}
-      alt={skill.repoOwner}
+      fallback={skill.repoOwner || skill.name}
+      alt={skill.repoOwner || ''}
       size="sm"
-      useGithubFallback
+      {githubLogin}
     />
   </div>
 

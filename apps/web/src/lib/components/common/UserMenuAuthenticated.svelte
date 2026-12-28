@@ -45,7 +45,6 @@
         alt={currentUser.name || messages.userMenu.userAlt}
         size="sm"
         border={false}
-        useGithubFallback
       />
       {#if unreadCount > 0}
         <span class="notification-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>

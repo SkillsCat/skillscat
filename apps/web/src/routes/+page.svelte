@@ -118,7 +118,7 @@
         <Grid cols={3} gap="xl">
           {#each data.trending as skill, i (skill.id)}
             <!-- All skill cards use the same route bundle, even below the mobile fold. -->
-            <SkillCard {skill} priority={i < 3} preloadCode={i === 0 ? 'eager' : 'viewport'} />
+            <SkillCard {skill} githubLogin={skill.repoOwner} priority={i < 3} preloadCode={i === 0 ? 'eager' : 'viewport'} />
           {/each}
         </Grid>
       {:else}
@@ -150,7 +150,7 @@
         {#if data.recent.length > 0}
           <Grid cols={3} gap="xl">
             {#each data.recent as skill (skill.id)}
-              <SkillCard {skill} preloadCode="viewport" />
+              <SkillCard {skill} githubLogin={skill.repoOwner} preloadCode="viewport" />
             {/each}
           </Grid>
         {:else}
@@ -183,7 +183,7 @@
         {#if data.top.length > 0}
           <Grid cols={3} gap="xl">
             {#each data.top as skill (skill.id)}
-              <SkillCard {skill} preloadCode="viewport" />
+              <SkillCard {skill} githubLogin={skill.repoOwner} preloadCode="viewport" />
             {/each}
           </Grid>
         {:else}
