@@ -297,6 +297,21 @@ describe('skill HTML cache visibility hint', () => {
     expect(mocks.peekCachedResponse).not.toHaveBeenCalled();
   });
 
+  it.each(['login', 'init', 'authorize', 'token'])('does not retain CLI auth responses on %s', async name => {
+    const { handle } = await import('../src/hooks.server');
+    const route = '/registry/auth/' + name;
+    for (const isDataRequest of name === 'login' ? [false, true] : [false]) {
+      const url = new URL(route + (isDataRequest ? '/__data.json' : ''), 'https://skills.cat');
+      const request = new Request(url, { method: name === 'login' ? 'GET' : 'POST' });
+      const event = { ...skillEvent(), route: { id: route }, url, request, isDataRequest };
+      const response = await handle({ event, resolve: privateResolve() } as never);
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(response.headers.get('Cloudflare-CDN-Cache-Control')).toBe('no-store');
+      expect(response.headers.get('CDN-Cache-Control')).toBe('no-store');
+      expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+    }
+  });
+
   it.each(['/user/skills', '/org/[slug]/settings/skills', '/bookmarks'])('never caches settings or navigation data on %s', async route => {
     const { handle } = await import('../src/hooks.server');
     for (const isDataRequest of [false, true]) {

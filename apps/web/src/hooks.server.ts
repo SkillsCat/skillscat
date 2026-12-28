@@ -1450,7 +1450,8 @@ export const handle: Handle = async (input) => {
       'X-Robots-Tag': NO_INDEX_VALUE,
     });
   }
-  const privatePage = route === '/user' || route.startsWith('/user/')
+  const cliAuth = route.startsWith('/registry/auth/');
+  const privatePage = cliAuth || route === '/user' || route.startsWith('/user/')
     || route === '/org/[slug]/settings' || route.startsWith('/org/[slug]/settings/')
     || route === '/bookmarks';
   // A pre-Worker CDN hit on a detail page would skip the access check.
@@ -1469,6 +1470,7 @@ export const handle: Handle = async (input) => {
     ...(privatePage || checkSkillAccess || needsDiscoveryNoStore
       ? { 'Cache-Control': privatePage ? 'private, no-store' : 'no-store', [PUBLIC_HTML_CDN_CACHE_HEADER]: 'no-store' }
       : {}),
+    ...(cliAuth ? { 'Referrer-Policy': 'no-referrer', 'CDN-Cache-Control': 'no-store' } : {}),
     ...(needsContentLanguage
       ? { 'Content-Language': input.event.locals.htmlLang }
       : {}),
