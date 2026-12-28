@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configureAuth, configureRegistry, createWorkspace, resetTestConfigDir } from './helpers/env';
@@ -13,11 +14,15 @@ const TEST_TOKEN = process.env.SKILLSCAT_TEST_TOKEN || 'sk_test_local_token';
 const TEST_USER_ID = process.env.SKILLSCAT_TEST_USER_ID || 'user_cli_test';
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
-function execLocalD1(sql: string): void {
+const runFixture = promisify(execFile);
+
+// Wrangler can take longer than an idle HTTP connection lives. Keep the
+// event loop running so fetch sees socket closes before the next request.
+async function execLocalD1(sql: string): Promise<void> {
   const persistArgs = process.env.SKILLSCAT_TEST_PERSIST_TO
     ? ['--persist-to', process.env.SKILLSCAT_TEST_PERSIST_TO]
     : [];
-  const result = spawnSync(
+  await runFixture(
     'pnpm',
     [
       '--filter', '@skillscat/web', 'exec', 'wrangler',
@@ -30,10 +35,6 @@ function execLocalD1(sql: string): void {
       encoding: 'utf-8',
     }
   );
-
-  if (result.status !== 0) {
-    throw new Error(`Failed to execute local D1 SQL: ${result.stderr || result.stdout}`);
-  }
 }
 
 function hashTestToken(token: string): string {
@@ -57,7 +58,7 @@ describe('CLI preview integration', () => {
     expect(result.stdout).toContain('testowner/testrepo');
   });
 
-  it('publish and unpublish a private skill', async () => {
+  it('publishes, finds, installs, checks, removes and unpublishes a private multi-file skill', async () => {
     const skillDir = join(process.cwd(), 'skill');
     mkdirSync(skillDir, { recursive: true });
     const uniqueName = `Test Skill ${Date.now()}`;
@@ -66,6 +67,7 @@ describe('CLI preview integration', () => {
     mkdirSync(join(skillDir, 'templates'), { recursive: true });
     writeFileSync(join(skillDir, 'templates', 'prompt.txt'), 'Integration companion file', 'utf-8');
 
+    writeFileSync(join(skillDir, 'templates', '示例.csv'), 'key,value\n示例,ok\n', 'utf-8');
     const { publish } = await import('../src/commands/publish');
     const publishResult = await runCommand(() => publish(skillDir, { yes: true }));
 
@@ -75,6 +77,14 @@ describe('CLI preview integration', () => {
     const slugMatch = publishResult.stdout.match(/Slug:\s+([^\s]+)/);
     expect(slugMatch).toBeTruthy();
     const slug = slugMatch![1];
+
+    const { search } = await import('../src/commands/search');
+    const privateResult = await runCommand(() => search('CLI integration', { private: true, json: true }));
+    expect(privateResult.exitCode).toBeNull();
+    expect(JSON.parse(privateResult.stdout).skills).toEqual(expect.arrayContaining([expect.objectContaining({ slug, visibility: 'private' })]));
+    const unauthorized = await fetch(`${REGISTRY_URL}/search?private_only=true`, { headers: { 'User-Agent': 'skillscat-cli/0.2.4' } });
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers.get('cache-control')).toContain('no-store');
 
     const baseUrl = REGISTRY_URL.replace(/\/registry\/?$/, '');
     const filesResponse = await fetch(`${baseUrl}/api/skills/${encodeURIComponent(slug)}/files`, {
@@ -88,7 +98,28 @@ describe('CLI preview integration', () => {
     expect(bundle.files).toEqual(expect.arrayContaining([
       { path: 'SKILL.md', content: skillMd },
       { path: 'templates/prompt.txt', content: 'Integration companion file' },
+      { path: 'templates/示例.csv', content: 'key,value\n示例,ok\n' },
     ]));
+    expect(filesResponse.headers.get('cache-control')).toContain('no-store');
+
+    const agent = ['codex'];
+    const { add } = await import('../src/commands/add');
+    const { list } = await import('../src/commands/list');
+    const { update } = await import('../src/commands/update');
+    const { remove } = await import('../src/commands/remove');
+    const added = await runCommand(() => add(slug, { private: true, yes: true, agent }));
+    expect(added.exitCode, added.stderr).toBeNull();
+    const listing = JSON.parse((await runCommand(() => list({ json: true, agent }))).stdout);
+    expect(listing.total).toBe(1);
+    expect(listing.skills[0]).toMatchObject({ slug, visibility: 'private', scope: 'project', managed: true });
+    const installed = listing.skills[0].path;
+    expect(readFileSync(join(installed, 'SKILL.md'), 'utf8')).toBe(skillMd);
+    expect(readFileSync(join(installed, 'templates', '示例.csv'), 'utf8')).toBe('key,value\n示例,ok\n');
+    const checked = await runCommand(() => update(slug, { check: true, project: true, agent }));
+    expect(checked.exitCode, checked.stderr).toBeNull();
+    const removed = await runCommand(() => remove(slug, { yes: true, agent }));
+    expect(removed.exitCode, removed.stderr).toBeNull();
+    expect(existsSync(installed)).toBe(false);
 
     const { unpublishSkill } = await import('../src/commands/unpublish');
     const unpublishResult = await runCommand(() => unpublishSkill(slug, { yes: true }));
@@ -103,7 +134,7 @@ describe('CLI preview integration', () => {
     const repo = `repo-${unique}`;
     const now = Date.now();
 
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO skills (id, name, slug, description, github_url, repo_owner, repo_name, skill_path, visibility, source_type, tier, created_at, updated_at, indexed_at)
       VALUES
         ('repo-public-${unique}', 'Repo Public Skill', 'repoapitest/repo-public-${unique}', 'public row', 'https://github.com/${owner}/${repo}', '${owner}', '${repo}', '', 'public', 'github', 'cold', ${now}, ${now}, ${now}),
@@ -145,7 +176,7 @@ describe('CLI preview integration', () => {
     const slug = `${owner}/${name}`;
     const now = Date.now();
 
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO skills (id, name, slug, description, repo_owner, repo_name, github_url, visibility, source_type, owner_id, readme, created_at, updated_at, indexed_at)
       VALUES (
         'private-skill-${unique}',
@@ -204,7 +235,7 @@ private content
     });
 
     expect(privateAuthedResponse.status).toBe(200);
-    expect(privateAuthedResponse.headers.get('cache-control') || '').toContain('private, no-cache');
+    expect(privateAuthedResponse.headers.get('cache-control')).toBe('private, no-store');
     expect(privateAuthedResponse.headers.get('vary') || '').toContain('Authorization');
     expect(privateAuthedResponse.headers.get('x-cache')).toBe('BYPASS');
     const privateData = await privateAuthedResponse.json() as { name: string; visibility: string; content: string };
@@ -231,7 +262,7 @@ private content
     const slug = `${owner}/${name}`;
     const now = Date.now();
 
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO skills (id, name, slug, description, repo_owner, repo_name, github_url, visibility, source_type, owner_id, readme, created_at, updated_at, indexed_at)
       VALUES (
         'api-private-skill-${unique}',
@@ -293,7 +324,7 @@ private api content
     });
 
     expect(privateDetailAuthed.status).toBe(200);
-    expect(privateDetailAuthed.headers.get('cache-control') || '').toContain('private, no-cache');
+    expect(privateDetailAuthed.headers.get('cache-control')).toBe('private, no-store');
     expect(privateDetailAuthed.headers.get('vary') || '').toContain('Authorization');
     expect(privateDetailAuthed.headers.get('x-cache')).toBe('BYPASS');
     const privateDetail = await privateDetailAuthed.json() as { success: boolean; data: { skill: { visibility: string } } };
@@ -332,7 +363,7 @@ private api content
     });
 
     expect(privateFilesAuthed.status).toBe(200);
-    expect(privateFilesAuthed.headers.get('cache-control') || '').toContain('private, no-cache');
+    expect(privateFilesAuthed.headers.get('cache-control')).toBe('private, no-store');
     expect(privateFilesAuthed.headers.get('vary') || '').toContain('Authorization');
     expect(privateFilesAuthed.headers.get('x-cache')).toBe('BYPASS');
     const privateFiles = await privateFilesAuthed.json() as { files: Array<{ path: string; content: string }> };
@@ -347,7 +378,7 @@ private api content
     const slug = `${owner}/${name}`;
     const now = Date.now();
 
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO skills (
         id, name, slug, description, repo_owner, repo_name, visibility,
         source_type, owner_id, readme, created_at, updated_at, indexed_at
@@ -379,6 +410,16 @@ public cached content
     expect((await fetch(registryEndpoint, { headers: publicHeaders })).status).toBe(200);
     expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(200);
     expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(200);
+    const profile = `${SITE_URL}/u/${encodeURIComponent(process.env.SKILLSCAT_TEST_USER_NAME || 'testuser')}`;
+    const profileResponse = async (path: string) => {
+      const response = await fetch(path, { headers: { 'User-Agent': 'Mozilla/5.0 SkillsCatPreview/1.0' } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      return response.text();
+    };
+    for (const path of [profile, `${profile}/__data.json`]) {
+      expect(await profileResponse(path)).toContain(name);
+    }
     const warmedRepo = await fetch(repoEndpoint, { headers: publicHeaders });
     expect(warmedRepo.status).toBe(200);
     expect((await warmedRepo.json() as { skills: Array<{ slug: string }> }).skills)
@@ -409,6 +450,9 @@ public cached content
     expect((await fetch(registryEndpoint, { headers: publicHeaders })).status).toBe(401);
     expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}`, { headers: publicHeaders })).status).toBe(401);
     expect((await fetch(`${SITE_URL}/api/skills/${encodedSlug}/files`, { headers: publicHeaders })).status).toBe(401);
+    for (const path of [profile, `${profile}/__data.json`]) {
+      expect(await profileResponse(path)).not.toContain(name);
+    }
     const privateRepo = await fetch(repoEndpoint, { headers: publicHeaders });
     expect(privateRepo.status).toBe(200);
     expect((await privateRepo.json() as { skills: Array<{ slug: string }> }).skills)
@@ -429,10 +473,10 @@ public cached content
     expect(await authorized.text()).toContain('public cached content');
   });
 
-  it('supports organization-token search, install, view, and update after the uploader leaves', async () => {
+  it.each(['public', 'private'])('supports %s organization-token search, install, view, and update after the uploader leaves', async (visibility) => {
     const unique = Date.now();
     const orgId = `org-cli-${unique}`;
-    const orgSlug = `orgcli${unique}`;
+    const orgSlug = visibility === 'private' ? `team_${unique}` : `orgcli${unique}`;
     const skillId = `org-skill-${unique}`;
     const skillName = `Org Private Skill ${unique}`;
     const skillSlug = `${orgSlug}/private-skill`;
@@ -446,9 +490,9 @@ description: Organization private integration skill
 organization private v1
 `;
 
-    execLocalD1(`
-      INSERT INTO organizations (id, name, slug, display_name, owner_id, created_at, updated_at)
-      VALUES ('${orgId}', '${orgSlug}', '${orgSlug}', 'Org CLI Test', '${TEST_USER_ID}', ${now}, ${now});
+    await execLocalD1(`
+      INSERT INTO organizations (id, name, slug, display_name, owner_id, created_at, updated_at, visibility)
+      VALUES ('${orgId}', '${orgSlug}', '${orgSlug}', 'Org CLI Test', '${TEST_USER_ID}', ${now}, ${now}, '${visibility}');
 
       INSERT INTO org_members (org_id, user_id, role, joined_at)
       VALUES ('${orgId}', '${TEST_USER_ID}', 'owner', ${now});
@@ -486,6 +530,7 @@ organization private v1
         ${now},
         ${now}
       );
+      INSERT INTO skill_categories(skill_id, category_slug) VALUES ('${skillId}', 'testing');
     `);
 
     const { setToken } = await import('../src/utils/auth/auth');
@@ -496,20 +541,31 @@ organization private v1
     expect(whoamiResult.stdout).toContain('Organization: Org CLI Test');
 
     const { search } = await import('../src/commands/search');
-    const searchResult = await runCommand(() => search(skillName, { limit: '5' }));
+    const searchResult = await runCommand(() => search(skillName, { limit: '5', private: true }));
     expect(searchResult.exitCode).toBeNull();
     expect(searchResult.stdout).toContain(skillSlug);
     expect(searchResult.stdout).toMatch(/│\s*private\s*│|Visibility: private/);
 
+    const filtered = async (category: string, page: string) => {
+      const result = await runCommand(() => search(skillName, { limit: '1', category, page, private: true, json: true }));
+      expect(result.exitCode).toBeNull();
+      return JSON.parse(result.stdout);
+    };
+    expect(await filtered('testing', '1')).toMatchObject({
+      total: 1, page: 1, skills: [{ slug: skillSlug, visibility: 'private' }],
+    });
+    expect(await filtered('testing', '2')).toMatchObject({ total: 1, page: 2, skills: [] });
+    expect(await filtered('writing', '1')).toMatchObject({ total: 0, skills: [] });
+
     // The historical uploader no longer has implicit access after leaving.
-    execLocalD1(`DELETE FROM org_members WHERE org_id = '${orgId}' AND user_id = '${TEST_USER_ID}';`);
+    await execLocalD1(`DELETE FROM org_members WHERE org_id = '${orgId}' AND user_id = '${TEST_USER_ID}';`);
     const userResponse = await fetch(`${REGISTRY_URL}/skill/${orgSlug}/private-skill`, {
       headers: { Authorization: `Bearer ${TEST_TOKEN}` },
     });
     expect(userResponse.status).toBe(403);
 
     const { add } = await import('../src/commands/add');
-    const addResult = await runCommand(() => add(skillSlug, { yes: true, agent: ['agents'] }));
+    const addResult = await runCommand(() => add(skillSlug, { private: true, yes: true, agent: ['agents'] }));
     expect(addResult.exitCode).toBeNull();
     const installedFile = join(process.cwd(), '.agents', skillName, 'SKILL.md');
     expect(readFileSync(installedFile, 'utf-8')).toContain('organization private v1');
@@ -520,7 +576,7 @@ organization private v1
     expect(viewResult.stdout).toContain('organization private v1');
 
     const v2 = v1.replace('organization private v1', 'organization private v2');
-    execLocalD1(`
+    await execLocalD1(`
       UPDATE skills
       SET readme = '${v2.replaceAll("'", "''")}', content_hash = NULL, updated_at = ${now + 1}
       WHERE id = '${skillId}';
@@ -533,7 +589,7 @@ organization private v1
     expect(readFileSync(installedFile, 'utf-8')).toContain('organization private v2');
 
     const writeOnlyOrgToken = `sk_org_write_preview_${unique}`;
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO api_tokens (
         id, user_id, org_id, name, token_hash, token_prefix, scopes, expires_at, created_at
       ) VALUES (
@@ -565,7 +621,7 @@ organization private v1
     const tokenId = `write-only-token-${unique}`;
     const now = Date.now();
 
-    execLocalD1(`
+    await execLocalD1(`
       INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes, expires_at, created_at)
       VALUES (
         '${tokenId}',

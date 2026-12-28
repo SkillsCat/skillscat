@@ -1,136 +1,155 @@
-import { CLI_USER_AGENT } from '../version';
-import pc from 'picocolors';
-import { getRegistryUrl } from '../utils/config/config';
-import { getValidToken } from '../utils/auth/auth';
-import { dataTable, error, hint, quoteShellArgument, spinner, warn } from '../utils/core/ui';
-import { verboseRequest, verboseResponse, verboseConfig, isVerbose } from '../utils/core/verbose';
-import { parseNetworkError, parseHttpError } from '../utils/core/errors';
-import { fetchWithTimeout } from '../utils/core/fetch';
-import { RegistryRequestError } from '../utils/api/registry';
+import { error, heading, hint, quoteShellArgument, skillSummary, spinner, warn } from '../utils/core/ui';
+import { selectOne } from '../utils/core/prompts';
+import { verboseConfig } from '../utils/core/verbose';
+import { searchSkills, type RegistrySearchResult, type RegistrySearchSkill } from '../utils/api/registry';
+import { add } from './add';
 
 interface SearchOptions {
   category?: string;
   limit?: string;
+  page?: string;
+  private?: boolean;
+  json?: boolean;
+  interactive?: boolean;
 }
 
-interface RegistrySkill {
-  name: string;
-  description: string;
-  owner: string;
-  repo: string;
-  stars: number;
-  categories: string[];
-  platform: 'github' | 'gitlab';
-  visibility?: 'public' | 'private' | 'unlisted';
-  slug?: string;
+function printSkill(skill: RegistrySearchSkill, index: number): void {
+  const visibility = skill.visibility ?? 'public';
+  skillSummary({
+    index,
+    identifier: skill.slug || skill.name,
+    name: skill.name,
+    highlight: visibility !== 'public' ? `Visibility: ${visibility}` : undefined,
+    metadata: [
+      ...(!skill.slug ? [`Repository ${skill.owner}/${skill.repo}`] : []),
+      ...((visibility === 'public' || skill.stars > 0) ? [`${skill.stars} ${skill.stars === 1 ? 'star' : 'stars'}`] : []),
+      skill.platform === 'gitlab' ? 'GitLab' : '',
+      skill.categories.join(', '),
+    ],
+    description: skill.description,
+  });
 }
 
-interface SearchResult {
-  skills: RegistrySkill[];
-  total: number;
+function pageCommand(query: string | undefined, options: SearchOptions, page: number): string {
+  const args = ['npx', 'skillscat', 'search'];
+  if (options.private) args.push('--private');
+  if (options.category) args.push('--category', options.category);
+  if (options.limit && options.limit !== '20') args.push('--limit', options.limit);
+  if (page > 1) args.push('--page', String(page));
+  if (query?.startsWith('-')) args.push('--');
+  if (query) args.push(query);
+  return args.map((arg) => quoteShellArgument(arg)).join(' ');
+}
+
+function installCommand(skill: RegistrySearchSkill): string {
+  return `npx skillscat add ${quoteShellArgument(skill.slug!)}${skill.visibility === 'private' ? ' --private' : ''}`;
+}
+
+const done = { name: 'Done', value: 'done' };
+
+async function browse(result: RegistrySearchResult, offset: number, limit: number): Promise<'next' | 'previous' | 'done'> {
+  while (true) {
+    const selected = await selectOne({
+      name: 'result',
+      message: 'Choose a skill to preview',
+      choices: [
+        ...result.skills.map((skill, i) => ({
+          name: `${offset + i + 1}. ${skill.slug || skill.name}${skill.visibility === 'private' ? '  [private]' : ''}`,
+          value: String(i),
+          description: [skill.name, skill.description].filter(Boolean).join(' · '),
+        })),
+        ...(offset + limit < result.total ? [{ name: 'Next page', value: 'next' }] : []),
+        ...(offset ? [{ name: 'Previous page', value: 'previous' }] : []),
+        done,
+      ],
+    });
+    if (selected === 'next' || selected === 'previous') return selected;
+    const skill = result.skills[Number(selected)];
+    if (!skill) return 'done';
+    printSkill(skill, offset + Number(selected) + 1);
+    if (skill.slug) hint('Install command', installCommand(skill));
+    const action = await selectOne({
+      name: 'action',
+      message: 'What would you like to do?',
+      choices: [
+        { name: 'Back to results', value: 'back' },
+        ...(skill.slug ? [{ name: 'Choose agents and review installation', value: 'install' }] : []),
+        done,
+      ],
+    });
+    if (action === 'back') continue;
+    if (action === 'install' && skill.slug) await add(skill.slug, { exactSlug: true, private: skill.visibility === 'private' });
+    return 'done';
+  }
 }
 
 export async function search(query?: string, options: SearchOptions = {}): Promise<void> {
-  const rawLimit = options.limit ?? '20';
-  if (!/^\d+$/.test(rawLimit)) {
+  const limit = Number(options.limit ?? '20');
+  let page = Number(options.page ?? '1');
+  if (!/^\d+$/.test(options.limit ?? '20') || limit < 1 || limit > 50) {
     error('Invalid limit. Use an integer from 1 to 50.');
     process.exit(1);
   }
-  const limit = Number.parseInt(rawLimit, 10);
-  if (limit < 1 || limit > 50) {
-    error('Invalid limit. Use an integer from 1 to 50.');
+  if (!/^\d+$/.test(options.page ?? '1') || page < 1 || !Number.isSafeInteger(page * limit)) {
+    error('Invalid page. Use a positive integer.');
     process.exit(1);
   }
-
-  // Show verbose config info
-  if (isVerbose()) {
-    verboseConfig();
-  }
-
-  const searchSpinner = spinner(
-    query ? `Searching for "${query}"` : 'Fetching trending skills'
-  );
-
-  let result: SearchResult;
-
-  try {
-    const params = new URLSearchParams();
-    if (query) params.set('q', query);
-    if (options.category) params.set('category', options.category);
-    params.set('limit', String(limit));
-
-    // Include private skills when authenticated
-    const token = await getValidToken();
-    const headers: Record<string, string> = { 'User-Agent': CLI_USER_AGENT };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-      params.set('include_private', 'true');
-    }
-
-    const registryUrl = getRegistryUrl();
-    const url = `${registryUrl}/search?${params}`;
-    const startTime = Date.now();
-
-    verboseRequest('GET', url, headers);
-
-    const response = await fetchWithTimeout(url, { headers });
-
-    verboseResponse(response.status, response.statusText, Date.now() - startTime);
-
-    if (!response.ok) {
-      if (response.status === 429) {
-        searchSpinner.stop(false);
-        const httpError = parseHttpError(429);
-        warn(httpError.message);
-        if (httpError.suggestion) {
-          console.log(pc.dim(httpError.suggestion));
-        }
-        process.exit(1);
-      }
-      const httpError = parseHttpError(response.status, response.statusText);
-      throw new RegistryRequestError(httpError.message, response.status);
-    }
-
-    result = await response.json() as SearchResult;
-  } catch (err) {
-    searchSpinner.stop(false);
-
-    if (err instanceof RegistryRequestError) {
-      error(err.message);
-      process.exit(1);
-    }
-
-    // Check for network errors
-    const networkError = parseNetworkError(err);
-    if (networkError.message.includes('connect') || networkError.message.includes('resolve') || networkError.message.includes('network')) {
-      error(networkError.message);
-      if (networkError.suggestion) {
-        console.error(pc.dim(networkError.suggestion));
-      }
-      hint('If you know the repository, inspect it directly:', 'npx skillscat info <owner>/<repo>');
-      process.exit(1);
-    }
-
-    error(err instanceof Error ? err.message : 'Failed to search skills');
+  if (options.interactive && (options.json || !process.stdin.isTTY || !process.stdout.isTTY)) {
+    error('Interactive selection requires a terminal. Use --json without --interactive for scripts.');
     process.exit(1);
   }
+  verboseConfig();
+  while (true) {
+    const offset = (page - 1) * limit;
+    const progress = options.json ? null : spinner('Searching SkillsCat', { transient: true });
+    let result: RegistrySearchResult;
+    try {
+      result = await searchSkills(query, options.category, limit, { privateOnly: options.private, offset });
+    } catch (err) {
+      progress?.stop(false);
+      error(err instanceof Error ? err.message : 'Failed to search skills');
+      process.exit(1);
+    }
+    progress?.stop(true);
+    const { skills, total } = result;
+    if (options.json) {
+      console.log(JSON.stringify({ total, page, limit, skills }));
+      return;
+    }
+    if (!skills.length) {
+      if (page > 1) {
+        warn(`No skills on page ${page}.`);
+        hint('Return to the first page', pageCommand(query, options, 1));
+      } else if (options.private) {
+        warn('No matching private skills.');
+        hint('Check the signed-in account or organization', 'npx skillscat whoami');
+      } else {
+        warn('No skills found.');
+        if (query || options.category) hint('Browse trending skills', 'npx skillscat search');
+        hint('Inspect a known repository', 'npx skillscat info <owner>/<repo>');
+      }
+      return;
+    }
 
-  searchSpinner.stop(true);
-
-  if (result.skills.length === 0) {
-    warn('No skills found.');
-    if (query || options.category) hint('Try another search term or browse trending skills:', 'npx skillscat search');
-    hint('Inspect a known repository:', 'npx skillscat info <owner>/<repo>');
+    const count = page > 1 ? `Showing ${offset + 1}–${offset + skills.length} of ${total} skills`
+      : total > skills.length ? `Showing ${skills.length} of ${total} skills`
+        : `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}`;
+    heading([count, options.private && 'Private', query && `“${query}”`, options.category].filter(Boolean).join('  ·  '));
+    if (options.interactive) {
+      const action = await browse(result, offset, limit);
+      if (action === 'done') return;
+      page += action === 'next' ? 1 : -1;
+      continue;
+    }
+    for (const [i, skill] of skills.entries()) {
+      console.log();
+      printSkill(skill, offset + i + 1);
+    }
+    console.log();
+    const first = skills.find((skill) => skill.slug);
+    if (first) hint('Install a skill', installCommand(first));
+    else hint('Inspect a repository', 'npx skillscat info <owner>/<repo>');
+    if (offset + limit < total) hint('Next page', pageCommand(query, options, page + 1));
     return;
   }
-
-  const showRepository = result.skills.some((skill) => !skill.slug);
-  const title = result.total > result.skills.length ? `Showing ${result.skills.length} of ${result.total} skills` : `Found ${result.skills.length} skill(s):`;
-  dataTable(title, ['Skill', 'Slug', ...(showRepository ? ['Repository'] : []), 'Stars', 'Categories', 'Visibility', 'Description'],
-    result.skills.map((skill) => [skill.name, skill.slug || '—', ...(showRepository ? [`${skill.owner}/${skill.repo}`] : []), String(skill.stars),
-      skill.categories.length ? skill.categories.join(', ') : 'uncategorized',
-      `${skill.visibility || 'public'}${skill.platform === 'gitlab' ? ' (GitLab)' : ''}`, skill.description || '(none)']));
-  const firstSlug = result.skills.find((skill) => skill.slug)?.slug;
-  if (firstSlug) hint('Install a skill:', `npx skillscat add ${quoteShellArgument(firstSlug)}`);
-  hint('Inspect a repository first:', 'npx skillscat info <owner>/<repo>');
 }

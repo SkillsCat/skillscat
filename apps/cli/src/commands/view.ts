@@ -6,7 +6,7 @@ import { fetchSkill as fetchRegistrySkill } from '../utils/api/registry';
 import { parseHttpError, parseNetworkError } from '../utils/core/errors';
 import { fetchWithTimeout } from '../utils/core/fetch';
 import { buildSkillPath, parseSlug } from '../utils/core/slug';
-import { error, info, warn } from '../utils/core/ui';
+import { error, info, warn, terminalText } from '../utils/core/ui';
 import { verboseRequest, verboseResponse } from '../utils/core/verbose';
 
 interface ViewOptions {
@@ -119,7 +119,7 @@ async function fetchMarkdownWithRegistryFallback(slug: string): Promise<string> 
 }
 
 function writeOutput(body: string): void {
-  console.log(body);
+  console.log(process.stdout.isTTY ? body.split('\n').map(terminalText).join('\n') : body);
 }
 
 async function shouldPreferAuthenticatedTerminalView(): Promise<boolean> {

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
-import { Command, Option } from 'commander';
+import { Command, CommanderError, Help, Option } from 'commander';
+import pc from 'picocolors';
 import { add } from './commands/add';
+import { start } from './commands/start';
 import { list } from './commands/list';
 import { search } from './commands/search';
 import { remove } from './commands/remove';
@@ -22,17 +24,38 @@ import { configSet, configGet, configList, configDelete } from './commands/confi
 import { setVerbose } from './utils/core/verbose';
 import { CLI_VERSION } from './version';
 import { AGENTS } from './utils/agents/agents';
-import { cancelled, closePromptInput, error, PromptCancelledError } from './utils/core/ui';
+import { cancelled, closePromptInput, error, PromptCancelledError, terminalWidth, wrapText } from './utils/core/ui';
 
 const program = new Command();
-const agentHelp = '\nSupported agents:\n  ' + AGENTS.map((agent) => agent.id).join(', ');
+const agentHelp = () => '\nSupported agents\n  ' + wrapText(AGENTS.map((agent) => agent.id).join(', '), terminalWidth() - 2).join('\n  ');
+program.exitOverride().configureHelp({
+  minWidthToWrap: 18,
+  helpWidth: Math.min(100, terminalWidth()),
+  commandUsage(command) {
+    const usage = Help.prototype.commandUsage.call(this, command);
+    const width = (this.helpWidth ?? 80) - 7;
+    if (usage.length <= width) return usage;
+    return wrapText(usage.replace(/\|[\w-]+/, ''), width).join('\n       ');
+  },
+  subcommandTerm(command) {
+    return Help.prototype.subcommandTerm.call(this, command).replace(' [options]', '');
+  },
+  styleTitle: (title) => pc.bold(title),
+  styleSubcommandText: (text) => pc.cyan(text),
+  styleOptionText: (text) => pc.cyan(text),
+  formatItem(term, termWidth, description, helper) {
+    const width = helper.helpWidth ?? 80;
+    if (width - termWidth >= 32) return Help.prototype.formatItem.call(helper, term, termWidth, description, helper);
+    return '  ' + term + (description ? '\n    ' + helper.boxWrap(description, width - 4).replaceAll('\n', '\n    ') : '');
+  },
+});
 program.configureOutput({ outputError: (message) => error(message.replace(/^error:\s*/, '').trim()) });
 
 program
   .name('skillscat')
   .description('Find, install, update, and publish AI agent skills with SkillsCat')
   .version(CLI_VERSION)
-  .addHelpText('after', '\nGetting started:\n  npx skillscat search "code review"\n  npx skillscat add <slug>\n  npx skillscat install . --list')
+  .addHelpText('after', '\nGetting started\n  npx skillscat search "code review" -i\n  npx skillscat add <slug>\n  npx skillscat list --all\n  npx skillscat <command> --help')
   .option('-v, --verbose', 'Enable verbose output')
   .hook('preAction', (thisCommand) => {
     const opts = thisCommand.opts();
@@ -41,13 +64,41 @@ program
     }
   });
 
+program.commandsGroup('Discover');
+// Search command (uses SkillsCat registry)
+program
+  .command('search [query...]')
+  .alias('find')
+  .description('Search skills in the SkillsCat registry')
+  .option('-c, --category <category>', 'Filter by category')
+  .option('-l, --limit <number>', 'Results per page, from 1 to 50', '20')
+  .option('--page <number>', 'Page to display, starting at 1', '1')
+  .option('--private', 'Show only private skills you can read')
+  .addOption(new Option('-i, --interactive', 'Browse, preview and choose a skill to install').conflicts('json'))
+  .option('--json', 'Print one JSON document for scripts')
+  .action((terms: string[], options) => search(terms.join(' ') || undefined, options));
+
+// Info command
+program
+  .command('info <source>')
+  .description('Inspect a repository and show the published slugs of its skills')
+  .action(info);
+
+// View command
+program
+  .command('view <slug>')
+  .description('Open a published skill in the browser or print its rendered output')
+  .option('-o, --output <format>', 'Print `html` or `markdown` to stdout instead of opening a browser')
+  .action(view);
+
+program.commandsGroup('Install and maintain');
 // Main add command
 program
   .command('add <source>')
   .alias('install')
   .alias('a')
   .alias('i')
-  .description('Add a published skill, repository, or local directory (e.g., install .)')
+  .description('Install a published slug, repository or local directory')
   .option('-g, --global', 'Install to user directory instead of project')
   .option('-a, --agent <agents...>', 'Target specific agents (e.g., claude-code, cursor, agents)')
   .option('--global-agent <agents...>', 'Shortcut for --global --agent <agents...> (e.g., codex, claude, opencode)')
@@ -59,6 +110,7 @@ program
   .option('-f, --force', 'Overwrite existing skills')
   .option('--accept-license-risk', 'Proceed with installing skills that have restrictive, unverified, or missing licenses')
   .option('--allow-unsafe', 'Proceed with installing skills that triggered high or critical security findings')
+  .addHelpText('after', '\nExamples\n  npx skillscat add <slug>\n  npx skillscat add <slug> --agent codex\n  npx skillscat add <owner>/<repo> --list\n  npx skillscat install . --list\n')
   .addHelpText('after', agentHelp)
   .action(add);
 
@@ -67,9 +119,10 @@ program
   .command('remove <skill>')
   .alias('rm')
   .alias('uninstall')
-  .description('Remove an installed skill by name or exact published slug')
+  .description('Remove an installation by name or exact slug')
   .option('-g, --global', 'Remove from user directory')
   .option('-a, --agent <agents...>', 'Remove from specific agents')
+  .option('-y, --yes', 'Skip interactive removal confirmation')
   .action(remove);
 
 // List command
@@ -80,17 +133,19 @@ program
   .option('-g, --global', 'List skills from user directory')
   .option('-a, --agent <agents...>', 'List skills for specific agents')
   .option('--all', 'List all skills (project + global)')
+  .option('--json', 'Print one JSON document for scripts')
   .action(list);
 
 // Update command
 program
   .command('update [skill]')
   .alias('upgrade')
-  .description('Update tracked skills by name or slug (default: all known projects and global installs)')
+  .description('Update tracked skills across projects and global installs')
   .addOption(new Option('--project', 'Only update installations in the current project').conflicts('global'))
   .option('-g, --global', 'Only update global installations')
   .option('-a, --agent <agents...>', 'Update for specific agents')
   .option('--check', 'Check for updates without installing')
+  .option('-y, --yes', 'Skip the interactive update confirmation')
   .option('--allow-unsafe', 'Apply updates even if they triggered high or critical security findings')
   .action(update);
 
@@ -98,7 +153,7 @@ program
 program
   .command('audit')
   .alias('scan')
-  .description('Audit installed agent skills (from any source) for malicious patterns and registry advisories')
+  .description('Check installed skills for risks and registry advisories')
   .addOption(new Option('--project', 'Only audit installations in the current project').conflicts('global'))
   .option('-g, --global', 'Only audit global installations')
   .option('--all', 'Audit both project and global installations')
@@ -118,34 +173,13 @@ program
   .addHelpText('after', agentHelp)
   .action(convert);
 
+program.commandsGroup('CLI and account');
 // Self-upgrade command
 program
   .command('self-upgrade')
   .description('Upgrade the SkillsCat CLI itself')
   .option('-m, --manager <manager>', 'Package manager to use (npm, pnpm, bun)')
   .action(selfUpgrade);
-
-// Search command (uses SkillsCat registry)
-program
-  .command('search [query...]')
-  .alias('find')
-  .description('Search skills in the SkillsCat registry')
-  .option('-c, --category <category>', 'Filter by category')
-  .option('-l, --limit <number>', 'Limit results', '20')
-  .action((terms: string[], options) => search(terms.join(' ') || undefined, options));
-
-// Info command
-program
-  .command('info <source>')
-  .description('Inspect a repository and show the published slugs of its skills')
-  .action(info);
-
-// View command
-program
-  .command('view <slug>')
-  .description('Open a published skill in the browser or print its rendered output')
-  .option('-o, --output <format>', 'Print `html` or `markdown` to stdout instead of opening a browser')
-  .action(view);
 
 // Login command
 program
@@ -166,6 +200,7 @@ program
   .description('Show current authenticated user')
   .action(whoami);
 
+program.commandsGroup('Publish and contribute');
 // Publish command
 program
   .command('publish <path>')
@@ -202,6 +237,8 @@ program
 // Config command with subcommands
 const configCommand = program
   .command('config')
+  .helpGroup('CLI and account')
+  .commandsGroup('Commands')
   .description('Manage CLI configuration');
 
 configCommand
@@ -225,13 +262,15 @@ configCommand
   .description('Delete a configuration value (reset to default)')
   .action(configDelete);
 
-// Error handling
-program.exitOverride((err) => {
-  process.exit(err.code === 'commander.help' ? 0 : err.exitCode);
-});
-
+program.commandsGroup('CLI and account').helpCommand('help [command]', 'Show help for a command');
 const args = process.argv.slice(2);
-program.parseAsync(args.length ? args : ['--help'], { from: 'user' }).catch((err: unknown) => {
+const interactive = !args.length && process.stdin.isTTY && process.stdout.isTTY
+  && process.env.TERM !== 'dumb' && !process.env.CI;
+const run = interactive
+  ? start(() => program.outputHelp())
+  : program.parseAsync(args.length ? args : ['--help'], { from: 'user' });
+run.catch((err: unknown) => {
+  if (err instanceof CommanderError) { process.exitCode = err.exitCode; return; }
   if (err instanceof PromptCancelledError) { cancelled(); return; }
   error(err instanceof Error ? err.message : 'Command failed');
   process.exitCode = 1;
