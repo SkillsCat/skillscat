@@ -53,6 +53,10 @@ describe('skill archive helpers', () => {
         github_hidden_visibility TEXT,
         license_status TEXT DEFAULT 'redistributable',
         tier TEXT,
+        next_update_at INTEGER,
+        content_hash TEXT,
+        created_at INTEGER,
+        commit_sha TEXT,
         stars INTEGER,
         last_commit_at INTEGER,
         last_accessed_at INTEGER,
@@ -60,6 +64,8 @@ describe('skill archive helpers', () => {
         indexed_at INTEGER
       );
 
+      CREATE TABLE content_hashes(skill_id TEXT, hash_type TEXT, hash_value TEXT);
+      CREATE UNIQUE INDEX content_hashes_unique_idx ON content_hashes(skill_id, hash_type);
       CREATE TABLE skill_search_state (
         skill_id TEXT PRIMARY KEY, dirty INTEGER, next_update_at INTEGER,
         precomputed_at INTEGER, fail_count INTEGER DEFAULT 0, created_at INTEGER, updated_at INTEGER
@@ -238,7 +244,7 @@ describe('skill archive helpers', () => {
     expect(categoryMap.get('s-0')).toEqual(['agents']);
 
     const putPayloads: string[] = [];
-    const batchSpy = vi.fn(async () => []);
+    const batchSpy = vi.fn(async () => [{ meta: { changes: 1 } }]);
     const result = await archiveSkill({
       DB: {
         prepare: (sql: string) => ({
@@ -248,7 +254,7 @@ describe('skill archive helpers', () => {
       } as unknown as D1Database,
       R2: {
         get: vi.fn(async () => ({ text: async () => '# Skill' })),
-        put: vi.fn(async (_key: string, body: string) => { putPayloads.push(body); }),
+        put: vi.fn(async (_key: string, body: string) => { putPayloads.push(body); return { version: '1' }; }),
         delete: vi.fn(async () => {}),
       } as unknown as R2Bucket,
       KV: {} as KVNamespace,
@@ -269,6 +275,10 @@ describe('skill archive helpers', () => {
       last_accessed_at: null,
       created_at: 1,
       indexed_at: 1,
+      updated_at: 1,
+      commit_sha: null,
+      content_hash: null,
+      legacy_markdown_hash: null,
     }, ['agents']);
 
     expect(result).toEqual({ archived: true, categorySlugs: ['agents'] });

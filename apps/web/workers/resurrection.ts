@@ -25,6 +25,7 @@ import {
   createMemoizedDurableObjectKvStore,
   isDurableObjectKvStore,
 } from '../src/lib/server/state/client';
+import { PUBLIC_ARCHIVE_SOURCE } from '../src/lib/server/skill/archive';
 import { restoreArchivedSkillFromR2 } from '../src/lib/server/skill/resurrection';
 
 interface ResurrectionEnv extends BaseEnv {}
@@ -138,7 +139,7 @@ async function checkAndResurrectSingle(
 ): Promise<{ resurrected: boolean; reason?: string }> {
   // Get skill info
   const skill = await env.DB.prepare(`
-    SELECT repo_owner, repo_name, tier FROM skills WHERE id = ?
+    SELECT repo_owner, repo_name, tier FROM skills WHERE id = ? AND ${PUBLIC_ARCHIVE_SOURCE}
   `)
     .bind(skillId)
     .first<{ repo_owner: string; repo_name: string; tier: SkillTier }>();
@@ -225,7 +226,7 @@ export default {
         return Response.json({ resurrected: false, reason: 'invalid_json' }, { status: 400 });
       }
 
-      if (!body.skillId) {
+      if (typeof body?.skillId !== 'string' || !body.skillId.trim()) {
         return Response.json({ resurrected: false, reason: 'missing_skill_id' }, { status: 400 });
       }
 
@@ -267,7 +268,7 @@ export default {
       ? await env.DB.prepare(`
           SELECT id, updated_at, repo_owner, repo_name
           FROM skills
-          WHERE tier = 'archived'
+          WHERE tier = 'archived' AND ${PUBLIC_ARCHIVE_SOURCE}
             AND (updated_at > ? OR (updated_at = ? AND id > ?))
           ORDER BY updated_at, id
           LIMIT ?
@@ -275,7 +276,7 @@ export default {
       : await env.DB.prepare(`
           SELECT id, updated_at, repo_owner, repo_name
           FROM skills
-          WHERE tier = 'archived'
+          WHERE tier = 'archived' AND ${PUBLIC_ARCHIVE_SOURCE}
           ORDER BY updated_at, id
           LIMIT ?
         `).bind(RESURRECTION_BATCH_SIZE).all<ArchivedSkill>();
