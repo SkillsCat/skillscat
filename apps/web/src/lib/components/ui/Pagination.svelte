@@ -26,7 +26,7 @@
     maxCrawlablePage,
   }: Props = $props();
 
-  let gotoInput = $state('');
+  let gotoInput = $state<HTMLInputElement>();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
 
@@ -73,15 +73,15 @@
   }
 
   function handleGoto() {
-    const page = parseInt(gotoInput, 10);
-    if (!isNaN(page) && page >= 1 && page <= totalPages && page !== currentPage) {
-      goto(i18n.href(getPageUrl(page)));
-      gotoInput = '';
-    }
+    if (!gotoInput?.reportValidity()) return;
+    const page = gotoInput.valueAsNumber;
+    if (page !== currentPage) void goto(i18n.href(getPageUrl(page)));
+    gotoInput.value = '';
   }
 
   function handleGotoKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
       handleGoto();
     }
   }
@@ -108,17 +108,18 @@
           aria-label={messages.pagination.previousPage}
         >
           <HugeiconsIcon icon={ArrowLeft01Icon} size={18} strokeWidth={2} />
-          <span class="hidden sm:inline">{messages.pagination.prev}</span>
+          <span class="hidden sm:inline">{messages.pagination.previousPage}</span>
         </a>
       {:else}
-        <span
+        <button
+          type="button"
           class="pagination-btn pagination-arrow disabled"
           aria-label={messages.pagination.previousPage}
-          aria-disabled="true"
+          disabled
         >
           <HugeiconsIcon icon={ArrowLeft01Icon} size={18} strokeWidth={2} />
-          <span class="hidden sm:inline">{messages.pagination.prev}</span>
-        </span>
+          <span class="hidden sm:inline">{messages.pagination.previousPage}</span>
+        </button>
       {/if}
 
       <!-- Page numbers -->
@@ -129,7 +130,6 @@
           {:else if page === currentPage}
             <span
               class="pagination-btn pagination-page active"
-              aria-label={i18n.t(messages.pagination.page, { page })}
               aria-current="page"
             >
               {page}
@@ -155,46 +155,49 @@
           rel={getPageRel(currentPage + 1)}
           aria-label={messages.pagination.nextPage}
         >
-          <span class="hidden sm:inline">{messages.pagination.next}</span>
+          <span class="hidden sm:inline">{messages.pagination.nextPage}</span>
           <HugeiconsIcon icon={ArrowRight01Icon} size={18} strokeWidth={2} />
         </a>
       {:else}
-        <span
+        <button
+          type="button"
           class="pagination-btn pagination-arrow disabled"
           aria-label={messages.pagination.nextPage}
-          aria-disabled="true"
+          disabled
         >
-          <span class="hidden sm:inline">{messages.pagination.next}</span>
+          <span class="hidden sm:inline">{messages.pagination.nextPage}</span>
           <HugeiconsIcon icon={ArrowRight01Icon} size={18} strokeWidth={2} />
-        </span>
+        </button>
       {/if}
 
-      <!-- Goto input -->
-      <div class="pagination-goto">
-        <input
-          type="number"
-          min="1"
-          max={totalPages}
-          placeholder={messages.pagination.gotoPlaceholder}
-          bind:value={gotoInput}
-          onkeydown={handleGotoKeydown}
-          class="pagination-goto-input"
-          aria-label={messages.pagination.gotoPage}
-        />
-        <button
-          class="pagination-goto-btn"
-          onclick={handleGoto}
-          aria-label={messages.pagination.gotoAction}
-        >
-          {messages.pagination.gotoAction}
-        </button>
-      </div>
+      {#if totalPages > 3}
+        <div class="pagination-goto">
+          <input
+            type="number" inputmode="numeric" required step="1"
+            min="1"
+            max={totalPages}
+            placeholder={messages.pagination.gotoPlaceholder}
+            bind:this={gotoInput}
+            onkeydown={handleGotoKeydown}
+            class="pagination-goto-input"
+            aria-label={messages.pagination.gotoPage}
+          />
+          <button
+            type="button" class="pagination-goto-btn"
+            onclick={handleGoto}
+            aria-label={messages.pagination.gotoAction}
+          >
+            {messages.pagination.gotoAction}
+          </button>
+        </div>
+      {/if}
     </div>
   </nav>
 {/if}
 
 <style>
   .pagination {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -233,14 +236,14 @@
     cursor: pointer;
     text-decoration: none;
     transition: all 0.15s ease;
-    min-width: 2.5rem;
-    min-height: 2.5rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 
   .pagination-btn:hover:not(:disabled) {
     background: var(--bg-muted);
     border-color: var(--primary);
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .pagination-btn:disabled {
@@ -268,7 +271,7 @@
     --btn-shadow-color: oklch(50% 0.22 55);
 
     background: var(--primary);
-    color: #ffffff;
+    color: var(--on-orange);
     border-color: var(--primary);
     box-shadow: 0 var(--btn-shadow-offset) 0 0 var(--btn-shadow-color);
     transform: translateY(-1px);
@@ -280,6 +283,8 @@
 
   .pagination-pages {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
     align-items: center;
     gap: 0.25rem;
   }
@@ -298,7 +303,7 @@
   }
 
   .pagination-goto-input {
-    width: 4rem;
+    width: 4.5rem;
     padding: 0.5rem 0.5rem;
     font-size: 0.875rem;
     font-family: var(--font-sans);
@@ -308,7 +313,7 @@
     border-radius: var(--radius-md);
     outline: none;
     text-align: center;
-    min-height: 2.5rem;
+    min-height: 2.75rem;
     appearance: textfield;
     -moz-appearance: textfield;
   }
@@ -336,14 +341,15 @@
     font-size: 0.875rem;
     font-weight: 600;
     font-family: var(--font-sans);
-    color: #ffffff;
+    color: var(--on-orange);
     background: var(--primary);
     border: none;
     border-radius: var(--radius-md);
     cursor: pointer;
     box-shadow: 0 var(--btn-shadow-offset) 0 0 var(--btn-shadow-color);
     transition: all 0.1s ease;
-    min-height: 2.5rem;
+    min-height: 2.75rem;
+    min-width: 2.75rem;
   }
 
   .pagination-goto-btn:hover {
@@ -361,6 +367,14 @@
     --btn-shadow-color: oklch(40% 0.20 55);
   }
 
+  /* In compact settings columns, preserve previous/next and jump-to-page
+     without forcing an overflowing row of page numbers. */
+  @container (max-width: 30rem) {
+    .pagination-arrow span { display: none; }
+    .pagination-pages:has(:nth-child(4)) .pagination-page:not(.active),
+    .pagination-ellipsis { display: none; }
+  }
+
   /* Responsive */
   @media (max-width: 640px) {
     .pagination-controls {
@@ -372,7 +386,6 @@
     }
 
     .pagination-page {
-      min-width: 2.25rem;
       padding: 0.375rem;
       font-size: 0.8125rem;
     }
@@ -381,9 +394,10 @@
       margin-left: 0.25rem;
     }
 
-    .pagination-goto-input {
-      width: 3.5rem;
-      padding: 0.375rem;
-    }
+    .pagination-goto-input { padding: 0.375rem; }
+  }
+
+  @media (any-pointer: coarse), (max-width: 48rem) {
+    .pagination-goto-input { font-size: 1rem; }
   }
 </style>

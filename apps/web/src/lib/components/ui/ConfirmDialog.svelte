@@ -2,6 +2,7 @@
   /**
    * ConfirmDialog - Reusable confirmation dialog component
    */
+  import Modal from './Modal.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import { useI18n } from '$lib/i18n/runtime';
 
@@ -15,6 +16,7 @@
     onCancel: () => void;
     danger?: boolean;
     loading?: boolean;
+    error?: string;
   }
 
   let {
@@ -27,71 +29,43 @@
     onCancel,
     danger = true,
     loading = false,
+    error = '',
   }: Props = $props();
+  const titleId = $props.id();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
 </script>
 
 {#if open}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="dialog-overlay" role="presentation" onclick={onCancel}>
-    <div
-      class="dialog"
-      class:danger-dialog={danger}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-    >
-      <h2 id="confirm-dialog-title" class:danger-title={danger}>{title}</h2>
-      <p class="dialog-description">{description}</p>
-      <div class="dialog-actions">
-        <Button variant="ghost" onclick={onCancel} disabled={loading}>
+  <Modal compact {titleId} busy={loading} onClose={onCancel}>
+    <h1 id={titleId}>{title}</h1>
+    <p class="dialog-description">{description}</p>
+    {#if error}
+      <p role="alert">{error}</p>
+    {/if}
+    <div class="dialog-actions">
+      <form method="dialog">
+        <Button type="submit" variant="ghost" disabled={loading}>
           {cancelText || messages.common.cancel}
         </Button>
-        <Button variant={danger ? 'danger' : 'cute'} onclick={onConfirm} disabled={loading}>
-          {loading ? messages.common.processing : confirmText || messages.common.confirm}
-        </Button>
-      </div>
+      </form>
+      <Button variant={danger ? 'danger' : 'cute'} onclick={onConfirm} disabled={loading}>
+        {loading ? messages.common.processing : confirmText || messages.common.confirm}
+      </Button>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    padding: 1rem;
-  }
-
-  .dialog {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 400px;
-  }
-
-  .danger-dialog {
-    border-color: rgba(239, 68, 68, 0.3);
-  }
-
-  .dialog h2 {
+  h1 {
     font-size: 1.25rem;
     font-weight: 600;
     margin-bottom: 0.75rem;
-    color: var(--foreground);
   }
 
-  .danger-title {
-    color: #ef4444;
+  [role='alert'] {
+    color: var(--destructive-text);
+    margin-bottom: 1rem;
   }
 
   .dialog-description {
@@ -105,6 +79,7 @@
   .dialog-actions {
     display: flex;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 0.75rem;
   }
 </style>

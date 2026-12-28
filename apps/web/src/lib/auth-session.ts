@@ -1,3 +1,4 @@
+import { createContext } from 'svelte';
 import { writable, type Readable } from 'svelte/store';
 
 /**
@@ -30,6 +31,18 @@ export interface AuthSessionState {
   error: unknown;
 }
 
+// A navigation can cancel Better Auth's initial fetch (especially in WebKit).
+// Only a confirmed client result can supersede the server-authenticated render.
+// All reads and writes still authorize the caller independently on the server.
+export function resolveSessionUser(session: AuthSessionState, serverUser: SessionUserSnapshot | null) {
+  const status = session.error && typeof session.error === 'object' && 'status' in session.error
+    ? session.error.status : undefined;
+  if (status === 401 || status === 403) return null;
+  if (session.data?.user) return session.data.user;
+  if (session.isPending || session.error) return serverUser;
+  return null;
+}
+
 const PENDING_STATE: AuthSessionState = { data: null, isPending: true, error: null };
 const ANONYMOUS_STATE: AuthSessionState = { data: null, isPending: false, error: null };
 
@@ -42,6 +55,10 @@ export function hasSessionCookieHint(cookieHeader: string): boolean {
   return SESSION_COOKIE_PATTERN.test(cookieHeader);
 }
 
+// Share the root's lazy session. Public organization pages can guard member
+// overlays without adding the Better Auth client to the anonymous bundle.
+export const [getAuthSession, setAuthSession] = createContext<Readable<AuthSessionState>>();
+
 export interface LazyAuthSession {
   session: Readable<AuthSessionState>;
   /**
@@ -50,6 +67,17 @@ export interface LazyAuthSession {
    * Returns a teardown function.
    */
   start: (hasSessionHint?: boolean) => () => void;
+}
+
+// Firefox and WebKit can reject fetch with a TypeError before pagehide, even
+// across multiple animation frames. Allow the navigation to cancel the read.
+// Only the diagnostic is deferred. Session state and HTTP errors are immediate.
+export function reportSessionError(message: string, error: unknown, cancelled: () => boolean) {
+  const report = () => {
+    if (!cancelled()) console.error(message, error);
+  };
+  if (error instanceof TypeError) setTimeout(report, 250);
+  else report();
 }
 
 export function createLazyAuthSession(): LazyAuthSession {
@@ -79,10 +107,9 @@ export function createLazyAuthSession(): LazyAuthSession {
         });
       })
       .catch((error: unknown) => {
-        console.error('Failed to load auth client:', error);
-        if (!cancelled) {
-          store.set({ data: null, isPending: false, error });
-        }
+        if (cancelled) return;
+        reportSessionError('Failed to load auth client:', error, () => cancelled);
+        store.set({ data: null, isPending: false, error });
       });
 
     return () => {

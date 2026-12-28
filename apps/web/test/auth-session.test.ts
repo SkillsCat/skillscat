@@ -9,7 +9,54 @@ vi.mock('$lib/auth-client', () => ({
   useSession: mocks.useSession,
 }));
 
-import { createLazyAuthSession, hasSessionCookieHint } from '../src/lib/auth-session';
+import { createLazyAuthSession, hasSessionCookieHint, reportSessionError, resolveSessionUser } from '../src/lib/auth-session';
+
+describe('resolveSessionUser', () => {
+  const serverUser = { id: 'one' };
+  const empty = { isPending: false, data: null, error: null };
+
+  it('retains the authenticated render for pending or interrupted requests', () => {
+    expect(resolveSessionUser({ ...empty, isPending: true }, serverUser)).toEqual(serverUser);
+    expect(resolveSessionUser({ ...empty, error: new TypeError('Load failed') }, serverUser)).toEqual(serverUser);
+    expect(resolveSessionUser({ ...empty, error: { status: 503 } }, null)).toBeNull();
+  });
+
+  it('honors logout, revoked sessions and account switches', () => {
+    expect(resolveSessionUser(empty, serverUser)).toBeNull();
+    const signedIn = { ...empty, data: { user: { id: 'two' } } };
+    expect(resolveSessionUser(signedIn, serverUser)?.id).toBe('two');
+    for (const status of [401, 403]) {
+      expect(resolveSessionUser({ ...signedIn, error: { status } }, serverUser)).toBeNull();
+    }
+  });
+});
+
+describe('reportSessionError', () => {
+  it('ignores late cancellations but still reports active network and HTTP failures', () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const controller = new AbortController();
+      reportSessionError('leaving', new TypeError('NetworkError'), () => controller.signal.aborted);
+      vi.advanceTimersByTime(65);
+      controller.abort();
+      vi.runAllTimers();
+      expect(log).not.toHaveBeenCalled();
+
+      const http = new Error('HTTP 503');
+      const network = new TypeError('NetworkError');
+      reportSessionError('http', http, () => false);
+      expect(log).toHaveBeenCalledWith('http', http);
+      reportSessionError('offline', network, () => false);
+      vi.runAllTimers();
+      expect(log).toHaveBeenCalledWith('offline', network);
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('hasSessionCookieHint', () => {
   it('matches the server-issued auth hint marker cookie', () => {

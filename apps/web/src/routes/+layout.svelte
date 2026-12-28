@@ -1,8 +1,10 @@
 <script lang="ts">
   import '../app.css';
   import { browser } from '$app/environment';
+  import { beforeNavigate } from '$app/navigation';
   import type { LayoutData } from './$types';
-  import { createLazyAuthSession } from '$lib/auth-session';
+  import { createLazyAuthSession, reportSessionError, resolveSessionUser, setAuthSession } from '$lib/auth-session';
+  import { setNotificationStatus } from '$lib/notification-status';
   import Navbar from '$lib/components/layout/Navbar.svelte';
   import Footer from '$lib/components/layout/Footer.svelte';
   import { toasts } from '$lib/components/ui/toast-store';
@@ -20,12 +22,9 @@
   const locale = $derived(selectedLocale ?? data.locale);
   $effect(() => { data.locale; selectedLocale = null; });
   const { session, start: startAuthSession } = createLazyAuthSession();
+  setAuthSession(session);
   const currentUser = $derived.by(() => {
-    if ($session.isPending) {
-      return data.currentUser;
-    }
-
-    const sessionUser = $session.data?.user;
+    const sessionUser = resolveSessionUser($session, data.currentUser);
     if (!sessionUser) {
       return null;
     }
@@ -65,6 +64,17 @@
   let unreadCountLastFetchedAt = 0;
   let unreadCountFetchUserId: string | null = null;
   const UNREAD_COUNT_REFRESH_INTERVAL_MS = 15_000;
+  let readRevision = 0;
+  setNotificationStatus({
+    get unread() { return unreadCount; },
+    markRead(userId, all) {
+      if (!userId || currentUserId !== userId) return;
+      readRevision++;
+      unreadCount = all ? 0 : Math.max(0, unreadCount - 1);
+      unreadCountFetchUserId = userId;
+      unreadCountLastFetchedAt = all ? Date.now() : 0;
+    },
+  });
 
   $effect(() => {
     if (browser) {
@@ -98,7 +108,9 @@
 
   async function loadUnreadCount(userId: string, signal: AbortSignal): Promise<void> {
     const now = Date.now();
+    const revision = readRevision;
     const sameUser = unreadCountFetchUserId === userId;
+    if (!sameUser) unreadCount = 0;
     if (sameUser && now - unreadCountLastFetchedAt < UNREAD_COUNT_REFRESH_INTERVAL_MS) {
       return;
     }
@@ -108,7 +120,7 @@
         signal,
         headers: { accept: 'application/json' }
       });
-      if (signal.aborted) return;
+      if (signal.aborted || revision !== readRevision) return;
 
       if (response.status === 401) {
         unreadCount = 0;
@@ -122,7 +134,7 @@
       }
 
       const payload = await response.json() as { success?: boolean; count?: number };
-      if (signal.aborted) return;
+      if (signal.aborted || revision !== readRevision) return;
       if (!payload.success) {
         throw new Error('Failed to fetch unread count');
       }
@@ -131,10 +143,18 @@
       unreadCountFetchUserId = userId;
       unreadCountLastFetchedAt = Date.now();
     } catch (err) {
-      if (signal.aborted) return;
-      console.error('Failed to load unread notification count:', err);
+      if (signal.aborted || revision !== readRevision) return;
+      reportSessionError('Failed to load unread notification count:', err, () => signal.aborted || revision !== readRevision);
     }
   }
+
+  // Firefox cancels outstanding reads when leaving the document, before
+  // pagehide if the next page is slow. Abort at SvelteKit's navigation hook
+  // so a real failure on the current page still reaches reportSessionError.
+  let unreadRequest: AbortController | undefined;
+  beforeNavigate(({ willUnload }) => {
+    if (willUnload) unreadRequest?.abort();
+  });
 
   // Refresh unread count asynchronously after navigation/session changes without blocking SSR/data.json.
   $effect(() => {
@@ -148,21 +168,43 @@
     }
 
     const controller = new AbortController();
+    unreadRequest = controller;
+    const abort = () => controller.abort();
+    window.addEventListener('pagehide', abort, { once: true });
     void loadUnreadCount(userId, controller.signal);
-    return () => controller.abort();
+    return () => {
+      window.removeEventListener('pagehide', abort);
+      unreadRequest = undefined;
+      abort();
+    };
   });
 
   onMount(() => {
-    // A bfcache restoration resumes this document without rerunning effects.
-    // Reconcile its visible language with preferences saved by a newer page.
-    const rememberRestoredLocale = (event: PageTransitionEvent) => {
-      if (event.persisted) rememberPathLocale(window.location.pathname, i18n.locale());
-    };
-    window.addEventListener('pageshow', rememberRestoredLocale);
     // Resolve the auth session only when there is evidence of one (server-side
     // currentUser or a better-auth cookie); anonymous visitors never load the
     // better-auth client bundle.
     const stopAuthSession = startAuthSession(Boolean(data.currentUser));
+
+    // A bfcache restore does not run server authorization. Revalidate before
+    // displaying a previously authorized view, even if the user is unchanged.
+    let mustReload = false;
+    const hideSessionPage = (event: PageTransitionEvent) => {
+      const route = $page.route.id ?? '';
+      const current = $page.data as { org?: { userRole?: string }; skill?: { visibility?: string } };
+      mustReload = event.persisted && (
+        route.startsWith('/user/') || route.startsWith('/org/[slug]/settings')
+        || route === '/bookmarks' || !!current.org?.userRole || current.skill?.visibility === 'private'
+      );
+      if (mustReload) document.body.style.visibility = 'hidden';
+      if (!event.persisted || mustReload) stopAuthSession();
+    };
+    const restorePage = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      if (mustReload) window.location.reload();
+      else rememberPathLocale(window.location.pathname, i18n.locale());
+    };
+    window.addEventListener('pagehide', hideSessionPage);
+    window.addEventListener('pageshow', restorePage);
 
     const enableLavaBackground = () => {
       void import('$lib/components/layout/LavaBackground.svelte')
@@ -228,7 +270,8 @@
     }
 
     return () => {
-      window.removeEventListener('pageshow', rememberRestoredLocale);
+      window.removeEventListener('pagehide', hideSessionPage);
+      window.removeEventListener('pageshow', restorePage);
       stopAuthSession();
       window.removeEventListener('scroll', handleScroll);
       if (rafId) {

@@ -51,7 +51,7 @@
   }
 
   .section.danger h2 {
-    color: #ef4444;
+    color: var(--destructive-text);
   }
 
   .section-header {

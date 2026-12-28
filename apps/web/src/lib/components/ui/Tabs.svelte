@@ -112,7 +112,7 @@
   }
 
   .tab.active {
-    color: var(--primary);
+    color: var(--primary-text);
     border-color: var(--primary);
     background: var(--primary-subtle);
     box-shadow: 0 1px 0 0 var(--primary);
@@ -136,7 +136,7 @@
   }
 
   .tab.active .tab-count {
-    color: white;
+    color: var(--on-orange);
     background: var(--primary);
   }
 

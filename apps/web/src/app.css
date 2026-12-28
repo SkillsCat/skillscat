@@ -86,6 +86,9 @@
 
   /* ===== 主题色 (温暖橙色 - 更鲜艳) ===== */
   --primary: oklch(72% 0.18 55);
+  --primary-text: oklch(44% 0.12 50);
+  --on-orange: oklch(20% 0.03 50);
+  --destructive-text: oklch(49% 0.18 25);
   --primary-foreground: oklch(99% 0.005 85);
   --primary-hover: oklch(67% 0.20 55);
   --primary-active: oklch(62% 0.22 55);
@@ -205,6 +208,8 @@
 
   /* ===== 主题色 ===== */
   --primary: oklch(75% 0.16 55);
+  --primary-text: oklch(84% 0.115 58);
+  --destructive-text: oklch(80% 0.12 25);
   --primary-foreground: oklch(15% 0.015 85);
   --primary-hover: oklch(80% 0.17 55);
   --primary-active: oklch(85% 0.18 55);
@@ -400,7 +405,7 @@ html {
 
 .btn-outline {
   background-color: transparent;
-  color: var(--primary);
+  color: var(--primary-text);
   border: 3px solid var(--primary);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-cute);
@@ -424,7 +429,7 @@ html {
 
   position: relative;
   background-color: var(--primary);
-  color: #ffffff;
+  color: var(--on-orange);
   border: none;
   border-radius: var(--radius-full);
   box-shadow: 0 var(--btn-shadow-offset) 0 0 var(--btn-shadow-color);
@@ -449,7 +454,6 @@ html {
 /* Dark mode adjustments for cute button */
 :root.dark .btn-cute {
   --btn-shadow-color: oklch(40% 0.20 55);
-  color: #ffffff;
 }
 
 /* ===== Button - Cute Secondary variant (GitHub-like) ===== */

@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import type { LayoutData } from './$types';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
   import { useSession } from '$lib/auth-client';
+  import { resolveSessionUser } from '$lib/auth-session';
   import { useI18n } from '$lib/i18n/runtime';
   import { supportCopy } from '$lib/i18n/support';
-  import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
+  import { getNotificationStatus } from '$lib/notification-status';
+  import SettingsNavigation from '$lib/components/settings/SettingsNavigation.svelte';
   import {
     SparklesIcon,
     Building06Icon,
@@ -17,7 +19,7 @@
 
   interface Props {
     children: import('svelte').Snippet;
-    data: { unreadCount: number };
+    data: LayoutData;
   }
 
   let { children, data }: Props = $props();
@@ -25,11 +27,12 @@
   const session = useSession();
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
-  const unreadCount = $derived(data.unreadCount ?? 0);
+  const notificationStatus = getNotificationStatus();
 
-  // Auth guard - redirect if not authenticated
+  const sameUser = $derived(!!data.currentUser &&
+    resolveSessionUser($session, data.currentUser)?.id === data.currentUser.id);
   $effect(() => {
-    if (!$session.isPending && !$session.data?.user) {
+    if (!$session.isPending && !sameUser) {
       goto($page.url.pathname === '/user/feedback' ? '/support' : '/');
     }
   });
@@ -43,24 +46,6 @@
     { href: '/user/account', label: messages.settingsLayout.account, icon: UserCircleIcon },
   ]);
 
-  function isActive(href: string): boolean {
-    return $page.url.pathname === href || $page.url.pathname.startsWith(href + '/');
-  }
-
-  let navEl = $state<HTMLElement>();
-
-  // Scroll active tab into view on mobile
-  $effect(() => {
-    $page.url.pathname;
-    i18n.locale();
-    tick().then(() => {
-      if (!navEl) return;
-      const active = navEl.querySelector('.nav-item-active') as HTMLElement | null;
-      if (active) {
-        navEl.scrollLeft = active.offsetLeft - navEl.offsetWidth / 2 + active.offsetWidth / 2;
-      }
-    });
-  });
 </script>
 
 <svelte:head>
@@ -68,58 +53,19 @@
   <meta name="robots" content="noindex, nofollow, noarchive" />
 </svelte:head>
 
-{#if $session.isPending}
-  <div class="settings-loading">
-    <div class="loading-spinner"></div>
-  </div>
-{:else if $session.data?.user}
+{#if sameUser}
   <div class="settings-layout">
     <aside class="settings-sidebar">
       <h2 class="sidebar-title">{messages.settingsLayout.title}</h2>
-      <nav class="sidebar-nav" bind:this={navEl}>
-        {#each navItems as item}
-          <a
-            href={i18n.href(item.href)}
-            class="nav-item"
-            class:nav-item-active={isActive(item.href)}
-            aria-current={isActive(item.href) ? 'page' : undefined}
-          >
-            <HugeiconsIcon icon={item.icon} size={18} />
-            {item.label}
-            {#if item.badge && unreadCount > 0}
-              <span class="nav-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>
-            {/if}
-          </a>
-        {/each}
-      </nav>
+      <SettingsNavigation items={navItems} label={messages.settingsLayout.title} unread={notificationStatus.unread} />
     </aside>
-    <main class="settings-content">
+    <div class="settings-content">
       {@render children()}
-    </main>
+    </div>
   </div>
 {/if}
 
 <style>
-  .settings-loading {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-height: calc(100vh - 8rem);
-  }
-
-  .loading-spinner {
-    width: 2rem;
-    height: 2rem;
-    border: 3px solid var(--border);
-    border-top-color: var(--primary);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-  }
-
-  @keyframes spin {
-    to { transform: rotate(360deg); }
-  }
-
   .settings-layout {
     max-width: 1200px;
     margin: 0 auto;
@@ -142,54 +88,6 @@
     color: var(--foreground);
   }
 
-  .sidebar-nav {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-  }
-
-  .nav-item {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    padding: 0.75rem 1rem;
-    font-size: 0.9375rem;
-    font-weight: 500;
-    color: var(--muted-foreground);
-    text-decoration: none;
-    border-radius: var(--radius-md);
-    transition: all 0.15s ease;
-  }
-
-  .nav-item:hover {
-    color: var(--foreground);
-    background: var(--muted);
-  }
-
-  .nav-item-active {
-    color: var(--primary);
-    background: var(--primary-subtle);
-  }
-
-  .nav-item-active:hover {
-    color: var(--primary);
-    background: var(--primary-subtle);
-  }
-
-  .nav-badge {
-    margin-left: auto;
-    min-width: 20px;
-    height: 20px;
-    padding: 0 6px;
-    font-size: 0.6875rem;
-    font-weight: 600;
-    line-height: 20px;
-    text-align: center;
-    color: white;
-    background: var(--primary);
-    border-radius: 9999px;
-  }
-
   .settings-content {
     min-width: 0;
     overflow-x: hidden;
@@ -204,32 +102,12 @@
 
     .settings-sidebar {
       position: static;
-      overflow: hidden;
+      min-width: 0;
     }
 
     .sidebar-title {
       display: none;
     }
 
-    .sidebar-nav {
-      flex-direction: row;
-      flex-wrap: nowrap;
-      gap: 0.375rem;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-      scrollbar-width: none;
-      padding-bottom: 2px;
-    }
-
-    .sidebar-nav::-webkit-scrollbar {
-      display: none;
-    }
-
-    .nav-item {
-      padding: 0.5rem 0.75rem;
-      font-size: 0.8125rem;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
   }
 </style>

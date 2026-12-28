@@ -1,25 +1,35 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { useI18n } from '$lib/i18n/runtime';
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import { Copy01Icon, Tick01Icon } from '@hugeicons/core-free-icons';
 
   interface Props {
     text: string;
+    showLabel?: boolean;
+    label?: string;
     size?: 'sm' | 'md';
     class?: string;
   }
 
-  let { text, size = 'md', class: className = '' }: Props = $props();
+  let { text, size = 'md', showLabel = size !== 'sm', label, class: className = '' }: Props = $props();
   let copied = $state(false);
+  let failed = $state(false);
+  let reset: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(reset));
   const i18n = useI18n();
   const messages = $derived(i18n.messages());
 
-  function copyToClipboard() {
-    navigator.clipboard.writeText(text);
-    copied = true;
-    setTimeout(() => {
-      copied = false;
-    }, 2000);
+  async function copyToClipboard() {
+    clearTimeout(reset);
+    copied = failed = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      failed = true;
+    }
+    reset = setTimeout(() => { copied = failed = false; }, failed ? 6000 : 2000);
   }
 
   const iconSize = $derived(size === 'sm' ? 14 : 16);
@@ -29,7 +39,7 @@
   type="button"
   onclick={copyToClipboard}
   class="copy-button copy-button-{size} {copied ? 'copied' : ''} {className}"
-  aria-label={copied ? messages.common.copied : messages.common.copy}
+  aria-label={copied ? messages.common.copied : label || messages.common.copy}
 >
   <span class="icon-wrapper {copied ? 'wiggle' : ''}">
     {#if copied}
@@ -38,14 +48,23 @@
       <HugeiconsIcon icon={Copy01Icon} size={iconSize} strokeWidth={2.5} />
     {/if}
   </span>
-  {#if size !== 'sm'}
+  {#if showLabel}
     <span class="button-text">
       {copied ? messages.common.copied : messages.common.copy}
     </span>
   {/if}
 </button>
+{#if failed}
+  <span class="copy-error" role="alert">{messages.common.copyFailed}</span>
+{/if}
 
 <style>
+  .copy-error {
+    font-size: 0.8125rem;
+    color: var(--destructive-text);
+    overflow-wrap: anywhere;
+  }
+
   .copy-button {
     --btn-shadow-offset: 4px;
     --btn-shadow-color: oklch(50% 0.22 55);
@@ -55,7 +74,7 @@
     gap: 0.5rem;
     font-weight: 600;
     background: var(--primary);
-    color: #ffffff;
+    color: var(--on-orange);
     border: none;
     box-shadow: 0 var(--btn-shadow-offset) 0 0 var(--btn-shadow-color);
     cursor: pointer;
@@ -97,7 +116,8 @@
   /* Copied state - green with cute shadow */
   .copy-button.copied {
     --btn-shadow-color: oklch(45% 0.15 145);
-    background: oklch(55% 0.18 145);
+    color: white;
+    background: oklch(47% 0.15 145);
     transform: translateY(-1px);
     --btn-shadow-offset: 3px;
   }
