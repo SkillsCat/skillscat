@@ -27,7 +27,7 @@
   <p>如果你使用的是 OpenClaw 生态中的 <code>clawhub</code>，请阅读 <a href="/zh-CN/docs/openclaw">OpenClaw 文档</a>，了解 <code>/openclaw</code> 兼容接口与原生 registry 的区别。</p>
 
   <h2 id="quick-start">快速开始</h2>
-  <p>在具备 Node.js 和 <code>npx</code> 的终端中，以下命令涵盖常见流程。将示例 slug 替换为技能详情页的实际值，不要根据仓库名猜测。</p>
+  <p>在终端直接运行 <code>npx skillscat</code> 即可打开菜单。用方向键和回车预览技能，选择 Back to results 返回结果，或继续选择智能体、核对安装位置。请把示例 slug 换成技能详情页的实际值。</p>
   <pre><code>npx skillscat search "code review"
 npx skillscat info owner/repo
 npx skillscat add owner/my-skill
@@ -45,6 +45,15 @@ npx skillscat info owner/repo</code></pre>
     <li><code>info</code> 适合检查已知仓库的技能和目录结构。</li>
     <li>多技能仓库也应先检查，再按目标技能的精确发布 slug 安装。</li>
   </ul>
+
+  <p>加上 <code>-i</code> 可交互浏览。脚本可用 <code>search --json</code> 或 <code>list --json</code> 获取一份 JSON。搜索页码从 1 开始，每页最多 50 条。</p>
+  <pre><code>npx skillscat search "code review" -i
+npx skillscat search "code review" --page 2 --limit 10 --json
+npx skillscat list --all --json</code></pre>
+  <p>登录后，可查找个人、所在组织和他人分享给你的私有技能。从私有技能库复制准确的 slug。使用 <code>--private</code> 时，如果授权到期或技能已转为公开，安装会停止，不会尝试同名公开仓库。</p>
+  <pre><code>npx skillscat login
+npx skillscat search --private -i
+npx skillscat add team/private-skill --private</code></pre>
 
   <h2 id="install-skills">安装技能</h2>
   <p><code>add</code> 默认安装到当前项目。需要跨项目复用时再选择 <code>--global</code>。已发布技能优先使用精确 slug，嵌套路径和多技能仓库同样适用。</p>
@@ -65,15 +74,16 @@ npx skillscat add owner/repo --list</code></pre>
   <h2 id="manage-installs">管理安装</h2>
   <p>安装后，通过 <code>list</code>、<code>remove</code>、<code>update</code> 和 <code>convert</code> 管理本地内容。先用 <code>update --check</code> 检查可用更新，并保存项目中的自定义修改，再决定是否更新。</p>
   <pre><code>npx skillscat list
-npx skillscat remove skill-name
+npx skillscat remove owner/my-skill
 npx skillscat update --check
 npx skillscat update
 npx skillscat convert openclaw --from agents
 npx skillscat self-upgrade</code></pre>
   <ul>
     <li><code>list</code> 查看当前项目或全局范围已安装的技能。</li>
-    <li><code>remove</code> 按技能名删除本地安装。</li>
-    <li><code>update</code> 优先使用 registry 更新；<code>--check</code> 只检查，不覆盖本地内容。</li>
+    <li>用精确 slug 执行 <code>remove</code> 可避免同名误删。请先核对目录，在交互确认提示中直接回车会取消删除。</li>
+    <li>使用 <code>update --project --check</code> 预览当前项目的更新。交互式更新会列出写入目录，按回车默认取消，<code>--yes</code> 可跳过确认。</li>
+    <li>新安装的技能会记录来源。切换 registry 后，请先切回原来的地址再更新。若同一 slug 指向的技能或可见性变了，请核对后再安装。</li>
     <li><code>convert</code> 将已有的 <code>.agents</code> 内容迁移到 OpenClaw 等目录结构。</li>
   </ul>
 
@@ -92,8 +102,11 @@ npx skillscat config delete registry</code></pre>
   <p><code>publish</code> 上传本地技能包，<code>submit</code> 提交公开 GitHub 仓库供 SkillsCat 索引。<code>unpublish</code> 用于下架已发布的私有技能。发布前检查目录及引用资源，确保脚本和模板完整。</p>
   <pre><code>npx skillscat publish ./my-skill
 npx skillscat publish ./my-skill --private
+npx skillscat publish ./my-skill --org &lt;team-slug&gt; --private
 npx skillscat submit https://github.com/owner/repo
 npx skillscat unpublish owner/my-skill</code></pre>
+  <p>在<a href="/user/organizations">我的组织</a>创建团队时可选择私有组织。只有成员能查看组织资料和成员列表，技能始终为私有。发布时请从组织的技能设置中复制团队标识。所有者可以用已关联的 GitHub 用户名或 SkillsCat 成员编号邀请同事，也可以撤回待接受的邀请。对方在「消息」中接受后即可加入。只需分享一个技能时，可以单独授权。</p>
+  <p>预览会将文件发到当前 registry，请先移除凭据。已通过 GitHub 验证的组织可以选择私有或公开。为这类组织发布时，使用 <code>--yes</code> 需同时指定 <code>--private</code> 或 <code>--public</code>。</p>
 
   <h2 id="command-reference">命令参考</h2>
   <table>

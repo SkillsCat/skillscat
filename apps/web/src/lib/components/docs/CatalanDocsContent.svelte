@@ -43,6 +43,15 @@ npx skillscat info owner/repo
 npx skillscat add owner/repo --list</code></pre>
   <p>Substitueix <code>owner/repo</code> pel repositori real. <code>info</code> i <code>--list</code> ajuden a veure què conté un repositori abans d’instal·lar. Llegeix també els fitxers d’origen; aquestes ordres no auditen els scripts ni demostren que siguin segurs.</p>
 
+  <p>Obre el menú amb <code>npx skillscat</code> o afegeix <code>-i</code> per navegar amb les fletxes i previsualitzar un resultat amb Retorn. Per als scripts, <code>search --json</code> i <code>list --json</code> escriuen un sol document JSON. Les pàgines comencen per 1 i admeten fins a 50 resultats.</p>
+  <pre><code>npx skillscat search "code review" -i
+npx skillscat search "code review" --page 2 --limit 10 --json
+npx skillscat list --all --json</code></pre>
+  <p>Inicia sessió per trobar els skills privats personals, de l’organització i compartits amb tu. Copia l’slug exacte de la biblioteca privada. Amb <code>--private</code>, la instal·lació s’atura si l’accés ha caducat o l’skill ja no és privat, sense provar cap repositori públic.</p>
+  <pre><code>npx skillscat login
+npx skillscat search --private -i
+npx skillscat add team/private-skill --private</code></pre>
+
   <h2 id="install-skills"><span id="instal-lacio">Instal·la amb l’slug exacte</span></h2>
   <pre><code>npx skillscat add owner/my-skill
 npx skillscat add owner/my-skill --agent openclaw</code></pre>
@@ -58,6 +67,8 @@ npx skillscat update my-skill
 npx skillscat remove my-skill</code></pre>
   <p>Fes servir el nom de la instal·lació que mostra <code>list</code> en lloc de <code>my-skill</code>. <code>--check</code> comprova si hi ha actualitzacions sense instal·lar-les. Abans d’actualitzar, desa les adaptacions locals i revisa els canvis del paquet. Eliminar un skill no reverteix els efectes de les accions que l’agent ja hagi executat.</p>
 
+  <p>Amb <code>update --project --check</code> pots veure les actualitzacions del projecte actual. Al terminal, <code>update</code> mostra les carpetes abans d’escriure-hi. Prem Retorn per cancel·lar o fes servir <code>--yes</code> per ometre la confirmació. Si has canviat de registre, torna a l’original abans d’actualitzar.</p>
+  <p>Per evitar noms ambigus, passa l’slug exacte a <code>remove</code>. Revisa les carpetes abans de confirmar. Prem Retorn al missatge de confirmació per cancel·lar l’eliminació.</p>
   <p>Per migrar contingut existent de <code>.agents</code> a OpenClaw o actualitzar la mateixa CLI:</p>
   <pre><code>npx skillscat convert openclaw --from agents
 npx skillscat self-upgrade</code></pre>
@@ -82,7 +93,10 @@ npx skillscat publish ./el-meu-skill</code></pre>
 
   <p>Pots publicar un paquet privat o retirar-ne un que ja hagis publicat:</p>
   <pre><code>npx skillscat publish ./my-skill --private
+npx skillscat publish ./my-skill --org &lt;team-slug&gt; --private
 npx skillscat unpublish owner/my-skill</code></pre>
+  <p>A <a href="/user/organizations">Organitzacions</a> pots crear una organització privada. Només els membres poden veure el perfil i la llista de membres. Els skills es mantenen privats. Copia l’identificador de l’equip des de la configuració de skills. Els propietaris poden convidar algú amb un usuari de GitHub vinculat o un ID de SkillsCat, i revocar les invitacions pendents. Les invitacions s’accepten a Missatges. També pots compartir un sol skill.</p>
+  <p>La previsualització envia els fitxers al registre configurat. Retira primer les credencials. Si publiques per a una organització verificada de GitHub amb <code>--yes</code>, indica també <code>--private</code> o <code>--public</code>.</p>
   <p><code>unpublish</code> només s’aplica als skills privats publicats.</p>
 
   <h2 id="command-reference">Referència de les ordres</h2>

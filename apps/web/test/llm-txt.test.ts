@@ -25,7 +25,11 @@ describe('buildLlmTxt', () => {
     expect(text).toContain('If terminal access is available, prefer the SkillsCat CLI over manual file writes.');
     expect(text).toContain('npx skillscat add <slug> --agent openclaw');
     expect(text).toContain('discover candidate slugs with: npx skillscat search "<query>" or npx skillscat info <owner>/<repo>');
-    expect(text).toContain('run npx skillscat login first, then re-run the add command');
+    expect(text).toContain('npx skillscat login');
+    expect(text).toContain('npx skillscat add <slug> --private');
+    expect(text).toContain('npx skillscat search --private');
+    expect(text).toContain('private_only=true');
+    expect(text).toContain('privateOnly?');
   });
 });
 

@@ -145,7 +145,7 @@
     </p>
 
     <h2 id="quick-start">Quick Start</h2>
-    <p>For a first session, this command set covers most common workflows.</p>
+    <p>Run <code>npx skillscat</code> in a terminal to open the guided menu. Use the arrow keys and Enter to preview results or review installation paths. Select Back to results to keep browsing. Use <code>--help</code> for the full command list.</p>
     <pre><code>npx skillscat search "code review"
 npx skillscat info owner/repo
 npx skillscat add owner/my-skill
@@ -168,6 +168,15 @@ npx skillscat info owner/repo</code></pre>
       <li><code>info</code> is best when you know the repository owner but not the exact bundle layout.</li>
       <li>For multi-skill repositories, inspect with <code>info</code> first and then install by the exact published slug.</li>
     </ul>
+
+    <p>Use <code>-i</code> to browse results interactively. For scripts, <code>search --json</code> and <code>list --json</code> each print one JSON document. Search pages start at 1 with up to 50 results per page.</p>
+    <pre><code>npx skillscat search "code review" -i
+npx skillscat search "code review" --page 2 --limit 10 --json
+npx skillscat list --all --json</code></pre>
+    <p>Sign in to find personal, organization and shared private skills. Use the exact slug from the private library. With <code>--private</code>, an install stops if access has expired or the skill is no longer private. It never tries a public repository.</p>
+    <pre><code>npx skillscat login
+npx skillscat search --private -i
+npx skillscat add team/private-skill --private</code></pre>
 
     <h2 id="install-skills">Install Skills</h2>
     <p>
@@ -199,15 +208,16 @@ npx skillscat add owner/repo --list</code></pre>
       deciding whether to overwrite the local copy.
     </p>
     <pre><code>npx skillscat list
-npx skillscat remove skill-name
+npx skillscat remove owner/my-skill
 npx skillscat update --check
 npx skillscat update
 npx skillscat convert openclaw --from agents
 npx skillscat self-upgrade</code></pre>
     <ul>
       <li><code>list</code> shows what is already installed in the current project or global scope.</li>
-      <li><code>remove</code> deletes a local install by skill name.</li>
-      <li><code>update</code> prefers registry-backed updates; <code>--check</code> turns it into a dry inspection step.</li>
+      <li>Run <code>remove</code> with the exact slug to avoid ambiguous names. Review the directories before confirming. Press Enter at the confirmation prompt to cancel.</li>
+      <li>Use <code>update --project --check</code> to preview changes in this project. In a terminal, <code>update</code> shows the destinations before writing. Press Enter to cancel or use <code>--yes</code> to skip the confirmation.</li>
+      <li>New registry installs remember their source. If you switch registries, switch back before updating. Review a skill again if its identity or visibility changed.</li>
       <li><code>convert</code> is for moving existing <code>.agents</code> content into OpenClaw or similar layouts.</li>
     </ul>
 
@@ -240,8 +250,11 @@ npx skillscat config delete registry</code></pre>
     </p>
     <pre><code>npx skillscat publish ./my-skill
 npx skillscat publish ./my-skill --private
+npx skillscat publish ./my-skill --org &lt;team-slug&gt; --private
 npx skillscat submit https://github.com/owner/repo
 npx skillscat unpublish owner/my-skill</code></pre>
+    <p>In <a href="/user/organizations">Organizations</a>, choose a private organization when creating your team. Only members can view its profile and roster. Its skills stay private. Copy the team slug from the Skills settings. Owners can invite a linked GitHub username or a SkillsCat ID and revoke pending invitations. Recipients accept in Messages. Use individual grants to share a single skill.</p>
+    <p>Preview sends the files to the configured registry. Remove secrets first. For verified GitHub organizations, choose who can install the bundle. When using <code>--yes</code>, specify <code>--private</code> or <code>--public</code>.</p>
     <ul>
       <li><code>publish</code> is for bundles you already prepared locally.</li>
       <li><code>submit</code> is for public GitHub repositories you want SkillsCat to index.</li>

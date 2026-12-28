@@ -34,8 +34,10 @@
 SkillsCat is a Cloudflare-first registry and CLI for reusable AI agent skills.
 
 - Discover public skills through the website, JSON registry APIs, and search tooling
+- Browse your personal, organization and shared private skills in the [private library](https://skills.cat/user/skills?view=private)
+- Create a private team and invite members through [Organizations](https://skills.cat/user/organizations)
 - Publish private or public skills through native SkillsCat workflows
-- Install full skill bundles, not just `SKILL.md`, into local agent directories
+- Install full skill bundles, including companion files, into local agent directories
 - Precompute search, recommendations, and ranking data with background workers
 - Expose compatibility surfaces for ecosystems outside the native `skillscat` CLI
 
@@ -46,7 +48,8 @@ SkillsCat is a Cloudflare-first registry and CLI for reusable AI agent skills.
 | Native SkillsCat registry | Search, inspect, install, publish, and manage skills via the website and `skillscat` CLI | `https://skills.cat/registry`, `https://skills.cat/api`, `npx skillscat ...` |
 | Claude Code Marketplace feed | Exposes up to 1,000 top-ranked public GitHub-backed skills as Claude Marketplace-compatible plugins | `https://skills.cat/marketplace.json` |
 | ClawHub-compatible registry | Lets `clawhub` CLI and OpenClaw clients discover, install, update, and publish against SkillsCat | `https://skills.cat/.well-known/clawhub.json`, `https://skills.cat/openclaw` |
-| Local agent installs | Materializes skills into Claude Code, OpenClaw, Cursor, Codex, and other local agent layouts | `npx skillscat add <source> --agent <agent>` |
+| Interactive CLI | Run the guided menu, browse results, or inspect a private listing after signing in | `npx skillscat`, `npx skillscat search "code review" -i`, `npx skillscat search --private -i` |
+| Local agent installs | Materializes skills into Claude Code, OpenClaw, Cursor, Codex, and other local agent layouts | `npx skillscat add <slug> --agent <agent>` |
 
 ## How We Collect Skills
 

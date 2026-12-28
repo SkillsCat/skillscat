@@ -72,12 +72,12 @@ CANONICAL_IDENTIFIER:
 PREFERRED_MACHINE_ENDPOINTS:
 1. Search public skills:
    GET ${REGISTRY_SEARCH_URL}?q=<query>&limit=<n>
-   Optional params: category, offset, include_private=true
+   Optional params: category, offset, include_private=true, private_only=true
    Notes: omit q to get trending skills; search results already include slug, stars, updatedAt, categories, owner, repo, platform.
 
 1a. Agent-friendly search tool:
    POST ${API_TOOL_SEARCH_URL}
-   JSON body: { query?, category?, limit?, offset?, includePrivate? }
+   JSON body: { query?, category?, limit?, offset?, includePrivate?, privateOnly? }
    Returns the same result shape as /registry/search.
    Use this when an agent prefers JSON tool inputs over query strings.
 
@@ -182,7 +182,8 @@ If terminal access is available, prefer the SkillsCat CLI over manual file write
 - run commands from the target workspace root so project-local installs land in ./skills when appropriate
 - target OpenClaw only when needed with: npx skillscat add <slug> --agent openclaw
 - discover candidate slugs with: npx skillscat search "<query>" or npx skillscat info <owner>/<repo>
-- for private skills: run npx skillscat login first, then re-run the add command
+- for private skills, run npx skillscat login and then npx skillscat add <slug> --private
+- if the private skill is unavailable, stop and check access before retrying. Do not fall back to a repository.
 - after install: start a new OpenClaw session so newly installed skills are discovered
 
 OPENCLAW_WITH_CLAWHUB_COMPAT:
@@ -221,7 +222,9 @@ OPENCLAW_NOTES:
 AUTHENTICATION:
 Public skills can be read anonymously.
 Private skills require Authorization: Bearer <token>.
-To include private skills in search, pass include_private=true.
+Set include_private=true to include private and unlisted skills you can read. This requires the read scope.
+Use private_only=true (privateOnly in JSON and MCP) or npx skillscat search --private to restrict results to accessible private skills.
+Private-only search requires authentication. Keep private results and file contents out of shared caches and public logs.
 
 DO_NOT:
 - do not treat HTML pages as the primary integration surface

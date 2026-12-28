@@ -6,13 +6,24 @@ Install a published skill using its exact slug:
 npx skillscat add <slug>
 ```
 
+Run `npx skillscat` on its own in an interactive terminal for a guided menu.
+Use the arrow keys and Enter to preview a skill, go back to results or move
+between pages. Choosing an entry opens a preview. Installation has a separate
+step where you review agents, paths and any warnings. Use `--help` to see all
+commands.
+
 ## Find and install published skills
 
 ```sh
-npx skillscat search code review
+npx skillscat search "code review" -i
+npx skillscat search "code review" --limit 10 --page 2 --json
 npx skillscat add owner/repo --list
 npx skillscat info owner/repo
 ```
+
+`search` prints results by default. `-i` enables interactive browsing. For scripts,
+`search --json` returns one object with `skills`, `total`, `page` and `limit`.
+Page numbers start at 1. Each page holds 1–50 results (default 20).
 
 The repository list shows each indexed skill's published slug and directory.
 `info` also inspects the repository source. Use the slug from either table to
@@ -31,10 +42,59 @@ is unavailable, retry the installation when the registry is back. For a public
 skill with a published repository URL, the CLI can also fetch the files from
 that repository.
 
+## Find private skills
+
+```sh
+npx skillscat login
+npx skillscat search --private -i
+npx skillscat search "review" --private --json
+npx skillscat add <slug> --private
+```
+
+Use `--private` with an authenticated account or a token with read access.
+The private library includes personal uploads, organization skills and active
+shares. Email shares require a verified email. Copy the exact slug from search or
+[the private library](https://skills.cat/user/skills?view=private). A private
+install stops when access expires or the slug is no longer private. It never
+falls back to a similarly named public repository. Revoking a share prevents
+future downloads and leaves existing local copies in place.
+
+## Set up a private team
+
+Create a **Private organization** in [Organizations](https://skills.cat/user/organizations).
+SkillsCat generates a team slug. The profile and roster are visible to members
+and all skills stay private. The organization type is fixed at creation.
+Use the exact publishing command from the team's **Skills** settings.
+
+Owners can invite a teammate with a linked GitHub username or an exact SkillsCat
+ID. Anyone with an account can copy their own ID from **Organizations**. The
+recipient joins by accepting the invitation in **Messages**. Owners can revoke
+pending invitations. To share just one skill, grant access from **Manage**
+on that skill. A separate grant can remain active after a member leaves.
+Organization tokens belong to the team. Revoke and replace any token the former
+member could use, and review direct shares separately.
+
+## Publish a private bundle
+
+```sh
+npx skillscat publish ./my-skill --private
+npx skillscat publish ./my-skill --org <team-slug> --private --yes
+```
+
+Review the folder before starting. Preview sends the text files to the configured
+registry for validation. Remove credentials and unrelated files first. The CLI
+blocks common credential filenames, including `.env` and `.dev.vars`.
+A verified GitHub organization can also publish publicly. The terminal asks you
+to choose an audience, with private selected first. Scripts publishing to a
+verified organization must pair `--yes` with `--private` or `--public`.
+The published slug is permanent. Review it before confirming, or use `--name`
+to choose a different title.
+
 ## Manage installations
 
 ```sh
 npx skillscat list --agent codex
+npx skillscat list --all --json
 npx skillscat update <slug> --project --check
 npx skillscat update <slug> --project
 npx skillscat remove <slug> --agent codex
@@ -45,11 +105,26 @@ installed skills. Use `--global` for user directories or `--all` for both.
 Registry installations show their exact slugs. `update` and `remove` accept
 those slugs or skill names. `remove` also accepts the directory name of a
 manually installed skill and reports a missing target with a nonzero exit code.
-Agents sharing a project directory use the same physical copy.
+In an interactive terminal, `remove` shows the exact directories before
+deletion and defaults to cancel. Use `--yes` to skip this confirmation. A name
+that matches multiple sources still requires an exact slug or a narrower
+`--agent` selection. Agents sharing a project directory use the same physical copy.
 
 By default, `update` checks tracked installations across all known projects and
 global directories. Use `--project` or `--global` to limit the scope, optionally
-together with `--agent`. `--check` previews available updates.
+together with `--agent`. `--check` previews available updates and prints a
+command for the same selection. In a terminal, review the destinations and
+confirm before replacing local changes. Press Enter to cancel. `--yes` skips
+the confirmation and keeps the security checks enabled.
+
+New registry installations remember the registry URL, visibility, and the
+skill ID when the server supplies it. If you switch registries, update stops
+before sending the slug, and audit checks only the local files. Restore the
+original registry to update that installation. If the slug now points to a
+different skill or its visibility has changed, review it before reinstalling.
+Older records without this information can be refreshed by reinstalling from
+the original registry.
+
 Installs and updates prepare files in a temporary directory before replacing
 each agent's copy. A companion-file write failure preserves that copy and its
 installation record.
