@@ -206,7 +206,7 @@ describe('search precompute tokenization & content fingerprinting', () => {
 
       // Run 1: Initial index build stamps algo_version = "v1:<fnv1a64Hex>" in a single atomic batch per skill.
       const firstRun = await processSearchPrecomputeBatch(env as never);
-      expect(firstRun).toEqual({ attempted: 3, succeeded: 3, failed: 0, skipped: 0 });
+      expect(firstRun).toMatchObject({ attempted: 3, succeeded: 3, failed: 0, skipped: 0 });
 
       const firstRunSqliteMasterChecks = queries.filter((q) => q.sql.includes('sqlite_master'));
       expect(firstRunSqliteMasterChecks).toHaveLength(2);
@@ -241,7 +241,7 @@ describe('search precompute tokenization & content fingerprinting', () => {
       // must NOT re-select v1:<hash> rows as algo mismatches, and must NOT re-query sqlite_master.
       queries.length = 0;
       const secondRun = await processSearchPrecomputeBatch(env as never);
-      expect(secondRun).toEqual({ attempted: 0, succeeded: 0, failed: 0, skipped: 0 });
+      expect(secondRun).toMatchObject({ attempted: 0, succeeded: 0, failed: 0, skipped: 0 });
       expect(queries.filter((q) => q.sql.includes('sqlite_master'))).toHaveLength(0);
 
       // Run 3: Metrics change (stars + trending refresh) marks skills dirty, while text/categories/tags stay unchanged.
@@ -260,7 +260,7 @@ describe('search precompute tokenization & content fingerprinting', () => {
         normalizeSpy.mockRestore();
       }
 
-      expect(thirdRun).toEqual({ attempted: 3, succeeded: 3, failed: 0, skipped: 0 });
+      expect(thirdRun).toMatchObject({ attempted: 3, succeeded: 3, failed: 0, skipped: 0 });
       expect(
         queries.filter(
           (q) => q.sql.includes('skill_search_terms') || q.sql.includes('skill_search_prefixes')
@@ -290,7 +290,7 @@ describe('search precompute tokenization & content fingerprinting', () => {
       queries.length = 0;
 
       const fourthRun = await processSearchPrecomputeBatch(env as never);
-      expect(fourthRun).toEqual({ attempted: 1, succeeded: 1, failed: 0, skipped: 0 });
+      expect(fourthRun).toMatchObject({ attempted: 1, succeeded: 1, failed: 0, skipped: 0 });
       expect(queries.some((q) => q.sql.includes('INSERT INTO skill_search_terms'))).toBe(true);
       expect(queries.some((q) => q.sql.includes('INSERT INTO skill_search_prefixes'))).toBe(true);
       const quantumTerm = sqlite

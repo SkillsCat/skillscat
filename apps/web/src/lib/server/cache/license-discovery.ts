@@ -1,3 +1,4 @@
+import { buildMarkSearchDocumentDirtyStatement } from '../ranking/search-precompute';
 import {
   discoverableLicenseStatusSql,
   hiddenLicenseStatusSql,
@@ -64,5 +65,7 @@ export function licenseChangeStatements(
     UPDATE category_public_stats SET license_reviewed = 0, license_sync_token = NULL
     WHERE category_slug IN (SELECT category_slug FROM skill_categories WHERE skill_id IN (${changed}))
       AND (license_reviewed = 1 OR license_sync_token IS NOT NULL)
-  `).bind(...values)];
+  `).bind(...values), buildMarkSearchDocumentDirtyStatement(db, skillId, Date.now(), {
+    sql: `id IN (${changed})`, values,
+  })];
 }

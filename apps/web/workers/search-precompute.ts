@@ -23,15 +23,15 @@ import {
   RECOMMEND_PRECOMPUTE_COOL_RECENT_ACCESS_WINDOW_MS,
 } from '../src/lib/server/ranking/recommend-precompute';
 import {
-  buildReplaceSearchPrefixesStatements,
-  buildReplaceSearchTermsStatements,
+  buildSearchRetirementBatch,
+  buildSearchWriteBatch,
+  INDEXABLE_SEARCH_SKILL,
+  type SearchWrite,
   buildSearchDocumentVersion,
   buildSearchTermAndPrefixEntries,
-  buildSearchTermEntries,
-  buildUpsertSearchStateSuccessStatement,
   computeSearchScore,
   normalizeSearchAlgoVersion,
-  upsertSearchStateFailure,
+  recordSearchWriteFailure,
 } from '../src/lib/server/ranking/search-precompute';
 import {
   refreshAllSitemapSnapshots,
@@ -47,6 +47,9 @@ const RECOMMEND_PRECOMPUTE_CANDIDATE_LIMIT = 10;
 const DEFAULT_SEARCH_PRECOMPUTE_MAX_PER_RUN = 500;
 const DEFAULT_SEARCH_PRECOMPUTE_TIME_BUDGET_MS = 10_000;
 const STATE_WRITE_BATCH_SIZE = 50;
+// Cap the number of documents, not just statements. Each may contain
+// up to 96 terms and 160 prefixes, all in the same short D1 transaction.
+const SEARCH_DOCUMENT_BATCH_SIZE = 12;
 const DEFAULT_SITEMAP_PREWARM_TIMEOUT_MS = 20_000;
 const DEFAULT_SITEMAP_PREWARM_MAX_PATHS = 24;
 const DEFAULT_SITEMAP_PREWARM_TIME_BUDGET_MS = 8_000;
@@ -74,7 +77,8 @@ interface RecommendPrecomputeCandidate {
 
 interface SearchPrecomputeCandidate {
   id: string;
-  visibility: string;
+  indexable: number;
+  revision: number;
   name: string;
   slug: string;
   repo_owner: string | null;
@@ -90,9 +94,6 @@ interface SearchPrecomputeCandidate {
   access_count_30d: number | null;
   last_commit_at: number | null;
   updated_at: number | null;
-  dirty: number | null;
-  next_update_at: number | null;
-  precomputed_at: number | null;
   algo_version: string | null;
 }
 
@@ -152,32 +153,80 @@ function buildRecommendRefreshUrl(appOrigin: string, slug: string): string | nul
 }
 
 
-/** Walk missing state with a bounded cursor; successful rows advance, failures do not. */
-export async function seedMissingPrecomputeState(env: SearchPrecomputeEnv, kind: 'search' | 'recommend', scanLimit: number, writeLimit: number, now: number): Promise<void> {
+/** Walk one bounded slice per UTC day. Only advance after D1 commits. */
+export async function seedMissingPrecomputeState(
+  env: SearchPrecomputeEnv, kind: 'search' | 'recommend', scanLimit: number, writeLimit: number, now: number
+): Promise<void> {
   const key = `maintenance/precompute-missing-v2-${kind}.json`;
   const object = await env.R2.get(key);
   const state = object ? await object.json<{ cursor: number; nextRunAt: number }>() : null;
-  if (state && state.nextRunAt > now) return;
+  const day = 86_400_000;
+  const nextRunAt = (Math.floor(now / day) + 1) * day;
+  // Existing markers were set to the exact completion time plus 24 hours.
+  // A slightly earlier cron the following day must not miss its only window.
+  if (state && state.nextRunAt >= nextRunAt) return;
   const cursor = state?.cursor && Number.isSafeInteger(state.cursor) ? state.cursor : Number.MAX_SAFE_INTEGER;
   const table = kind === 'search' ? 'skill_search_state' : 'skill_recommend_state';
-  const rows = await env.DB.prepare(`WITH candidates AS MATERIALIZED (
-    SELECT rowid, id, visibility, tier, last_accessed_at FROM skills WHERE rowid < ? ORDER BY rowid DESC LIMIT ?
-  ) SELECT c.rowid, c.id, c.visibility, c.tier, c.last_accessed_at, state.skill_id AS existing
-    FROM candidates c LEFT JOIN ${table} state ON state.skill_id = c.id ORDER BY c.rowid DESC`)
-    .bind(cursor, Math.max(1, Math.min(2000, scanLimit))).all<{ rowid: number; id: string; visibility: string; tier: string; last_accessed_at: number; existing: string | null }>();
-  const statements: D1PreparedStatement[] = [];
-  let nextCursor = rows.results.length ? cursor : 0;
+  const limit = Math.max(1, Math.min(2000, scanLimit));
+  const eligible = kind === 'search' ? INDEXABLE_SEARCH_SKILL : `${INDEXABLE_SEARCH_SKILL}
+    AND (s.tier IN ('hot', 'warm') OR (s.tier = 'cool' AND s.last_accessed_at >= ?))`;
+  const accessParams = kind === 'search' ? [] : [now - RECOMMEND_PRECOMPUTE_COOL_RECENT_ACCESS_WINDOW_MS];
+  // Probe at most two indexed rows per previously computed document. Keep this
+  // off the hourly metrics path and never bypass a failed document's backoff.
+  const needsRepair = kind === 'search' ? `CASE
+    WHEN c.eligible AND state.precomputed_at IS NOT NULL AND state.fail_count = 0 THEN
+      NOT EXISTS (SELECT 1 FROM skill_search_terms WHERE skill_id = c.id)
+      OR NOT EXISTS (SELECT 1 FROM skill_search_prefixes WHERE skill_id = c.id)
+    ELSE 0 END` : '0';
+  const rows = await env.DB.prepare(`
+    WITH candidates AS MATERIALIZED (
+      SELECT s.rowid AS position, s.id, s.slug, (${eligible}) AS eligible
+      FROM skills s WHERE s.rowid < ? ORDER BY s.rowid DESC LIMIT ?
+    )
+    SELECT c.position, c.id, c.slug, c.eligible, state.updated_at AS revision, ${needsRepair} AS repair
+    FROM candidates c LEFT JOIN ${table} state ON state.skill_id = c.id ORDER BY c.position DESC
+  `).bind(...accessParams, cursor, limit).all<{
+    position: number; id: string; slug: string; eligible: number; revision: number | null; repair: number;
+  }>();
+
+  const missing: string[] = [];
+  const damaged: Array<[string, number]> = [];
+  let nextCursor = 0;
   for (const row of rows.results) {
-    nextCursor = row.rowid;
-    const eligible = row.visibility === 'public' && row.tier !== 'archived'
-      && (kind === 'search' || row.tier === 'hot' || row.tier === 'warm'
-        || (row.tier === 'cool' && row.last_accessed_at >= now - RECOMMEND_PRECOMPUTE_COOL_RECENT_ACCESS_WINDOW_MS));
-    if (eligible && !row.existing) statements.push(env.DB.prepare(`INSERT INTO ${table} (skill_id, dirty, next_update_at)
-      VALUES (?, 1, ?) ON CONFLICT(skill_id) DO NOTHING`).bind(row.id, now));
-    if (statements.length >= writeLimit) break;
+    if (row.eligible && row.revision === null) missing.push(row.id);
+    // Single-character words can intentionally produce an empty index.
+    else if (row.repair && row.revision !== null && /[\p{L}\p{N}]{2}/u.test(row.slug)) {
+      damaged.push([row.id, row.revision]);
+    }
+    nextCursor = row.position;
+    if (missing.length + damaged.length >= writeLimit) break;
   }
-  for (let i = 0; i < statements.length; i += 50) await env.DB.batch(statements.slice(i, i + 50));
-  await env.R2.put(key, JSON.stringify({ cursor: nextCursor, nextRunAt: now + 86400000 }), { httpMetadata: { contentType: 'application/json' } });
+  if (rows.results.length < limit && rows.results.at(-1)?.position === nextCursor) nextCursor = 0;
+  const statements: D1PreparedStatement[] = [];
+  if (missing.length) {
+    statements.push(env.DB.prepare(`
+      INSERT INTO ${table} (skill_id, dirty, next_update_at, updated_at)
+      SELECT s.id, 1, ?, ? FROM json_each(?) ids CROSS JOIN skills s ON s.id = ids.value
+      WHERE ${eligible} ON CONFLICT(skill_id) DO NOTHING
+    `).bind(now, now, JSON.stringify(missing), ...accessParams));
+  }
+  if (damaged.length) {
+    statements.push(env.DB.prepare(`
+      UPDATE skill_search_state
+      SET dirty = 1, precomputed_at = NULL, algo_version = NULL,
+          next_update_at = ?, updated_at = MAX(updated_at + 1, ?)
+      FROM json_each(?) d
+      WHERE skill_id = json_extract(d.value, '$[0]') AND updated_at = json_extract(d.value, '$[1]')
+        AND fail_count = 0 AND EXISTS (SELECT 1 FROM skills s WHERE s.id = skill_id AND ${INDEXABLE_SEARCH_SKILL})
+    `).bind(now, now, JSON.stringify(damaged)));
+  }
+  if (statements.length) {
+    const writes = await env.DB.batch(statements);
+    console.log(`${kind} index maintenance: scanned=${rows.results.length}, seeded=${missing.length ? writes[0].meta.changes : 0}, repairQueued=${damaged.length ? writes.at(-1)?.meta.changes : 0}`);
+  }
+  await env.R2.put(key, JSON.stringify({ cursor: nextCursor, nextRunAt }), {
+    httpMetadata: { contentType: 'application/json' },
+  });
 }
 
 export async function processRecommendPrecomputeBatch(
@@ -210,7 +259,9 @@ export async function processRecommendPrecomputeBatch(
     // full scan of the state table in SQLite/D1. Dirty/null/due state still
     // drives background refresh, and recommend requests can backfill on access.
     if (includeRecommendMissingStateScan && env.R2) {
-      await seedMissingPrecomputeState(env, 'recommend', recommendMissingScanLimit, limit, now);
+      await seedMissingPrecomputeState(env, 'recommend', recommendMissingScanLimit, limit, now).catch(err => {
+        console.error('Recommend index maintenance failed. Continuing pending work.', err);
+      });
     }
 
     candidatesResult = await env.DB.prepare(`
@@ -595,13 +646,15 @@ function shouldRunMissingStateScan(now: number, hourUtc: number): boolean {
   return new Date(now).getUTCHours() === hourUtc;
 }
 
-const tablePresenceCache = new WeakMap<D1Database, Map<string, boolean>>();
+const tablePresenceCache = new WeakMap<D1Database, Set<string>>();
 
 async function hasTable(db: D1Database, tableName: string): Promise<boolean> {
   let perDb = tablePresenceCache.get(db);
-  if (perDb?.has(tableName)) {
-    return perDb.get(tableName)!;
+  if (!perDb) {
+    perDb = new Set<string>();
+    tablePresenceCache.set(db, perDb);
   }
+  if (perDb.has(tableName)) return true;
   const row = await db.prepare(`
     SELECT 1 as has_table
     FROM sqlite_master
@@ -610,13 +663,8 @@ async function hasTable(db: D1Database, tableName: string): Promise<boolean> {
   `)
     .bind(tableName)
     .first<{ has_table: number }>();
-  const exists = Boolean(row);
-  if (!perDb) {
-    perDb = new Map<string, boolean>();
-    tablePresenceCache.set(db, perDb);
-  }
-  perDb.set(tableName, exists);
-  return exists;
+  if (row) perDb.add(tableName);
+  return Boolean(row);
 }
 
 function parseJsonStringArray(value: string | null | undefined): string[] {
@@ -632,10 +680,10 @@ function parseJsonStringArray(value: string | null | undefined): string[] {
 
 export async function processSearchPrecomputeBatch(
   env: SearchPrecomputeEnv
-): Promise<{ attempted: number; succeeded: number; failed: number; skipped: number }> {
-  if (!isSearchPrecomputeEnabled(env)) {
-    return { attempted: 0, succeeded: 0, failed: 0, skipped: 0 };
-  }
+) {
+  const skippedBy = { ineligible: 0, timeBudget: 0, superseded: 0, invalid: 0 };
+  const empty = { attempted: 0, succeeded: 0, failed: 0, skipped: 0, skippedBy };
+  if (!isSearchPrecomputeEnabled(env)) return empty;
 
   const now = Date.now();
   const algoVersion = normalizeSearchAlgoVersion(env.SEARCH_PRECOMPUTE_ALGO_VERSION);
@@ -644,40 +692,57 @@ export async function processSearchPrecomputeBatch(
   const searchMissingScanHour = parseMissingStateScanHour(env.SEARCH_MISSING_STATE_SCAN_HOUR_UTC);
   const searchMissingScanLimit = parseMissingStateScanLimit(env.SEARCH_MISSING_STATE_SCAN_LIMIT);
   const includeSearchMissingStateScan = shouldRunMissingStateScan(now, searchMissingScanHour);
-  const searchTermsEnabled = await hasTable(env.DB, 'skill_search_terms').catch(() => false);
-  const searchPrefixesEnabled = await hasTable(env.DB, 'skill_search_prefixes').catch(() => false);
-  if (!searchTermsEnabled) {
-    console.warn('Search precompute term index table missing; quality score precompute will continue without terms');
-  }
-  if (!searchPrefixesEnabled) {
-    console.warn('Search precompute prefix index table missing; suggestion precompute will continue without prefixes');
-  }
+  // A missing table or a transient schema probe failure must not be
+  // recorded as a successful refresh. Leave the pending markers intact.
+  const indexes = await Promise.all([
+    hasTable(env.DB, 'skill_search_terms'),
+    hasTable(env.DB, 'skill_search_prefixes'),
+  ]);
+  if (!indexes.every(Boolean)) throw new Error('Search index tables missing. Apply the D1 migrations first.');
 
   let candidatesResult;
   try {
     if (includeSearchMissingStateScan && env.R2) {
-      await seedMissingPrecomputeState(env, 'search', searchMissingScanLimit, limit, now);
+      await seedMissingPrecomputeState(env, 'search', searchMissingScanLimit, limit, now).catch(err => {
+        console.error('Search index maintenance failed. Continuing pending work.', err);
+      });
     }
 
-    // Note: Skills stamped with `${algoVersion}:<fnv1a64Hex>` set dirty = 0 and
-    // next_update_at > now, so they are never re-selected as algo mismatches.
+    // Interleave fresh documents and the oldest overdue work. Ranking only
+    // inside the oldest N let weeks of periodic refreshes starve new skills.
+    // Each window sees a bounded index range, even during a large backfill.
     candidatesResult = await env.DB.prepare(`
-      WITH state_candidates AS MATERIALIZED (
-        SELECT skill_id FROM (
-          SELECT skill_id FROM skill_search_state INDEXED BY skill_search_state_due_idx
+      WITH work AS (
+        SELECT skill_id, 2 * row_number() OVER (ORDER BY next_update_at DESC, skill_id DESC) - 1 AS slot
+        FROM (
+          SELECT skill_id, next_update_at FROM skill_search_state INDEXED BY skill_search_state_pending_document_idx
+          WHERE dirty = 1 AND precomputed_at IS NULL AND next_update_at <= ?
+          ORDER BY next_update_at DESC, skill_id DESC LIMIT ${Math.ceil(limit / 2)}
+        )
+        UNION ALL
+        SELECT skill_id, 2 * row_number() OVER (ORDER BY next_update_at, skill_id) AS slot
+        FROM (
+          SELECT skill_id, next_update_at FROM skill_search_state INDEXED BY skill_search_state_due_idx
           WHERE next_update_at <= ? ORDER BY next_update_at, skill_id LIMIT ${limit}
         )
-        UNION
-        SELECT skill_id FROM (
+        UNION ALL
+        SELECT skill_id, 10 * row_number() OVER (ORDER BY skill_id) - 7 AS slot
+        FROM (
           SELECT skill_id FROM skill_search_state INDEXED BY skill_search_state_dirty_due_idx
           WHERE next_update_at IS NULL AND dirty = 1
           ORDER BY skill_id LIMIT ${limit}
         )
       ),
+      state_candidates AS MATERIALIZED (
+        SELECT skill_id, MIN(slot) AS slot FROM work
+        GROUP BY skill_id ORDER BY slot, skill_id LIMIT ?
+      ),
       ranked_candidates AS MATERIALIZED (
         SELECT
+          c.slot,
           s.id,
-          s.visibility,
+          (${INDEXABLE_SEARCH_SKILL}) AS indexable,
+          ss.updated_at AS revision,
           s.name,
           s.slug,
           s.repo_owner,
@@ -691,25 +756,10 @@ export async function processSearchPrecomputeBatch(
           s.access_count_30d,
           s.last_commit_at,
           s.updated_at,
-          ss.dirty,
-          ss.next_update_at,
-          ss.precomputed_at,
           ss.algo_version
         FROM state_candidates c
         JOIN skills s ON s.id = c.skill_id
-        LEFT JOIN skill_search_state ss ON ss.skill_id = s.id
-        ORDER BY
-          COALESCE(ss.dirty, 1) DESC,
-          CASE s.tier
-            WHEN 'hot' THEN 0
-            WHEN 'warm' THEN 1
-            WHEN 'cool' THEN 2
-            WHEN 'cold' THEN 3
-            ELSE 4
-          END ASC,
-          s.trending_score DESC,
-          COALESCE(ss.next_update_at, 0) ASC
-        LIMIT ?
+        JOIN skill_search_state ss ON ss.skill_id = s.id
       )
       SELECT
         rc.*,
@@ -724,90 +774,88 @@ export async function processSearchPrecomputeBatch(
           WHERE st.skill_id = rc.id
         ) as tags_json
       FROM ranked_candidates rc
-      ORDER BY
-        COALESCE(rc.dirty, 1) DESC,
-        CASE rc.tier
-          WHEN 'hot' THEN 0
-          WHEN 'warm' THEN 1
-          WHEN 'cool' THEN 2
-          WHEN 'cold' THEN 3
-          ELSE 4
-        END ASC,
-        rc.trending_score DESC,
-        COALESCE(rc.next_update_at, 0) ASC
+      ORDER BY rc.slot, rc.id
     `)
-      .bind(now, limit)
+      .bind(now, now, limit)
       .all<SearchPrecomputeCandidate>();
   } catch (err) {
-    console.warn('Search precompute query failed (migration may not be applied yet):', err);
-    return { attempted: 0, succeeded: 0, failed: 0, skipped: 0 };
+    throw new Error('Search precompute query failed. Check pending D1 migrations.', { cause: err });
   }
 
   const candidates = candidatesResult.results || [];
-  if (candidates.length === 0) {
-    return { attempted: 0, succeeded: 0, failed: 0, skipped: 0 };
-  }
+  if (!candidates.length) return empty;
 
   let attempted = 0;
   let succeeded = 0;
   let failed = 0;
-  let skipped = 0;
+  let consecutiveWriteFailures = 0;
   const startedAt = Date.now();
-  const pendingSkippedStatements: D1PreparedStatement[] = [];
-  const pendingScoreOnlyUpdates: Array<{ skillId: string; statement: D1PreparedStatement }> = [];
+  const retirement: Array<[string, number]> = [];
+  const pendingWrites: SearchWrite[] = [];
+  let documentCount = 0;
 
-  const flushSkippedUpdates = async (): Promise<void> => {
-    if (pendingSkippedStatements.length === 0) return;
-    const chunk = pendingSkippedStatements.splice(0, pendingSkippedStatements.length);
-    await env.DB.batch(chunk);
+  const recordFailure = async (skillId: string, revision: number, err: unknown): Promise<void> => {
+    failed++;
+    console.warn(`Search precompute failed for skill ${skillId}:`, err);
+    try {
+      await recordSearchWriteFailure(env.DB, skillId, revision, now);
+    } catch (stateErr) {
+      throw new Error('Search precompute retry state unavailable', { cause: stateErr });
+    }
   };
 
-  const flushScoreOnlyUpdates = async (): Promise<void> => {
-    if (pendingScoreOnlyUpdates.length === 0) return;
-    const chunk = pendingScoreOnlyUpdates.splice(0, pendingScoreOnlyUpdates.length);
+  // A failed D1 batch leaves the previous indexes intact. Bisect failures
+  // to isolate a bad document without retrying every good one separately.
+  const commit = async (group: SearchWrite[]): Promise<void> => {
     try {
-      await env.DB.batch(chunk.map((item) => item.statement));
-      succeeded += chunk.length;
-    } catch (batchErr) {
-      console.warn('Search precompute score-only batch failed; retrying individually:', batchErr);
-      for (const item of chunk) {
-        try {
-          await item.statement.run();
-          succeeded += 1;
-        } catch (err) {
-          failed += 1;
-          console.warn(`Search precompute failed for skill ${item.skillId}:`, err);
-          try {
-            await upsertSearchStateFailure(env.DB, { skillId: item.skillId, now });
-          } catch (stateErr) {
-            console.warn(`Failed to record search precompute failure for ${item.skillId}:`, stateErr);
-          }
+      const result = await env.DB.batch(buildSearchWriteBatch(env.DB, group, now));
+      const written = result.at(-1)!.meta.changes;
+      succeeded += written;
+      skippedBy.superseded += group.length - written;
+      consecutiveWriteFailures = 0;
+    } catch (err) {
+      // Do not fan a database outage out into hundreds of retries. Failed
+      // D1 batches roll back, so untouched work remains eligible next run.
+      if (Date.now() - startedAt >= timeBudgetMs) {
+        throw new Error('Search write failed at the time limit', { cause: err });
+      }
+      if (group.length === 1) {
+        await recordFailure(group[0].skillId, group[0].revision, err);
+        if (++consecutiveWriteFailures >= 5) {
+          throw new Error('Search writes repeatedly failed without progress', { cause: err });
         }
+      } else {
+        const middle = Math.floor(group.length / 2);
+        await commit(group.slice(0, middle));
+        await commit(group.slice(middle));
       }
     }
   };
 
+  const flushWrites = async (): Promise<void> => {
+    if (!pendingWrites.length) return;
+    documentCount = 0;
+    await commit(pendingWrites.splice(0));
+  };
+
   for (let i = 0; i < candidates.length; i++) {
     if (Date.now() - startedAt >= timeBudgetMs) {
-      skipped += candidates.length - i;
+      skippedBy.timeBudget += candidates.length - i;
       break;
     }
 
     const candidate = candidates[i];
     if (!candidate.id) {
-      skipped++;
+      skippedBy.invalid++;
       continue;
     }
 
-    if (candidate.visibility !== 'public' || candidate.tier === 'archived') {
-      pendingSkippedStatements.push(
-        env.DB.prepare('UPDATE skill_search_state SET dirty = 0, next_update_at = ? WHERE skill_id = ?')
-          .bind(now + 7 * 86400000, candidate.id)
-      );
-      if (pendingSkippedStatements.length >= STATE_WRITE_BATCH_SIZE) {
-        await flushSkippedUpdates();
+    if (!candidate.indexable) {
+      retirement.push([candidate.id, candidate.revision]);
+      if (retirement.length >= STATE_WRITE_BATCH_SIZE) {
+        await env.DB.batch(buildSearchRetirementBatch(env.DB, retirement.splice(0)));
       }
-      skipped++;
+      skippedBy.ineligible++;
       continue;
     }
     attempted++;
@@ -824,7 +872,6 @@ export async function processSearchPrecomputeBatch(
         tier: candidate.tier,
       }, now);
 
-      const fullIndexesEnabled = searchTermsEnabled && searchPrefixesEnabled;
       const docVersion = buildSearchDocumentVersion(algoVersion, {
         name: candidate.name,
         slug: candidate.slug,
@@ -835,103 +882,36 @@ export async function processSearchPrecomputeBatch(
         tagsJson: candidate.tags_json,
       });
 
-      if (fullIndexesEnabled && candidate.algo_version === docVersion) {
-        pendingScoreOnlyUpdates.push({
-          skillId: candidate.id,
-          statement: buildUpsertSearchStateSuccessStatement(env.DB, {
-            skillId: candidate.id,
-            tier: candidate.tier,
-            algoVersion: docVersion,
-            score,
-            now,
-          }),
-        });
-        if (pendingScoreOnlyUpdates.length >= STATE_WRITE_BATCH_SIZE) {
-          await flushScoreOnlyUpdates();
-        }
-        continue;
-      }
-
-      if (!searchTermsEnabled && !searchPrefixesEnabled) {
-        pendingScoreOnlyUpdates.push({
-          skillId: candidate.id,
-          statement: buildUpsertSearchStateSuccessStatement(env.DB, {
-            skillId: candidate.id,
-            tier: candidate.tier,
-            algoVersion,
-            score,
-            now,
-          }),
-        });
-        if (pendingScoreOnlyUpdates.length >= STATE_WRITE_BATCH_SIZE) {
-          await flushScoreOnlyUpdates();
-        }
-        continue;
-      }
-
-      const categories = parseJsonStringArray(candidate.categories_json);
-      const tags = parseJsonStringArray(candidate.tags_json);
-      const doc = {
-        name: candidate.name,
-        slug: candidate.slug,
-        repoOwner: candidate.repo_owner,
-        repoName: candidate.repo_name,
-        description: candidate.description,
-        categories,
-        tags,
+      const write: SearchWrite = {
+        skillId: candidate.id, revision: candidate.revision,
+        tier: candidate.tier, algoVersion: docVersion, score,
       };
-
-      const statements: D1PreparedStatement[] = [];
-      if (fullIndexesEnabled) {
-        const { terms, prefixes } = buildSearchTermAndPrefixEntries(doc);
-        statements.push(
-          ...buildReplaceSearchTermsStatements(env.DB, { skillId: candidate.id, terms, now }),
-          ...buildReplaceSearchPrefixesStatements(env.DB, { skillId: candidate.id, prefixes, now }),
-          buildUpsertSearchStateSuccessStatement(env.DB, {
-            skillId: candidate.id,
-            tier: candidate.tier,
-            algoVersion: docVersion,
-            score,
-            now,
-          })
-        );
-      } else {
-        if (searchTermsEnabled) {
-          const terms = buildSearchTermEntries(doc);
-          statements.push(...buildReplaceSearchTermsStatements(env.DB, { skillId: candidate.id, terms, now }));
-        }
-        if (searchPrefixesEnabled) {
-          const { prefixes } = buildSearchTermAndPrefixEntries(doc);
-          statements.push(...buildReplaceSearchPrefixesStatements(env.DB, { skillId: candidate.id, prefixes, now }));
-        }
-        statements.push(
-          buildUpsertSearchStateSuccessStatement(env.DB, {
-            skillId: candidate.id,
-            tier: candidate.tier,
-            algoVersion,
-            score,
-            now,
-          })
-        );
+      if (candidate.algo_version !== docVersion) {
+        write.document = buildSearchTermAndPrefixEntries({
+          name: candidate.name,
+          slug: candidate.slug,
+          repoOwner: candidate.repo_owner,
+          repoName: candidate.repo_name,
+          description: candidate.description,
+          categories: parseJsonStringArray(candidate.categories_json),
+          tags: parseJsonStringArray(candidate.tags_json),
+        });
+        documentCount++;
       }
-
-      await env.DB.batch(statements);
-      succeeded++;
+      pendingWrites.push(write);
     } catch (err) {
-      failed++;
-      console.warn(`Search precompute failed for skill ${candidate.id}:`, err);
-      try {
-        await upsertSearchStateFailure(env.DB, { skillId: candidate.id, now });
-      } catch (stateErr) {
-        console.warn(`Failed to record search precompute failure for ${candidate.id}:`, stateErr);
-      }
+      await recordFailure(candidate.id, candidate.revision, err);
+    }
+    if (documentCount >= SEARCH_DOCUMENT_BATCH_SIZE || pendingWrites.length >= STATE_WRITE_BATCH_SIZE) {
+      await flushWrites();
     }
   }
 
-  await flushSkippedUpdates();
-  await flushScoreOnlyUpdates();
+  if (retirement.length) await env.DB.batch(buildSearchRetirementBatch(env.DB, retirement));
+  await flushWrites();
 
-  return { attempted, succeeded, failed, skipped };
+  const skipped = Object.values(skippedBy).reduce((total, n) => total + n, 0);
+  return { attempted, succeeded, failed, skipped, skippedBy };
 }
 
 export default {
@@ -954,15 +934,25 @@ export default {
       console.warn('Sitemap refresh failed; continuing search/recommend precompute');
     }
 
-    const search = await processSearchPrecomputeBatch(env);
-    if (search.attempted > 0 || search.skipped > 0) {
-      console.log(`Search precompute: attempted=${search.attempted}, succeeded=${search.succeeded}, failed=${search.failed}, skipped=${search.skipped}`);
+    let searchFailure: unknown;
+    try {
+      const search = await processSearchPrecomputeBatch(env);
+      if (search.attempted > 0 || search.skipped > 0) {
+        const { ineligible, timeBudget, superseded, invalid } = search.skippedBy;
+        console.log(`Search precompute: attempted=${search.attempted}, succeeded=${search.succeeded}, failed=${search.failed}, skipped=${search.skipped}`
+          + `, ineligible=${ineligible}, timeBudget=${timeBudget}, superseded=${superseded}, invalid=${invalid}`);
+      }
+    } catch (err) {
+      // Keep the independent recommendation job running, but fail the cron
+      // so a broken index or a missing migration stays visible to operators.
+      searchFailure = err;
+      console.error('Search precompute unavailable', err);
     }
 
     const recommend = await processRecommendPrecomputeBatch(env);
     if (recommend.attempted > 0 || recommend.skipped > 0) {
       console.log(`Recommend precompute: attempted=${recommend.attempted}, succeeded=${recommend.succeeded}, failed=${recommend.failed}, skipped=${recommend.skipped}`);
     }
-
+    if (searchFailure) throw searchFailure;
   },
 };

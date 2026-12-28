@@ -395,6 +395,10 @@ export function getNextSearchUpdateAt(
   }
 }
 
+const SEARCHABLE_DOCUMENT = `s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+  AND s.license_status NOT IN ('restricted', 'unavailable')`;
+export const INDEXABLE_SEARCH_SKILL = `${SEARCHABLE_DOCUMENT} AND s.tier <> 'archived'`;
+
 // An already due marker is sufficient. Repeated refreshes must not rewrite its indexes
 // or move it behind newer work, and a future retry keeps its failure backoff.
 const MARK_SEARCH_DIRTY_SQL = `
@@ -402,16 +406,52 @@ const MARK_SEARCH_DIRTY_SQL = `
       skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
       fail_count, last_error_at, created_at, updated_at
     )
-    VALUES (?, 1, ?, NULL, NULL, NULL, 0, NULL, ?, ?)
+    SELECT s.id, 1, ?, NULL, NULL, NULL, 0, NULL, ?, ?
+    FROM json_each(?) ids CROSS JOIN skills s ON s.id = ids.value
+    WHERE ${INDEXABLE_SEARCH_SKILL}
     ON CONFLICT(skill_id) DO UPDATE SET
       dirty = 1,
       next_update_at = CASE WHEN skill_search_state.fail_count > 0 AND skill_search_state.next_update_at > excluded.next_update_at
         THEN skill_search_state.next_update_at ELSE excluded.next_update_at END,
-      updated_at = excluded.updated_at
+      updated_at = MAX(skill_search_state.updated_at + 1, excluded.updated_at)
     WHERE skill_search_state.dirty = 0
        OR skill_search_state.next_update_at IS NULL
        OR (skill_search_state.fail_count = 0 AND skill_search_state.next_update_at > excluded.next_update_at)
 `;
+
+// Content changes get first-build priority even when a metrics refresh was
+// already queued. Retain the fingerprint so unchanged documents stay cheap.
+export function buildMarkSearchDocumentDirtyStatement(
+  db: D1Database,
+  skillId: string,
+  now: number,
+  expected?: { sql: string; values: Array<string | number | null> }
+): D1PreparedStatement {
+  return db.prepare(`
+    INSERT INTO skill_search_state (skill_id, dirty, next_update_at, created_at, updated_at)
+    SELECT id, 1, ?, ?, ? FROM skills
+    WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
+      ${expected ? `AND (${expected.sql})` : ''}
+    ON CONFLICT(skill_id) DO UPDATE SET
+      dirty = 1, precomputed_at = NULL,
+      next_update_at = CASE WHEN skill_search_state.fail_count > 0 AND skill_search_state.next_update_at > excluded.next_update_at
+        THEN skill_search_state.next_update_at ELSE excluded.next_update_at END,
+      updated_at = MAX(skill_search_state.updated_at + 1, excluded.updated_at)
+    WHERE skill_search_state.dirty = 0 OR skill_search_state.precomputed_at IS NOT NULL
+       OR skill_search_state.next_update_at IS NULL
+       OR skill_search_state.fail_count = 0
+       OR skill_search_state.next_update_at <= excluded.next_update_at
+  `).bind(now, now, now, skillId, ...(expected?.values ?? []));
+}
+
+// Run after a successful visibility change, inside the same D1 transaction.
+// The source guard also prevents side effects on a rejected concurrent edit.
+export function buildRemoveSearchDocumentStatements(db: D1Database, skillId: string): D1PreparedStatement[] {
+  return ['skill_search_terms', 'skill_search_prefixes', 'skill_search_state'].map(table =>
+    db.prepare(`DELETE FROM ${table} WHERE skill_id = ?
+      AND EXISTS (SELECT 1 FROM skills WHERE id = ? AND visibility <> 'public' AND github_hidden_visibility IS NULL)`)
+      .bind(skillId, skillId));
+}
 
 export async function markSearchDirty(
   db: D1Database | undefined,
@@ -419,9 +459,7 @@ export async function markSearchDirty(
   now: number = Date.now()
 ): Promise<void> {
   if (!db) return;
-  await db.prepare(MARK_SEARCH_DIRTY_SQL)
-    .bind(skillId, now, now, now)
-    .run();
+  await buildMarkSearchDocumentDirtyStatement(db, skillId, now).run();
 }
 
 export async function markSearchDirtyBatch(
@@ -436,85 +474,98 @@ export async function markSearchDirtyBatch(
 
   for (let i = 0; i < uniqueIds.length; i += SEARCH_STATE_BATCH_SIZE) {
     const chunk = uniqueIds.slice(i, i + SEARCH_STATE_BATCH_SIZE);
-    await db.batch(
-      chunk.map((skillId) => db.prepare(MARK_SEARCH_DIRTY_SQL).bind(skillId, now, now, now))
+    await db.prepare(MARK_SEARCH_DIRTY_SQL).bind(now, now, now, JSON.stringify(chunk)).run();
+  }
+}
+
+export interface SearchWrite {
+  skillId: string;
+  revision: number;
+  tier: string;
+  algoVersion: string;
+  score: number;
+  document?: { terms: SearchTermEntry[]; prefixes: SearchPrefixEntry[] };
+}
+
+// Guard the whole transaction, including deletes, against changes since the
+// candidate read. A competing run, withdrawal, or new edit invalidates the row.
+const CURRENT_SEARCH_ROWS = `FROM json_each(?) d
+  CROSS JOIN skill_search_state ss ON ss.skill_id = json_extract(d.value, '$[0]')
+  CROSS JOIN skills s ON s.id = ss.skill_id
+  WHERE ss.updated_at = json_extract(d.value, '$[1]')`;
+const CURRENT_DOCUMENTS = `${CURRENT_SEARCH_ROWS} AND ${INDEXABLE_SEARCH_SKILL}`;
+
+function buildBatchReplace(
+  db: D1Database,
+  table: 'skill_search_terms' | 'skill_search_prefixes',
+  column: 'term' | 'prefix',
+  rows: Array<[string, number, Array<[string, string, number]>]>,
+  now: number
+) {
+  return [
+    db.prepare(`DELETE FROM ${table} WHERE skill_id IN (SELECT s.id ${CURRENT_DOCUMENTS})`)
+      .bind(JSON.stringify(rows.map(([id, revision]) => [id, revision]))),
+    db.prepare(`
+      WITH documents AS MATERIALIZED (
+        SELECT s.id, json_extract(d.value, '$[2]') AS entries ${CURRENT_DOCUMENTS}
+      )
+      INSERT INTO ${table} (skill_id, ${column}, source, weight, created_at, updated_at)
+      SELECT docs.id, json_extract(entry.value, '$[0]'), json_extract(entry.value, '$[1]'),
+        json_extract(entry.value, '$[2]'), ?, ?
+      FROM documents docs CROSS JOIN json_each(docs.entries) entry
+    `).bind(JSON.stringify(rows), now, now),
+  ];
+}
+
+// Five statements per bounded group of documents, one for metrics-only
+// refreshes. The final statement's changes count excludes superseded work.
+export function buildSearchWriteBatch(db: D1Database, writes: SearchWrite[], now: number) {
+  const docs = writes.filter((item): item is SearchWrite & { document: NonNullable<SearchWrite['document']> } =>
+    !!item.document);
+  const statements: D1PreparedStatement[] = [];
+  if (docs.length) {
+    statements.push(
+      ...buildBatchReplace(db, 'skill_search_terms', 'term', docs.map(row => [
+        row.skillId, row.revision, row.document.terms.map(t => [t.term, t.source || DEFAULT_SOURCE, t.weight]),
+      ]), now),
+      ...buildBatchReplace(db, 'skill_search_prefixes', 'prefix', docs.map(row => [
+        row.skillId, row.revision, row.document.prefixes.map(p => [p.prefix, p.source || DEFAULT_SOURCE, p.weight]),
+      ]), now),
     );
   }
-}
-
-const UPSERT_SEARCH_STATE_SUCCESS_SQL = `
-    INSERT INTO skill_search_state (
-      skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
-      fail_count, last_error_at, created_at, updated_at
+  statements.push(db.prepare(`
+    WITH ready AS MATERIALIZED (
+      SELECT s.id, json_extract(d.value, '$[2]') AS next_due, json_extract(d.value, '$[3]') AS version,
+        json_extract(d.value, '$[4]') AS new_score ${CURRENT_DOCUMENTS}
     )
-    VALUES (?, 0, ?, ?, ?, ?, 0, NULL, ?, ?)
-    ON CONFLICT(skill_id) DO UPDATE SET
-      dirty = 0,
-      next_update_at = excluded.next_update_at,
-      precomputed_at = excluded.precomputed_at,
-      algo_version = excluded.algo_version,
-      score = excluded.score,
-      fail_count = 0,
-      last_error_at = NULL,
-      updated_at = excluded.updated_at
-  `;
-
-export function buildUpsertSearchStateSuccessStatement(
-  db: D1Database,
-  params: {
-    skillId: string;
-    tier: string | null | undefined;
-    algoVersion: string;
-    score: number;
-    now?: number;
-  }
-): D1PreparedStatement {
-  const now = params.now ?? Date.now();
-  const nextUpdateAt = getNextSearchUpdateAt(params.tier, now);
-  return db.prepare(UPSERT_SEARCH_STATE_SUCCESS_SQL)
-    .bind(params.skillId, nextUpdateAt, now, params.algoVersion, params.score, now, now);
+    UPDATE skill_search_state SET dirty = 0, next_update_at = ready.next_due,
+      precomputed_at = ?, algo_version = ready.version, score = ready.new_score,
+      fail_count = 0, last_error_at = NULL, updated_at = MAX(updated_at + 1, ?)
+    FROM ready WHERE skill_id = ready.id
+  `).bind(JSON.stringify(writes.map(row => [
+    row.skillId, row.revision, getNextSearchUpdateAt(row.tier, now), row.algoVersion, row.score,
+  ])), now, now));
+  return statements;
 }
 
-export async function upsertSearchStateSuccess(
-  db: D1Database | undefined,
-  params: {
-    skillId: string;
-    tier: string | null | undefined;
-    algoVersion: string;
-    score: number;
-    now?: number;
-  }
-): Promise<void> {
-  if (!db) return;
-  await buildUpsertSearchStateSuccessStatement(db, params).run();
+// Archived public skills remain discoverable and can be restored on access.
+// Stop their refreshes, but only erase text for withdrawn or ineligible skills.
+export function buildSearchRetirementBatch(db: D1Database, rows: Array<[string, number]>) {
+  const payload = JSON.stringify(rows);
+  return ['skill_search_terms', 'skill_search_prefixes', 'skill_search_state'].map(table => {
+    const eligible = table === 'skill_search_state' ? INDEXABLE_SEARCH_SKILL : SEARCHABLE_DOCUMENT;
+    return db.prepare(`DELETE FROM ${table} WHERE skill_id IN (
+      SELECT s.id ${CURRENT_SEARCH_ROWS} AND NOT (${eligible})
+    )`).bind(payload);
+  });
 }
 
-export async function upsertSearchStateFailure(
-  db: D1Database | undefined,
-  params: {
-    skillId: string;
-    now?: number;
-    retryAfterMs?: number;
-  }
-): Promise<void> {
-  if (!db) return;
-  const now = params.now ?? Date.now();
-  const nextUpdateAt = now + (params.retryAfterMs ?? 60 * 60 * 1000);
+export async function recordSearchWriteFailure(db: D1Database, skillId: string, revision: number, now: number) {
   await db.prepare(`
-    INSERT INTO skill_search_state (
-      skill_id, dirty, next_update_at, precomputed_at, algo_version, score,
-      fail_count, last_error_at, created_at, updated_at
-    )
-    VALUES (?, 1, ?, NULL, NULL, NULL, 1, ?, ?, ?)
-    ON CONFLICT(skill_id) DO UPDATE SET
-      dirty = 1,
-      next_update_at = excluded.next_update_at,
-      fail_count = COALESCE(skill_search_state.fail_count, 0) + 1,
-      last_error_at = excluded.last_error_at,
-      updated_at = excluded.updated_at
-  `)
-    .bind(params.skillId, nextUpdateAt, now, now, now)
-    .run();
+    UPDATE skill_search_state SET dirty = 1, next_update_at = ?,
+      fail_count = fail_count + 1, last_error_at = ?, updated_at = MAX(updated_at + 1, ?)
+    WHERE skill_id = ? AND updated_at = ?
+  `).bind(now + 60 * 60 * 1000, now, now, skillId, revision).run();
 }
 
 export function buildReplaceSearchTermsStatements(
@@ -579,10 +630,9 @@ export async function replaceSearchPrefixesForSkill(
   await db.batch(buildReplaceSearchPrefixesStatements(db, params));
 }
 
-// D1 allows 100 bound parameters per statement. Six columns per row keeps
-// each insert at 96 parameters and avoids serializing a statement per token.
-const SEARCH_INSERT_ROWS_PER_STATEMENT = 16;
-
+// A single JSON parameter keeps even a full document under the D1 binding
+// limit. Recheck visibility inside the write transaction, since an owner may
+// have withdrawn the document after the scheduled worker read its candidates.
 function buildReplaceSearchEntriesStatements(
   db: D1Database,
   table: 'skill_search_terms' | 'skill_search_prefixes',
@@ -595,12 +645,14 @@ function buildReplaceSearchEntriesStatements(
   const statements: D1PreparedStatement[] = [
     db.prepare(`DELETE FROM ${table} WHERE skill_id = ?`).bind(skillId),
   ];
-  for (let offset = 0; offset < entries.length; offset += SEARCH_INSERT_ROWS_PER_STATEMENT) {
-    const chunk = entries.slice(offset, offset + SEARCH_INSERT_ROWS_PER_STATEMENT);
+  if (entries.length) {
     statements.push(db.prepare(`
       INSERT INTO ${table} (skill_id, ${column}, source, weight, created_at, updated_at)
-      VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ')}
-    `).bind(...chunk.flatMap(([value, source, weight]) => [skillId, value, source, weight, now, now])));
+      SELECT s.id, json_extract(e.value, '$[0]'), json_extract(e.value, '$[1]'),
+        json_extract(e.value, '$[2]'), ?, ?
+      FROM skills s CROSS JOIN json_each(?) e
+      WHERE s.id = ? AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
+    `).bind(now, now, JSON.stringify(entries), skillId));
   }
   return statements;
 }

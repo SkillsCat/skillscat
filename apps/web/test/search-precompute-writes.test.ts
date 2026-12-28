@@ -3,7 +3,7 @@ import { createMigratedDb } from './helpers/migrated-db';
 import { replaceSearchTermsForSkill, replaceSearchPrefixesForSkill } from '../src/lib/server/ranking/search-precompute';
 
 describe('bounded search index inserts', () => {
-  it.each(['terms', 'prefixes'] as const)('retains the previous %s if a later insert chunk fails', async (kind) => {
+  it.each(['terms', 'prefixes'] as const)('retains the previous %s if an insert fails', async (kind) => {
     const { sqlite, db } = createMigratedDb();
     try {
       sqlite.exec(`INSERT INTO skills (id, name, slug, repo_owner, repo_name, indexed_at)
@@ -12,7 +12,7 @@ describe('bounded search index inserts', () => {
         ? replaceSearchTermsForSkill(db, { skillId: 'one', terms: values.map((term) => ({ term, source: 'name', weight: 1 })), now })
         : replaceSearchPrefixesForSkill(db, { skillId: 'one', prefixes: values.map((prefix) => ({ prefix, source: 'name', weight: 1 })), now });
       await replace(['previous'], 123);
-      // Repeat a key in the second chunk, after the first chunk has succeeded.
+      // A duplicate at the end must roll back the preceding delete.
       const invalid = Array.from({ length: 17 }, (_, index) => `value${index % 16}`);
       await expect(replace(invalid, 456)).rejects.toThrow(/UNIQUE constraint failed/);
       const column = kind === 'terms' ? 'term' : 'prefix';
@@ -36,7 +36,7 @@ describe('bounded search index inserts', () => {
       await replaceSearchTermsForSkill(db, { skillId: 'one', terms, now: 123 });
       await replaceSearchPrefixesForSkill(db, { skillId: 'one', prefixes, now: 123 });
       const inserts = queries.filter((query) => query.sql.includes('INSERT INTO'));
-      expect(inserts).toHaveLength(16);
+      expect(inserts).toHaveLength(2);
       expect(inserts.every((query) => query.params.length <= 100)).toBe(true);
       expect(sqlite.prepare('SELECT term, source, weight FROM skill_search_terms WHERE skill_id = ? ORDER BY rowid').all('one')).toEqual(terms);
       expect(sqlite.prepare('SELECT prefix, source, weight FROM skill_search_prefixes WHERE skill_id = ? ORDER BY rowid').all('one')).toEqual(prefixes);
