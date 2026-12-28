@@ -13,6 +13,7 @@ import { POST as verify } from '../src/routes/api/orgs/[slug]/verify/+server';
 import { PUT as setVisibility } from '../src/routes/api/skills/[id]/visibility/+server';
 import { POST as upload } from '../src/routes/api/skills/upload/+server';
 import { resolveOpenClawOwnerContext } from '../src/lib/server/openclaw/identity';
+import { getSkillBySlug } from '../src/lib/server/db/business/detail';
 import { loadUserSkillsPage } from '../src/lib/server/user-skill-list';
 
 function scenario() {
@@ -193,6 +194,42 @@ describe('private organizations', () => {
       await expect(editOrg(event(first.slug, 'owner', { method: 'PUT',
         body: JSON.stringify({ visibility: 'public' }) }))).rejects.toMatchObject({ status: 400 });
       expect(network).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
+  it('shows the team attribution only to a live member or its own token, never to an individual grantee', async () => {
+    const { sqlite, db, team } = scenario();
+    try {
+      const { slug, orgId } = await team();
+      const fullSlug = slug + '/review';
+      const memberResult = { orgId, orgSlug: slug, orgName: 'Internal design', ownerName: null, ownerAvatar: null };
+      expect(await getSkillBySlug({ DB: db }, fullSlug, 'member')).toMatchObject(memberResult);
+      expect(await getSkillBySlug({ DB: db }, fullSlug, { orgId, userId: null })).toMatchObject(memberResult);
+      expect(await getSkillBySlug({ DB: db }, fullSlug, { orgId: 'before', userId: null })).toBeNull();
+      sqlite.exec(`DELETE FROM org_members WHERE user_id = 'member';
+        INSERT INTO skill_permissions (id,skill_id,grantee_type,grantee_id,permission,granted_by)
+          VALUES ('reader-share','upload','user','reader','read','owner');`);
+      expect(await getSkillBySlug({ DB: db }, fullSlug, 'member')).toBeNull();
+      const shared = await getSkillBySlug({ DB: db }, fullSlug, 'reader');
+      expect(shared).toMatchObject({
+        name: 'Internal review', orgSlug: null, orgId: null, orgName: null, orgAvatar: null,
+        ownerId: null, ownerName: null, ownerAvatar: null,
+      });
+      expect(JSON.stringify(shared)).not.toContain('Internal design');
+    } finally { sqlite.close(); }
+  });
+
+  it('uses a linked author for personal uploads only when there is a unique profile', async () => {
+    const { db, sqlite } = scenario();
+    try {
+      sqlite.exec(`INSERT INTO skills(id,name,slug,owner_id,visibility,source_type)
+        VALUES ('personal','Review','test/review','owner','private','upload');`);
+      const load = () => getSkillBySlug({ DB: db }, 'test/review', 'owner');
+      expect(await load()).toMatchObject({ ownerName: 'Ann', authorUsername: null });
+      sqlite.exec("INSERT INTO authors(id,github_id,username,user_id) VALUES ('a',5,'ann-git','owner')");
+      expect(await load()).toMatchObject({ ownerName: 'Ann', authorUsername: 'ann-git' });
+      sqlite.exec("INSERT INTO authors(id,github_id,username,user_id) VALUES ('b',6,'ann-two','owner')");
+      expect(await load()).toMatchObject({ ownerName: 'Ann', authorUsername: null });
     } finally { sqlite.close(); }
   });
 

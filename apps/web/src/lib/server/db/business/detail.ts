@@ -1,3 +1,4 @@
+import { MEMBER_AUTHOR_USERNAME_SQL } from '$lib/server/org/members';
 import { README_OPENING_LIMIT } from '$lib/markdown/readme-opening';
 import { parseLocalizedSummaries, sanitizeSummary, SUMMARY_GENERATION_VERSION } from '$lib/seo/summary';
 import type { SkillDetail } from '$lib/types';
@@ -166,7 +167,8 @@ export async function getSkillBySlug(
           FROM skill_categories sc
           WHERE sc.skill_id = s.id
         ) as categoriesJson,
-        a.username as authorUsername,
+        CASE WHEN s.source_type = 'upload' AND s.org_id IS NULL
+          THEN ${MEMBER_AUTHOR_USERNAME_SQL} ELSE a.username END AS authorUsername,
         a.display_name as authorDisplayName,
         a.avatar_url as authorAvatar,
         a.bio as authorBio,
@@ -174,7 +176,7 @@ export async function getSkillBySlug(
         a.total_stars as authorTotalStars,
         u.name as ownerName,
         u.image as ownerAvatar,
-        o.name as orgName,
+        COALESCE(NULLIF(o.display_name, ''), o.name) AS orgName,
         o.slug as orgSlug,
         o.avatar_url as orgAvatar,
         ss.current_risk_level as currentRiskLevel,
@@ -193,7 +195,7 @@ export async function getSkillBySlug(
         ) as aiDimensionsJson
       FROM skills s
       LEFT JOIN authors a ON s.repo_owner = a.username
-      LEFT JOIN user u ON s.owner_id = u.id
+      LEFT JOIN user u ON s.owner_id = u.id AND s.org_id IS NULL
       LEFT JOIN organizations o ON s.org_id = o.id AND o.visibility = 'public'
       LEFT JOIN skill_security_state ss ON ss.skill_id = s.id
       LEFT JOIN skill_security_scans scan
@@ -227,20 +229,28 @@ export async function getSkillBySlug(
     );
     const isOrgPrincipal = Boolean(principal.orgId && skillData.org_id === principal.orgId);
 
-    // 检查是否是组织成员
+    // A grant for one skill does not include access to its private team.
+    // Resolve the team link in the existing live membership check.
     let isOrgMember = false;
-    if (skillData.org_id && principal.userId) {
-      const membership = await timedTask(
+    if (skillData.org_id && (principal.userId || isOrgPrincipal)) {
+      const profile = await timedTask(
         timingCollector,
         'sd_perm_org',
         () => env.DB!.prepare(`
-          SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?
+          SELECT COALESCE(NULLIF(o.display_name, ''), o.name) AS orgName,
+                 o.slug AS orgSlug, o.avatar_url AS orgAvatar
+          FROM organizations o
+          WHERE o.id = ? AND (o.id = ? OR EXISTS (
+            SELECT 1 FROM org_members m WHERE m.org_id = o.id AND m.user_id = ?
+          ))
+          LIMIT 1
         `)
-          .bind(skillData.org_id, principal.userId)
-          .first(),
+          .bind(skillData.org_id, principal.orgId ?? null, principal.userId ?? null)
+          .first<Pick<SkillDetailRow, 'orgName' | 'orgSlug' | 'orgAvatar'>>(),
         'private org membership'
       );
-      isOrgMember = !!membership;
+      isOrgMember = Boolean(profile);
+      if (profile) Object.assign(skillData, profile);
     }
 
     // 检查是否有显式权限
@@ -377,10 +387,10 @@ export async function getSkillBySlug(
     license: skillData.license_label,
     licenseStatus: skillData.license_status,
     tier: skillData.tier,
-    ownerId: skillData.owner_id,
+    ownerId: skillData.org_id ? null : skillData.owner_id,
     ownerName: skillData.ownerName,
     ownerAvatar: skillData.ownerAvatar,
-    orgId: skillData.org_id,
+    orgId: skillData.orgSlug ? skillData.org_id : null,
     orgName: skillData.orgName,
     orgSlug: skillData.orgSlug,
     orgAvatar: skillData.orgAvatar,
