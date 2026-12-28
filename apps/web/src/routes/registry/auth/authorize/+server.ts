@@ -10,6 +10,7 @@ import { authorizeCliSession } from '$lib/server/auth/cli';
  * Request body:
  * {
  *   session_id: string,           // CLI auth session ID
+ *   expected_user_id: string,     // Account displayed on the decision page
  *   action: 'approve' | 'deny'    // User's decision
  * }
  *
@@ -29,7 +30,7 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
     throw error(401, 'Authentication required');
   }
 
-  let body: { session_id?: string; action?: 'approve' | 'deny' };
+  let body: { session_id?: string; action?: 'approve' | 'deny'; expected_user_id?: string };
 
   try {
     body = await request.json();
@@ -43,6 +44,15 @@ export const POST: RequestHandler = async ({ request, platform, locals }) => {
 
   if (typeof body?.action !== 'string' || !body.action || !['approve', 'deny'].includes(body.action)) {
     throw error(400, 'action must be "approve" or "deny"');
+  }
+
+  // A different tab can switch accounts while the prompt stays open.
+  // Only the authenticated session supplies the identity for the decision.
+  if (typeof body.expected_user_id !== 'string' || !body.expected_user_id.trim()) {
+    return json({ error: 'Reload the authorization page to check your account.' }, { status: 400 });
+  }
+  if (body.expected_user_id !== session.user.id) {
+    return json({ error: 'Your account changed. Reload the authorization page.' }, { status: 409 });
   }
 
   try {

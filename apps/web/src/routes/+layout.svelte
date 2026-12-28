@@ -198,7 +198,8 @@
       const current = $page.data as { org?: { userRole?: string }; skill?: { visibility?: string } };
       mustReload = event.persisted && (
         route.startsWith('/user/') || route.startsWith('/org/[slug]/settings')
-        || route === '/bookmarks' || !!current.org?.userRole || current.skill?.visibility === 'private'
+        || route === '/bookmarks' || route === '/registry/auth/login'
+        || !!current.org?.userRole || current.skill?.visibility === 'private'
       );
       if (mustReload) document.body.style.visibility = 'hidden';
       if (!event.persisted || mustReload) stopAuthSession();

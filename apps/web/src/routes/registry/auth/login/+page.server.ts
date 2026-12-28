@@ -9,7 +9,7 @@ export const load: PageServerLoad = async ({ url, platform, locals }) => {
   const user = session?.user;
 
   return {
-    user: user ? { name: user.name, email: user.email, image: user.image } : null,
+    user: user ? { id: user.id, name: user.name, email: user.email, image: user.image } : null,
     cliSession: info?.status === 'pending' ? {
       sessionId: info.id,
       scopes: info.scopes,

@@ -73,7 +73,7 @@ describe('CLI login lifecycle', () => {
       locals: { auth: async () => ({ user: { id: 'local', name: 'Test', email: 'test@example.com' } }) },
     } as never);
     expect(await loadPage()).toEqual({
-      user: { name: 'Test', email: 'test@example.com' },
+      user: { id: 'local', name: 'Test', email: 'test@example.com' },
       cliSession: { sessionId: id, scopes: ['read', 'write', 'publish'], remainingMs: expect.any(Number) },
       processed: false,
     });
@@ -91,6 +91,26 @@ describe('CLI login lifecycle', () => {
     await expect(authorize({
       request, locals: { auth: async () => null }, platform: { env: { DB: fixture.db } },
     } as never)).rejects.toMatchObject({ status: 401 });
+    expect(counts()).toEqual({ access: 0, refresh: 0, status: 'pending' });
+  });
+
+  it.each(['approve', 'deny'])('keeps %s pending if the account changed after opening the page', async action => {
+    const id = await pending();
+    const result = await authorize(event({ session_id: id, action, expected_user_id: 'previous' }));
+    expect(result.status).toBe(409);
+    expect(await result.json()).toEqual({ error: expect.any(String) });
+    expect(counts()).toEqual({ access: 0, refresh: 0, status: 'pending' });
+
+    // Only a new decision, made after reviewing the current account, may proceed.
+    const confirmed = await authorize(event({ session_id: id, action, expected_user_id: 'local' }));
+    expect(confirmed.status).toBe(200);
+    expect(counts()).toEqual({ access: 0, refresh: 0, status: action === 'approve' ? 'authorized' : 'denied' });
+  });
+
+  it.each([undefined, '', null, ['local'], 42])('rejects a missing or invalid expected account (%j)', async value => {
+    const id = await pending();
+    const result = await authorize(event({ session_id: id, action: 'approve', expected_user_id: value }));
+    expect(result.status).toBe(400);
     expect(counts()).toEqual({ access: 0, refresh: 0, status: 'pending' });
   });
 
@@ -143,7 +163,7 @@ describe('CLI login lifecycle', () => {
 
   it('returns an actionable client error for a processed session without a second callback', async () => {
     const { id } = await approved();
-    const result = await authorize(event({ session_id: id, action: 'deny' }));
+    const result = await authorize(event({ session_id: id, action: 'deny', expected_user_id: 'local' }));
     expect(result.status).toBe(400);
     expect(await result.json()).toEqual({ error: expect.any(String) });
   });

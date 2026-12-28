@@ -329,6 +329,9 @@ const en = {
     failedToLoad: 'Failed to load skills',
   },
   registryAuth: {
+    accountChanged: 'Account changed',
+    checkAccount: 'Reload this page and check which account you’re using before deciding.',
+    reload: 'Reload page',
     title: 'Authorize CLI - SkillsCat',
     heading: 'Authorize CLI',
     successTitle: 'CLI received your approval',
@@ -677,6 +680,9 @@ const zhCN = {
     failedToLoad: '加载技能失败',
   },
   registryAuth: {
+    accountChanged: '登录账号已变化',
+    checkAccount: '请刷新页面，核对当前账号后再决定是否授权。',
+    reload: '刷新页面',
     title: '授权 CLI - SkillsCat',
     heading: '授权 CLI',
     successTitle: 'CLI 已收到授权',
@@ -1024,6 +1030,9 @@ const ja = {
     failedToLoad: 'スキルの読み込みに失敗しました',
   },
   registryAuth: {
+    accountChanged: 'アカウントが変わりました',
+    checkAccount: 'ページを再読み込みして、使用中のアカウントを確認してから選択してください。',
+    reload: '再読み込み',
     title: 'CLI を認証 - SkillsCat',
     heading: 'CLI を認証',
     successTitle: 'CLI に承認を送信しました',
@@ -1370,6 +1379,9 @@ const ko = {
     failedToLoad: '스킬을 불러오지 못했습니다',
   },
   registryAuth: {
+    accountChanged: '계정이 변경되었습니다',
+    checkAccount: '페이지를 새로고침하고 사용 중인 계정을 확인한 후 승인 여부를 선택하세요.',
+    reload: '새로고침',
     title: 'CLI 승인 - SkillsCat',
     heading: 'CLI 승인',
     successTitle: 'CLI에 승인을 전달했습니다',
@@ -1715,6 +1727,9 @@ const ca = {
     failedToLoad: 'No s’han pogut carregar els skills',
   },
   registryAuth: {
+    accountChanged: 'Ha canviat el compte',
+    checkAccount: 'Torna a carregar la pàgina i comprova quin compte utilitzes abans de decidir.',
+    reload: 'Torna a carregar la pàgina',
     title: 'Autoritza la CLI - SkillsCat',
     heading: 'Autoritza la CLI',
     successTitle: 'La CLI ha rebut l’autorització',

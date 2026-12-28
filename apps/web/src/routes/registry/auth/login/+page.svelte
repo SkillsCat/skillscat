@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import type { PageProps } from './$types';
   import { signIn } from '$lib/auth-client';
+  import { getAuthSession, resolveSessionUser } from '$lib/auth-session';
   import { notifyCli } from '$lib/cli-callback';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -14,9 +15,13 @@
   const messages = $derived(i18n.messages());
   const copy = $derived(getSettingsCopy(i18n.locale()).registryAuth);
   const session = $derived(data.cliSession);
+  const browserSession = getAuthSession();
+  const accountChanged = $derived(
+    data.user && resolveSessionUser($browserSession, data.user)?.id !== data.user.id
+  );
 
   let action = $state<Decision | null>(null);
-  let status = $state<'ready' | 'saving' | 'sending' | 'retry' | 'received' | 'closed' | 'signed-out'>('ready');
+  let status = $state<'ready' | 'saving' | 'sending' | 'retry' | 'received' | 'closed' | 'signed-out' | 'changed'>('ready');
   let requestFailed = $state(false);
   let elapsed = $state(0);
   let resultTitle: HTMLElement | undefined = $state();
@@ -72,7 +77,7 @@
   }
 
   async function authorize(decision: Decision) {
-    if (!session || status !== 'ready' || seconds <= 0) return;
+    if (!session || !data.user || accountChanged || status !== 'ready' || seconds <= 0) return;
     action = decision;
     requestFailed = false;
     status = 'saving';
@@ -83,12 +88,16 @@
       const res = await fetch('/registry/auth/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ session_id: session.sessionId, action: decision }),
+        body: JSON.stringify({
+          session_id: session.sessionId,
+          expected_user_id: data.user.id,
+          action: decision,
+        }),
         signal: controller.signal,
       });
       if (active !== controller) return;
-      if (res.status === 400 || res.status === 401) {
-        status = res.status === 400 ? 'closed' : 'signed-out';
+      if (res.status === 400 || res.status === 401 || res.status === 409) {
+        status = res.status === 409 ? 'changed' : res.status === 401 ? 'signed-out' : 'closed';
         await focusResult();
         return;
       }
@@ -158,6 +167,12 @@
           {data.processed ? copy.processed : session && seconds <= 0 ? messages.common.expired : copy.noValidSession}
         </h2>
         <p class="hint">{copy.runLoginHint}</p>
+      </div>
+    {:else if status === 'changed' || (accountChanged && status === 'ready')}
+      <div class="account-changed">
+        <h2 tabindex="-1" bind:this={resultTitle}>{copy.accountChanged}</h2>
+        <p class="description" role="status">{copy.checkAccount}</p>
+        <Button variant="outline" onclick={() => window.location.reload()}>{copy.reload}</Button>
       </div>
     {:else if status === 'retry'}
       <div class="retry-state">
