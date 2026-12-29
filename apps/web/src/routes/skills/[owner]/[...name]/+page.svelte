@@ -193,6 +193,8 @@
   const canUseNativeShare = $derived(
     typeof navigator !== 'undefined' && typeof navigator.share === 'function'
   );
+  let securityReport = $state<HTMLDetailsElement>();
+  let previewingReport = false;
   let shareMenuOpen = $state(false);
   let shareMenuRoot = $state<HTMLDivElement | null>(null);
   let shareMenuTrigger = $state<HTMLButtonElement | null>(null);
@@ -206,6 +208,7 @@
     requestedResourceFilePath = '';
     cancelShareMenuClose();
     shareMenuOpen = false;
+    return closeSecurityReport;
   });
 
   $effect(() => {
@@ -374,6 +377,26 @@
     }
   }
 
+  function closeSecurityReport() {
+    previewingReport = false;
+    if (securityReport?.open) securityReport.open = false;
+  }
+
+  // Mouse hover previews the report. A click pins that preview. Touch and
+  // keyboard activation use the native disclosure, including before hydration.
+  function previewSecurityReport(event: PointerEvent) {
+    if (event.pointerType !== 'mouse' || !securityReport || securityReport.open) return;
+    closeShareMenu();
+    previewingReport = true;
+    securityReport.open = true;
+  }
+
+  function pinSecurityReport(event: MouseEvent) {
+    if (!previewingReport) return;
+    event.preventDefault();
+    previewingReport = false;
+  }
+
   function getShareMenuItems(): HTMLButtonElement[] {
     if (!shareMenuRoot) return [];
     return Array.from(shareMenuRoot.querySelectorAll<HTMLButtonElement>('.share-dropdown-item'));
@@ -394,6 +417,7 @@
   }
 
   async function openShareMenu(options?: { focus?: 'first' | 'last' }) {
+    closeSecurityReport();
     cancelShareMenuClose();
     shareMenuOpen = true;
     if (!options?.focus) return;
@@ -500,7 +524,14 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
 
+    const dismissReportOutside = (event: Event) => {
+      if (securityReport?.open && event.target instanceof Node && !securityReport.contains(event.target)) {
+        closeSecurityReport();
+      }
+    };
+
     const handleDocumentClick = (event: MouseEvent) => {
+      dismissReportOutside(event);
       const target = event.target;
       if (!shareMenuRoot || !(target instanceof Node)) return;
       if (!shareMenuRoot.contains(target)) {
@@ -510,15 +541,21 @@
 
     const handleDocumentKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (securityReport?.open && securityReport.contains(document.activeElement)) {
+          securityReport.querySelector('summary')?.focus({ preventScroll: true });
+        }
+        closeSecurityReport();
         closeShareMenu();
       }
     };
 
     document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('focusin', dismissReportOutside);
     document.addEventListener('keydown', handleDocumentKeydown);
 
     return () => {
       document.removeEventListener('click', handleDocumentClick);
+      document.removeEventListener('focusin', dismissReportOutside);
       document.removeEventListener('keydown', handleDocumentKeydown);
     };
   });
@@ -1112,20 +1149,33 @@
             {/if}
 
             <!-- Title + Actions -->
-            <div class="flex-1 min-w-0 flex items-center gap-3">
+            <div class="flex-1 min-w-0 flex flex-wrap self-stretch items-center gap-3">
               <h1 class="skill-title-inline flex-1">{data.skill.name}</h1>
               <div class="skill-header-actions">
                 {#if securitySummary}
-                  <button
-                    class="skill-action-btn security-btn"
-                    data-risk={securityVisualRisk}
-                    type="button"
-                    aria-label={copy.securityScanLabel}
+                  <details
+                    class="security-report"
+                    bind:this={securityReport}
+                    onpointerleave={() => { if (previewingReport) closeSecurityReport(); }}
                   >
-                    <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z" />
-                    </svg>
-                    <div class="security-tooltip" role="tooltip">
+                    <summary
+                      class="skill-action-btn security-btn"
+                      data-risk={securityVisualRisk}
+                      aria-label={copy.securityScanLabel}
+                      onpointerenter={previewSecurityReport}
+                      onclick={pinSecurityReport}
+                    >
+                      <svg aria-hidden="true" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z" />
+                      </svg>
+                    </summary>
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex (WebKit needs a Tab stop to scroll a long report by keyboard.) -->
+                    <div
+                      class="security-tooltip"
+                      role="region"
+                      aria-label={copy.securityScanLabel}
+                      tabindex={shouldShowSecurityReasons ? 0 : undefined}
+                    >
                       <div class="security-tooltip-title">{copy.securityScanLabel}</div>
                       <div class="security-tooltip-row">
                         <span class="security-tooltip-label">{copy.securityAiScanLabel}</span>
@@ -1186,7 +1236,7 @@
                         </div>
                       {/if}
                     </div>
-                  </button>
+                  </details>
                 {/if}
 
                 <div
@@ -1712,6 +1762,8 @@
   }
 
   .skill-title-inline {
+    min-inline-size: min(7rem, 100%);
+    overflow-wrap: anywhere;
     font-size: clamp(1.5rem, 3.5vw, 1.875rem);
     font-weight: 800;
     color: var(--fg);
@@ -1720,12 +1772,15 @@
   }
 
   .avatar-title-row {
+    position: relative;
     gap: 0.75rem;
   }
 
   .skill-header-actions {
     display: flex;
+    align-self: stretch;
     align-items: center;
+    margin-inline-start: auto;
     gap: 0.5rem;
     flex-shrink: 0;
   }
@@ -1780,51 +1835,66 @@
     border-color: var(--primary);
   }
 
+  /* Keep a continuous hover target between the shield and the report. */
+  .security-report {
+    align-self: stretch;
+    align-content: center;
+  }
+
+  .security-btn::-webkit-details-marker {
+    display: none;
+  }
+
   .security-btn {
-    position: relative;
+    list-style: none;
     color: var(--security-accent, var(--fg-muted));
     border-color: var(--security-accent, var(--border));
   }
 
   .security-btn[data-risk='mid'] {
-    --security-accent: var(--warning);
+    --security-accent: var(--primary-text);
   }
 
   .security-btn[data-risk='high'],
   .security-btn[data-risk='fatal'] {
-    --security-accent: var(--destructive);
+    --security-accent: var(--destructive-text);
   }
 
-  .security-btn:hover {
-    color: var(--security-accent, var(--primary));
-    border-color: var(--security-accent, var(--primary));
+  .security-btn:hover,
+  .security-report[open] .security-btn {
+    color: var(--security-accent, var(--primary-text));
+    border-color: currentColor;
     background: var(--primary-subtle);
   }
 
+  .security-report:not([open]) .security-tooltip {
+    display: none;
+  }
+
+  .security-tooltip:focus-visible {
+    outline: 2px solid var(--fg);
+    outline-offset: 2px;
+  }
+
   .security-tooltip {
+    /* The whole header row bounds the report, including when more actions
+       appear for signed-in visitors or the name wraps onto multiple lines. */
     position: absolute;
-    right: 0;
-    top: calc(100% + 0.65rem);
-    width: min(22rem, calc(100vw - 1.5rem));
-    min-width: min(19rem, calc(100vw - 1.5rem));
+    inset-inline-end: 0;
+    inset-block-start: 100%;
+    inline-size: min(22rem, 100%);
+    max-block-size: min(27rem, 60vh);
+    max-block-size: min(27rem, 60dvh);
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
     padding: 0.75rem 0.875rem;
     background: var(--background);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-md);
     color: var(--fg);
-    opacity: 0;
-    pointer-events: none;
-    transform: translateY(-6px);
-    transition: opacity 0.18s ease, transform 0.18s ease;
     z-index: 70;
-  }
-
-  .security-btn:hover .security-tooltip,
-  .security-btn:focus-visible .security-tooltip {
-    opacity: 1;
-    transform: translateY(0);
-    pointer-events: auto;
   }
 
   .security-tooltip-title {
@@ -1867,7 +1937,7 @@
     font-weight: 800;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: var(--fg-subtle);
+    color: var(--fg-muted);
   }
 
   .security-tooltip-summary,
@@ -1889,20 +1959,16 @@
   }
 
   .security-risk-pill[data-risk='mid'] {
-    color: var(--warning);
+    color: var(--primary-text);
   }
 
   .security-risk-pill[data-risk='high'],
   .security-risk-pill[data-risk='fatal'] {
-    color: var(--destructive);
+    color: var(--destructive-text);
   }
 
   .security-risk-pill[data-risk='low'] {
-    color: var(--success);
-  }
-
-  .security-risk-pill[data-risk='unknown'] {
-    color: var(--fg-subtle);
+    color: var(--success-text);
   }
 
   .security-finding-list,
@@ -1947,7 +2013,7 @@
     margin-bottom: 0.3rem;
     font-size: 0.67rem;
     line-height: 1.4;
-    color: var(--fg-subtle);
+    color: var(--fg-muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
     word-break: break-all;
   }
