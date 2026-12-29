@@ -17,6 +17,7 @@
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import {
     Search01Icon,
+    Fire03Icon,
     GitBranchIcon,
     CodeIcon,
     RefreshIcon,
@@ -311,18 +312,49 @@
       {/if}
     </div>
   {:else}
-    <EmptyState
-      title={messages.searchPage.startTitle}
-      description={messages.searchPage.startDescription}
-    >
-      {#snippet icon()}
-        <HugeiconsIcon icon={Search01Icon} size={40} strokeWidth={1.5} />
-      {/snippet}
-    </EmptyState>
+    <div class="flex flex-wrap gap-3 sm:hidden">
+      <a class="browse-link" href={i18n.href('/trending')}>
+        <HugeiconsIcon icon={Fire03Icon} size={18} strokeWidth={1.75} />
+        {messages.nav.trending}
+      </a>
+      <a class="browse-link" href={i18n.href('/categories')}>
+        <HugeiconsIcon icon={Folder01Icon} size={18} strokeWidth={1.75} />
+        {messages.nav.categories}
+      </a>
+    </div>
+    <div class="hidden sm:block">
+      <EmptyState
+        title={messages.searchPage.startTitle}
+        description={messages.searchPage.startDescription}
+      >
+        {#snippet icon()}
+          <HugeiconsIcon icon={Search01Icon} size={40} strokeWidth={1.5} />
+        {/snippet}
+      </EmptyState>
+    </div>
   {/if}
 </div>
 
 <style>
+  .browse-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 44px;
+    padding: 0.5rem 0.875rem;
+    color: var(--foreground);
+    font-size: 0.875rem;
+    font-weight: 600;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  .browse-link:hover {
+    border-color: var(--primary);
+    color: var(--primary-text);
+  }
+
   .search-results-shell {
     position: relative;
     transition: opacity 0.18s ease;

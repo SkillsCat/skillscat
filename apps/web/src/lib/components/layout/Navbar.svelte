@@ -17,6 +17,7 @@
   import { HugeiconsIcon } from '$lib/components/ui/hugeicons';
   import {
     Menu01Icon,
+    Search01Icon,
     Cancel01Icon,
     Add01Icon,
     CodeIcon,
@@ -40,6 +41,7 @@
   let { currentUser = null, unreadCount = 0, authPending = false }: Props = $props();
 
   let mobileMenuOpen = $state(false);
+  let mobileMenuButton: HTMLButtonElement;
   let searchQuery = $state('');
   let categoriesMenuValue = $state('');
   let showSubmitDialog = $state(false);
@@ -109,6 +111,14 @@
     mobileMenuOpen = !mobileMenuOpen;
   }
 
+  function handleMenuEscape(event: KeyboardEvent) {
+    if (!mobileMenuOpen || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+    // Search suggestions consume their own Escape before the menu does.
+    if (!mobileMenuButton.getClientRects().length) return;
+    mobileMenuOpen = false;
+    mobileMenuButton.focus({ preventScroll: true });
+  }
+
   function matchesPath(basePath: string) {
     const pathname = stripSeoLocale($page.url.pathname);
     return pathname === basePath || pathname.startsWith(`${basePath}/`);
@@ -118,6 +128,8 @@
     return matchesPath('/categories') || matchesPath('/category');
   }
 </script>
+
+<svelte:window onkeydown={handleMenuEscape} />
 
 <nav class="navbar">
   <div class="navbar-container">
@@ -180,11 +192,19 @@
           <UserMenu {currentUser} {unreadCount} authPending={authPending} />
         </div>
 
-        <!-- Mobile Menu Button -->
+        {#if !matchesPath('/search')}
+          <a class="mobile-search-link" href={i18n.href('/search')} aria-label={messages.nav.searchSkills}>
+            <HugeiconsIcon icon={Search01Icon} size={21} strokeWidth={1.75} />
+          </a>
+        {/if}
         <button
+          type="button"
+          bind:this={mobileMenuButton}
           class="mobile-menu-btn"
           onclick={toggleMobileMenu}
           aria-label={messages.nav.toggleMenu}
+          aria-expanded={mobileMenuOpen}
+          aria-controls={mobileMenuOpen ? 'mobile-menu' : undefined}
         >
           {#if mobileMenuOpen}
             <HugeiconsIcon icon={Cancel01Icon} size={20} strokeWidth={1.5} />
@@ -197,7 +217,7 @@
 
     <!-- Mobile Menu -->
     {#if mobileMenuOpen}
-      <div class="mobile-menu" transition:slide={{ duration: 200 }}>
+      <div id="mobile-menu" class="mobile-menu" transition:slide={{ duration: 200 }}>
         <!-- Search -->
         <div class="mobile-search">
           <DeferredSearchBox
@@ -589,27 +609,33 @@
     --btn-shadow-color: oklch(40% 0.20 55);
   }
 
+  .mobile-search-link,
   .mobile-menu-btn {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0.75rem;
     min-width: 44px;
     min-height: 44px;
-    border: 2px solid var(--border);
-    background: var(--card);
     color: var(--foreground);
     border-radius: var(--radius-lg);
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: color 0.15s ease, border-color 0.15s ease;
   }
 
+  .mobile-menu-btn {
+    padding: 0.75rem;
+    border: 2px solid var(--border);
+    background: var(--card);
+  }
+
+  .mobile-search-link:hover,
   .mobile-menu-btn:hover {
     border-color: var(--primary);
     color: var(--primary);
   }
 
   @media (min-width: 768px) {
+    .mobile-search-link,
     .mobile-menu-btn {
       display: none;
     }
