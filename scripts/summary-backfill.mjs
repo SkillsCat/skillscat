@@ -1,19 +1,32 @@
 #!/usr/bin/env node
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { sanitizeSummary } from '../apps/web/src/lib/seo/summary.ts';
+import { LEGACY_MARKDOWN_HASH_SQL } from '../apps/web/src/lib/server/skill/markdown-hash.ts';
+import {
+  getOpenRouterProviderRouting,
+  isOpenRouterFreeModel,
+  normalizeOpenRouterModelId,
+  OPENROUTER_FREE_ROUTER_MODEL as DEFAULT_MODEL,
+  OpenRouterApiError,
+  readOpenRouterChat,
+  shortOutputOptions,
+} from '../apps/web/workers/shared/ai/openrouter.ts';
+import { TIER_CONFIG } from '../apps/web/workers/shared/types/trending.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, '..');
 const WEB_DIR = resolve(ROOT_DIR, 'apps/web');
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const DEFAULT_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 const SUMMARY_SKILL_MD_EXCERPT_CHARS = 2000;
 const SUMMARY_MAX_OUTPUT_TOKENS = 220;
-const SUMMARY_MAX_STORED_CHARS = 600;
-const SUMMARY_MIN_OUTPUT_CHARS = 24;
+const SOURCE_REVISION = 'COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT))';
+const ELIGIBLE = `visibility = 'public' AND github_hidden_visibility IS NULL
+  AND (summary IS NULL OR summary = '') AND readme IS NOT NULL AND readme != ''`;
 
 const DEFAULTS = {
   dbName: 'skillscat-db',
@@ -33,9 +46,8 @@ function printHelp() {
   console.log(`
 Backfill AI-generated functional summaries for existing skills.
 
-Reads skills whose summary is empty but whose SKILL.md text is already stored
-in D1 (readme column), calls OpenRouter once per skill, and writes the summary
-back to skills.summary. Private skills are skipped.
+Reads public, visible skills whose summary is empty and whose SKILL.md text
+is stored in D1. Calls OpenRouter and writes the result to skills.summary.
 
 Cache note: skill detail HTML/API caches use short TTLs (5 min / 300 s), so
 backfilled summaries appear without an explicit purge. Skills classified after
@@ -53,11 +65,13 @@ Options:
   --env <name>            Wrangler environment name (example: production)
   --local                 Run against local D1 (default)
   --remote                Run against remote D1
-  --dry-run               Show what would be generated without writing changes
+  --dry-run               Skip writes. Still calls OpenRouter and may incur charges.
   --scan-batch <n>        Skills fetched per scan query (default: 100)
   --apply-batch <n>       Summaries written per SQL batch (default: 50)
   --limit <n>             Stop after scanning n skills
-  --model <id>            OpenRouter model (default: ${DEFAULT_MODEL})
+  --model <id>            OpenRouter model (default: ${DEFAULT_MODEL}). Paid models incur charges.
+                          Paid models only process non-archived skills in the hot tier
+                          or with at least ${TIER_CONFIG.hot.minStars} stars.
   --request-delay <ms>    Delay between AI calls (default: 250)
   --verbose               Print per-skill details
   -h, --help              Show this help
@@ -138,7 +152,8 @@ function parseArgs(argv) {
         index += 1;
         break;
       case '--model':
-        options.model = takeArgValue(argv, index, arg);
+        options.model = normalizeOpenRouterModelId(takeArgValue(argv, index, arg));
+        if (!options.model) throw new Error('--model requires a model ID');
         index += 1;
         break;
       case '--request-delay':
@@ -186,24 +201,20 @@ function runD1(sql, options, asJson = false) {
     args.push('--env', options.envName);
   }
 
-  if (asJson) {
-    args.push('--json');
+  if (asJson) args.push('--json');
+  try {
     const output = execFileSync('npx', args, {
       cwd: ROOT_DIR,
       env: process.env,
       encoding: 'utf-8',
+      maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return parseWranglerJson(output);
+    return asJson ? parseWranglerJson(output) : [];
+  } catch (error) {
+    // Wrangler failures can echo the SQL command, including generated prose.
+    throw new Error(`D1 ${asJson ? 'read' : 'write'} failed (exit ${error.status ?? 'unknown'})`);
   }
-
-  execFileSync('npx', args, {
-    cwd: ROOT_DIR,
-    env: process.env,
-    stdio: 'inherit',
-  });
-
-  return [];
 }
 
 function escSql(value) {
@@ -214,7 +225,7 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-// Keep in sync with buildSkillSummaryPrompt in apps/web/workers/classification.ts.
+// The standalone script writes the legacy English-only summary.
 function buildSummaryPrompt(readmeExcerpt, description) {
   const trimmedDescription = String(description || '').trim();
 
@@ -239,56 +250,17 @@ Rules:
 Respond with ONLY the summary text.`;
 }
 
-// Keep in sync with sanitizeSkillSummary in apps/web/workers/classification.ts.
-function sanitizeSummary(raw) {
-  if (!raw) {
-    return null;
-  }
-
-  let text = String(raw).replace(/\s+/g, ' ').trim();
-  text = text.replace(/^["'`]+/, '').replace(/["'`]+$/, '').trim();
-
-  if (text.length < SUMMARY_MIN_OUTPUT_CHARS) {
-    return null;
-  }
-
-  if (text.length > SUMMARY_MAX_STORED_CHARS) {
-    const cut = text.slice(0, SUMMARY_MAX_STORED_CHARS);
-    const lastSentenceEnd = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
-    text = lastSentenceEnd > SUMMARY_MIN_OUTPUT_CHARS ? cut.slice(0, lastSentenceEnd + 1) : cut;
-  }
-
-  return text;
+function eligibleSkill(model) {
+  if (isOpenRouterFreeModel(model)) return ELIGIBLE;
+  return `${ELIGIBLE} AND tier <> 'archived' AND (tier = 'hot' OR stars >= ${TIER_CONFIG.hot.minStars})`;
 }
 
-/**
- * OpenRouter provider routing for DeepSeek V4 / V4.1 Flash: pin to GMICloud
- * (discounted serving) while allowing fallbacks. Mirrors the workers'
- * getOpenRouterProviderRouting().
- */
-function getProviderRouting(model) {
-  const normalized = String(model || '').trim().toLowerCase();
-  if (
-    normalized === 'deepseek/deepseek-v4-flash' ||
-    normalized === 'deepseek/deepseek-v4-flash-0731' ||
-    normalized === 'deepseek/deepseek-v4.1-flash' ||
-    normalized === 'deepseek/deepseek-v4.1-flash-1017' ||
-    normalized === 'deepseek/deepseek-v4.1-flash-1214'
-  ) {
-    return { provider: { order: ['GMICloud'], allow_fallbacks: true } };
-  }
-  return {};
+function currentSkill(skill, model) {
+  return `id = ${escSql(skill.id)} AND ${eligibleSkill(model)}
+    AND ${SOURCE_REVISION} = ${escSql(skill.revision)}`;
 }
 
-async function callOpenRouter(prompt, options, apiKey) {
-  const body = JSON.stringify({
-    model: options.model,
-    messages: [{ role: 'user', content: prompt }],
-    ...getProviderRouting(options.model),
-    temperature: 0.3,
-    max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
-  });
-
+async function callOpenRouter(skill, options, apiKey) {
   const headers = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${apiKey}`,
@@ -297,53 +269,59 @@ async function callOpenRouter(prompt, options, apiKey) {
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const response = await fetch(OPENROUTER_API_URL, { method: 'POST', headers, body });
+    // A scan or retry may be stale. Read the prompt source only at dispatch.
+    const verifyHash = /^[0-9a-f]{64}$/i.test(skill.revision);
+    const [source] = runD1(`
+      SELECT substr(description, 1, 300) AS description,
+        ${verifyHash ? 'readme' : `substr(readme, 1, ${SUMMARY_SKILL_MD_EXCERPT_CHARS})`} AS readme,
+        ${LEGACY_MARKDOWN_HASH_SQL} AS markdown_hash
+      FROM skills WHERE ${currentSkill(skill, options.model)} LIMIT 1
+    `, options, true);
+    if (!source) return null;
+    const expected = source.markdown_hash ?? skill.revision;
+    if (verifyHash && createHash('sha256').update(source.readme).digest('hex') !== expected.toLowerCase()) return null;
 
-    if (response.ok) {
-      const data = await response.json();
-      return data?.choices?.[0]?.message?.content || null;
-    }
-
-    if (response.status === 429 && attempt === 0) {
-      const retryAfterSeconds = Number.parseInt(response.headers.get('retry-after') || '', 10);
-      const waitMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
-        ? retryAfterSeconds * 1000
-        : 60_000;
+    const body = JSON.stringify({
+      model: options.model,
+      messages: [{ role: 'user', content: buildSummaryPrompt(source.readme, source.description) }],
+      ...getOpenRouterProviderRouting(options.model),
+      ...shortOutputOptions(options.model),
+      temperature: 0.3,
+      max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
+    });
+    const response = await fetch(OPENROUTER_API_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(15_000) });
+    try {
+      const { content } = await readOpenRouterChat(response, options.model);
+      return sanitizeSummary(content);
+    } catch (error) {
+      if (!(error instanceof OpenRouterApiError) || error.status !== 429 || attempt > 0) throw error;
+      const waitMs = error.retryAfterMs || 60_000;
       console.warn(`[summary-backfill] rate limited, waiting ${Math.round(waitMs / 1000)}s before one retry`);
       await sleep(waitMs);
-      continue;
     }
-
-    const errorText = await response.text();
-    throw new Error(`OpenRouter API error: ${response.status} - ${errorText.slice(0, 300)}`);
   }
 
   return null;
 }
 
-function buildBatchSkillSql(lastRowId, scanLimit) {
+function buildBatchSkillSql(lastRowId, scanLimit, model) {
   return `
     SELECT
       rowid AS rowid,
       id,
-      slug,
-      description,
-      substr(readme, 1, ${SUMMARY_SKILL_MD_EXCERPT_CHARS}) AS readme_excerpt
+      ${SOURCE_REVISION} AS revision
     FROM skills
-    WHERE (summary IS NULL OR summary = '')
-      AND readme IS NOT NULL
-      AND readme != ''
-      AND visibility != 'private'
+    WHERE ${eligibleSkill(model)}
       AND rowid > ${lastRowId}
     ORDER BY rowid
     LIMIT ${scanLimit};
   `;
 }
 
-function buildApplySql(entries) {
+function buildApplySql(entries, model) {
   return entries
     .map((entry) => (
-      `UPDATE skills SET summary = ${escSql(entry.summary)} WHERE id = ${escSql(entry.id)} AND (summary IS NULL OR summary = '');`
+      `UPDATE skills SET summary = ${escSql(entry.summary)} WHERE ${currentSkill(entry, model)};`
     ))
     .join('\n');
 }
@@ -353,11 +331,11 @@ function flushPending(pending, options) {
     return;
   }
 
-  runD1(buildApplySql(pending), options, false);
+  runD1(buildApplySql(pending, options.model), options, false);
 }
 
-async function main() {
-  const options = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)) {
+  const options = parseArgs(argv);
   if (options.help) {
     printHelp();
     return;
@@ -377,7 +355,6 @@ async function main() {
   let generated = 0;
   let failed = 0;
   const pending = [];
-  const samples = [];
 
   while (true) {
     if (options.limit > 0 && scanned >= options.limit) {
@@ -388,7 +365,7 @@ async function main() {
       ? Math.min(options.scanBatchSize, options.limit - scanned)
       : options.scanBatchSize;
 
-    const skills = runD1(buildBatchSkillSql(lastRowId, scanLimit), options, true);
+    const skills = runD1(buildBatchSkillSql(lastRowId, scanLimit, options.model), options, true);
     if (!skills || skills.length === 0) {
       break;
     }
@@ -398,34 +375,25 @@ async function main() {
       lastRowId = Math.max(lastRowId, Number(skill.rowid) || 0);
 
       try {
-        const raw = await callOpenRouter(
-          buildSummaryPrompt(skill.readme_excerpt, skill.description),
-          options,
-          apiKey
-        );
-        const summary = sanitizeSummary(raw);
+        const summary = await callOpenRouter(skill, options, apiKey);
 
         if (!summary) {
           failed += 1;
           if (options.verbose) {
-            console.warn(`[summary-backfill] unusable model output for ${skill.slug}, skipped`);
+            console.warn(`[summary-backfill] row ${skill.rowid} changed or returned no usable summary`);
           }
-          continue;
-        }
-
-        generated += 1;
-        pending.push({ id: skill.id, summary });
-
-        if (samples.length < 15) {
-          samples.push({ slug: skill.slug, summary });
-        }
-
-        if (options.verbose) {
-          console.log(`[summary-backfill] ${skill.slug}: ${summary}`);
+        } else {
+          generated += 1;
+          if (!options.dryRun) pending.push({ id: skill.id, revision: skill.revision, summary });
+          if (options.verbose) console.log(`[summary-backfill] generated summary for row ${skill.rowid}`);
         }
       } catch (error) {
         failed += 1;
-        console.warn(`[summary-backfill] failed for ${skill.slug}: ${error.message}`);
+        console.warn(`[summary-backfill] failed for row ${skill.rowid}: ${error.message}`);
+        if (error instanceof OpenRouterApiError && error.status === 429) {
+          flushPending(pending, options);
+          throw new Error('Model is still rate limited. Resume backfill after the cooldown.');
+        }
       }
 
       if (pending.length >= options.applyBatchSize) {
@@ -445,17 +413,12 @@ async function main() {
   console.log(`[summary-backfill] generated=${generated}`);
   console.log(`[summary-backfill] failed=${failed}`);
 
-  if (samples.length > 0) {
-    console.log('[summary-backfill] samples:');
-    for (const sample of samples) {
-      console.log(`  - ${sample.slug}: ${sample.summary}`);
-    }
-  }
-
   console.log(options.dryRun ? 'Dry run complete.' : 'Summary backfill complete.');
 }
 
-main().catch((error) => {
-  console.error('[summary-backfill] failed:', error);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error('[summary-backfill] failed:', error);
+    process.exitCode = 1;
+  });
+}
