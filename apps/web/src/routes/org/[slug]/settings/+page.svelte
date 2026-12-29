@@ -152,10 +152,11 @@
 <div class="profile-page">
   <div class="page-header">
     <h1>{copy.orgProfile.title}</h1>
+    <span class="profile-visibility">{org.visibility === 'private' ? ui.visibility.private : ui.visibility.public}</span>
     <p class="description">{copy.orgProfile.description}</p>
   </div>
 
-  <SettingsSection title={copy.orgProfile.sectionTitle} description={org.visibility === 'private' ? copy.organizations.profileHint : copy.orgProfile.sectionDescription}>
+  <SettingsSection mobileLayout="content" title={copy.orgProfile.sectionTitle} description={org.visibility === 'private' ? copy.organizations.profileHint : copy.orgProfile.sectionDescription}>
     <div class="profile-card">
       <Avatar
         src={org.avatarUrl}
@@ -170,7 +171,7 @@
           <p class="profile-description">{org.description}</p>
         {/if}
         {#if org.visibility === 'private'}
-          <p class="profile-description">{copy.organizations.privateOrganization}</p>
+          <p class="profile-description private-label">{copy.organizations.privateOrganization}</p>
         {:else if org.verified}
           <span class="verified-badge">
             <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
@@ -333,7 +334,7 @@
 {#if showDeleteConfirm}
   <Modal titleId="delete-dialog-title" onClose={() => showDeleteConfirm = false} busy={deleting}>
     <div class="dialog">
-      <h2 id="delete-dialog-title">{copy.orgProfile.deleteDialogTitle}</h2>
+      <h2 id="delete-dialog-title" tabindex="-1">{copy.orgProfile.deleteDialogTitle}</h2>
       <p class="confirm-target">{org.displayName || org.name}</p>
       <p class="dialog-warning">
         {copy.orgProfile.deleteDialogWarning}
@@ -433,7 +434,7 @@
     margin-bottom: 0.5rem;
   }
 
-  .verified-badge {
+  .profile-visibility, .verified-badge {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
@@ -444,6 +445,8 @@
     padding: 0.25rem 0.5rem;
     border-radius: var(--radius-full);
   }
+
+  .profile-visibility { display: none; }
 
   /* GitHub Card */
   .github-card {
@@ -496,7 +499,7 @@
 
   .connection-status.connected {
     background: rgba(34, 197, 94, 0.1);
-    color: #22c55e;
+    color: var(--success-text);
     border: 2px solid #22c55e;
     box-shadow: 2px 2px 0 0 oklch(55% 0.18 145);
   }
@@ -706,9 +709,31 @@
       font-size: 1.375rem;
     }
 
+    .page-header {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .profile-visibility { display: inline-flex; }
+
+    /* The organization link above the tabs already shows the identity. */
+    .page-header .description, .profile-name, .profile-slug, .private-label,
+    .profile-card :global(.avatar-container) { display: none; }
+
     .profile-card {
-      flex-direction: column;
-      text-align: center;
+      display: block;
+      padding: 0;
+      background: transparent;
+    }
+
+    .profile-actions {
+      margin-top: 0.75rem;
+      flex-flow: row wrap;
+      align-items: center;
+      justify-content: flex-end;
     }
 
     .github-card {

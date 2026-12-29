@@ -4,6 +4,8 @@ import type { DeepLocalized } from './catalog';
 const en = {
   visibility: 'Organization visibility',
   privateOrganization: 'Private organization',
+  privateRoster: 'Members only',
+  publicRoster: 'Public roster',
   profileHint: 'Only members can view this profile and the member list.',
   viewOrganization: 'View organization',
   privateHint: "Only members can see the profile and member list. Skills stay private and can be shared individually.",
@@ -30,6 +32,8 @@ type OrgVisibilityCopy = DeepLocalized<typeof en>;
 const zhCN = {
   visibility: '组织可见性',
   privateOrganization: '私有组织',
+  privateRoster: '仅成员可见',
+  publicRoster: '名单公开',
   profileHint: '仅成员可以查看此组织的资料和成员名单。',
   viewOrganization: '查看组织',
   privateHint: "仅成员可以查看资料和成员名单。组织技能保持私有，可单独授权给他人。",
@@ -54,6 +58,8 @@ const zhCN = {
 const ja = {
   visibility: '組織の公開範囲',
   privateOrganization: '非公開組織',
+  privateRoster: 'メンバー限定',
+  publicRoster: '名簿は公開',
   profileHint: 'このプロフィールとメンバー一覧はメンバーだけが閲覧できます。',
   viewOrganization: '組織を見る',
   privateHint: "プロフィールとメンバー一覧はメンバーのみが閲覧できます。スキルは非公開のまま個別に共有できます。",
@@ -78,6 +84,8 @@ const ja = {
 const ko = {
   visibility: '조직 공개 범위',
   privateOrganization: '비공개 조직',
+  privateRoster: '멤버만 보기',
+  publicRoster: '공개 명단',
   profileHint: '구성원만 이 프로필과 구성원 목록을 볼 수 있습니다.',
   viewOrganization: '조직 보기',
   privateHint: "멤버만 프로필과 멤버 목록을 볼 수 있습니다. 스킬은 비공개 상태로 개별 공유할 수 있습니다.",
@@ -102,6 +110,8 @@ const ko = {
 const ca = {
   visibility: 'Visibilitat de l’organització',
   privateOrganization: 'Organització privada',
+  privateRoster: 'Només membres',
+  publicRoster: 'Llista pública',
   profileHint: 'Només els membres poden veure aquest perfil i la llista de membres.',
   viewOrganization: 'Mostra l’organització',
   privateHint: "Només els membres poden veure el perfil i la llista de membres. Els skills són privats i es poden compartir individualment.",

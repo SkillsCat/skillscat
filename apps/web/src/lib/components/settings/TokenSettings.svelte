@@ -335,6 +335,12 @@
 
   .controls { justify-content: space-between; }
   .controls :global(button) { color: var(--destructive-text); }
+  @media (max-width: 640px) {
+    header { margin-bottom: 1rem; }
+    h1 { font-size: 1.375rem; font-weight: 700; }
+    header > p { display: none; }
+  }
+
   @media (max-width: 480px) {
     form > :global(button) { justify-self: stretch; }
     .controls :global(button) { min-height: 2.75rem; }

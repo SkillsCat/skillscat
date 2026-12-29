@@ -418,14 +418,13 @@
       secondaryActionClick={() => history.back()}
     />
   {:else if org}
-    {#if org.userRole}
-      <a class="org-back" href={i18n.href('/user/organizations')}>
-        <svg width="16" height="16" fill="none" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6" /></svg>
-        {privacy.myOrganizations}
-      </a>
-    {/if}
-    <!-- Page Header -->
     <header class="org-header">
+      {#if org.userRole}
+        <a class="org-back" href={i18n.href('/user/organizations')}>
+          <svg width="16" height="16" fill="none" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6" /></svg>
+          {privacy.myOrganizations}
+        </a>
+      {/if}
       <div class="header-left">
         <Avatar
           src={org.avatarUrl}
@@ -440,7 +439,10 @@
           <div class="header-title-row">
             <h1 tabindex="-1">{org.displayName || org.name}</h1>
             {#if org.visibility === 'private'}
-              <span class="privacy-label">{privacy.privateOrganization}</span>
+              <span class="privacy-label">
+                <span class="full-label">{privacy.privateOrganization}</span>
+                <span class="short-label">{ui.visibility.private}</span>
+              </span>
             {:else if org.verified}
               <span class="verified-badge" title={copy.org.verifiedTitle}>
                 <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
@@ -618,7 +620,8 @@
         <!-- Members Tab -->
         {#if isOwner || isMember}
           <div class="membership-actions">
-            <p>{org.visibility === 'private' ? privacy.profileHint : privacy.publicChoice}</p>
+            <p class="full-label">{org.visibility === 'private' ? privacy.profileHint : privacy.publicChoice}</p>
+            <p class="short-label">{org.visibility === 'private' ? privacy.privateRoster : privacy.publicRoster}</p>
             {#if isOwner}
               <Button variant="cute-secondary" href={i18n.href(`${profilePath}/settings/members`)}>
                 {privacy.manageMembers}
@@ -705,15 +708,23 @@
     gap: 0.75rem;
   }
 
+  .short-label { display: none; }
+
   .org-back {
+    grid-column: 1 / -1;
     gap: 0.25rem;
     width: fit-content;
     min-height: 2.75rem;
-    margin: -0.75rem 0 0.5rem;
+    margin-top: -0.75rem;
+    max-width: 100%;
+    flex-wrap: nowrap;
+    overflow-wrap: anywhere;
     font-size: 0.875rem;
     color: var(--primary-text);
     font-weight: 600;
   }
+
+  .org-back svg { flex-shrink: 0; }
 
   .membership-actions {
     justify-content: space-between;
@@ -729,10 +740,10 @@
 
   /* Header */
   .org-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 1.5rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(45%);
+    align-items: start;
+    gap: 0.5rem 1.5rem;
     margin-bottom: 2rem;
     padding-bottom: 2rem;
     border-bottom: 1px solid var(--border);
@@ -802,8 +813,8 @@
   }
 
   .header-actions {
-    max-width: 45%;
-    flex-shrink: 0;
+    min-width: 0;
+    justify-self: end;
   }
 
   /* Tab Content */
@@ -990,15 +1001,28 @@
     }
 
     .org-header {
-      flex-direction: column;
-      gap: 1rem;
-      margin-bottom: 1.25rem;
-      padding-bottom: 1.25rem;
+      gap: 0.875rem 0.5rem;
+      align-items: center;
+      margin-bottom: 1rem;
+      padding-bottom: 0;
+      border: 0;
+    }
+
+    .org-back {
+      grid-column: 1;
+      margin-top: 0;
+    }
+
+    .header-actions {
+      grid-area: 1 / 2;
+    }
+
+    .header-actions :global(.btn) {
+      padding-inline: 0.75rem;
     }
 
     .header-left {
-      flex-direction: row;
-      align-items: center;
+      grid-column: 1 / -1;
       gap: 0.75rem;
     }
 
@@ -1017,8 +1041,12 @@
     }
 
     .tabs-row :global(.tab svg) { flex-shrink: 0; }
-    .starter-actions { width: 100%; }
-    .starter-actions :global(a) { flex: 1 1 12rem; }
+    .starter-actions :global(a) { flex: 1 1 auto; }
+    .starter-actions { width: 100%; margin-top: 0.75rem; gap: 0.625rem; }
+    .starter-actions :global(.btn) { padding-inline: 0.75rem; }
+    .tabs-row, .membership-actions { margin-bottom: 0.875rem; }
+    .membership-actions { gap: 0.5rem; }
+    .membership-actions :global(.btn) { padding-inline: 0.75rem; }
 
     .header-info {
       text-align: left;
@@ -1039,23 +1067,14 @@
 
     .org-description {
       font-size: 0.875rem;
-      margin-bottom: 0.5rem;
+      margin-bottom: 0;
     }
 
-    .org-stats {
-      font-size: 0.8125rem;
+    .org-stats, .full-label, .empty-state > p {
+      display: none;
     }
 
-    .header-actions {
-      max-width: none;
-      align-self: stretch;
-    }
-
-    .header-actions :global(a),
-    .header-actions :global(button) {
-      width: 100%;
-      justify-content: center;
-    }
+    .short-label { display: inline; }
 
     .skills-grid {
       grid-template-columns: 1fr;
@@ -1076,7 +1095,7 @@
     }
 
     .empty-state {
-      padding: 2.5rem 1.5rem;
+      padding: 1.5rem 0.875rem;
     }
 
     .loading-state {

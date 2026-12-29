@@ -5,6 +5,8 @@
     title: string;
     description?: string;
     danger?: boolean;
+    // Lists can drop the outer card when their children are already cards.
+    mobileLayout?: 'card' | 'group' | 'content';
     children: Snippet;
     actions?: Snippet;
   }
@@ -13,12 +15,13 @@
     title,
     description,
     danger = false,
+    mobileLayout = 'card',
     children,
     actions,
   }: Props = $props();
 </script>
 
-<section class="section" class:danger>
+<section class="section" class:danger class:flat={mobileLayout !== 'card'} class:content-only={mobileLayout === 'content'}>
   <div class="section-header">
     <div class="section-title-group">
       <h2>{title}</h2>
@@ -93,5 +96,28 @@
       flex-direction: column;
       align-items: stretch;
     }
+
+    .flat {
+      padding: 0;
+      background: transparent;
+      border: 0;
+      margin-bottom: 1rem;
+    }
+
+    .flat .section-header { margin-bottom: 0.625rem; }
+    .flat .section-description { display: none; }
+    .flat h2 { font-size: 1rem; margin-bottom: 0; }
+
+    /* Keep the heading in the document outline even when a tab already names it. */
+    .content-only .section-title-group {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .content-only .section-header:not(:has(.section-actions)) { margin: 0; }
   }
 </style>

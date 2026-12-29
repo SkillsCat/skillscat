@@ -308,7 +308,7 @@
   <div class="page-header">
     <div>
       <h1 bind:this={inviteHeading} tabindex="-1">{copy.orgMembers.title}</h1>
-      <p class="description">{copy.orgMembers.description}</p>
+      <p class="description intro">{copy.orgMembers.description}</p>
       {#if pending.items.length > 3}
         <a class="skip-pending" href="#org-roster">{copy.orgMembers.showRoster} ({members.length})</a>
       {/if}
@@ -328,7 +328,8 @@
             d="M12 4.5v15m7.5-7.5h-15"
           />
         </svg>
-        {copy.orgMembers.inviteAction}
+        <span class="full-action">{copy.orgMembers.inviteAction}</span>
+        <span class="short-action">{copy.orgMembers.inviteShort}</span>
       </Button>
     {/if}
   </div>
@@ -371,6 +372,7 @@
   <SettingsSection
     title={copy.orgMembers.sectionTitle}
     description={copy.orgMembers.sectionDescription}
+    mobileLayout={pending.items.length || pending.page > 1 ? 'group' : 'content'}
   >
     {#if members.length === 0}
       <div class="empty-state">
@@ -524,6 +526,8 @@
 />
 
 <style>
+  .short-action { display: none; }
+
   .members-page {
     container-type: inline-size;
     max-width: 800px;
@@ -711,11 +715,15 @@
     }
 
     .page-header {
-      flex-direction: column;
-      align-items: stretch;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
     }
 
-    .page-header { margin-bottom: 1.25rem; }
+    .page-header > div { min-width: 0; overflow-wrap: anywhere; }
+    .intro, .full-action { display: none; }
+    .short-action { display: inline; }
 
     .member-card {
       grid-template-columns: auto minmax(0, 1fr);

@@ -186,7 +186,8 @@
       <p class="description">{copy.organizations.description}</p>
     </div>
     <Button variant="cute" aria-haspopup="dialog" onclick={dialogTrigger(openCreateDialog)} disabled={!ready}>
-      {copy.organizations.createOrganization}
+      <span class="full-label">{copy.organizations.createOrganization}</span>
+      <span class="short-label">{messages.common.create}</span>
     </Button>
   </div>
 
@@ -254,7 +255,8 @@
             <div class="org-badges">
               <span class="org-role">{getRoleLabel(org.role)}</span>
               <span class="org-role" class:private-org={org.visibility === 'private'}>
-                {org.visibility === 'private' ? copy.organizations.privateOrganization : copy.organizations.publicOrganization}
+                <span class="full-label">{org.visibility === 'private' ? copy.organizations.privateOrganization : copy.organizations.publicOrganization}</span>
+                <span class="short-label">{org.visibility === 'private' ? ui.visibility.private : ui.visibility.public}</span>
               </span>
             </div>
           </div>
@@ -340,6 +342,8 @@
 {/if}
 
 <style>
+  .short-label { display: none; }
+
   .orgs-page {
     max-width: 800px;
   }
@@ -703,16 +707,34 @@
 
   @media (max-width: 640px) {
     .page-header {
-      flex-direction: column;
-      align-items: stretch;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.25rem;
     }
+
+    .page-header > div { min-width: 0; overflow-wrap: anywhere; }
+    .page-header :global(button) { min-height: 2.75rem; padding-inline: 0.875rem; }
+    .description, .full-label, .empty-state :global(button) { display: none; }
+    .short-label { display: inline; }
+    .member-id { margin-block: 0 0.875rem; }
 
     h1 {
       font-size: 1.375rem;
     }
 
     .org-card {
-      padding: 1rem;
+      position: relative;
+      padding: 0.875rem;
+      gap: 0.75rem;
+    }
+
+    .org-header { padding-inline-end: 1.5rem; }
+    .chevron { position: absolute; inset-inline-end: 0.75rem; top: 1rem; }
+
+    .org-card :global(.avatar-container) {
+      max-width: 2.5rem;
+      max-height: 2.5rem;
     }
 
     .slug-prefix {

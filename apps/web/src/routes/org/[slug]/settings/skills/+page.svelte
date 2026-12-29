@@ -35,7 +35,7 @@
     </details>
   {/if}
 
-  <SettingsSection title={copy.orgSkills.sectionTitle} description={copy.orgSkills.sectionDescription}>
+  <SettingsSection mobileLayout="content" title={copy.orgSkills.sectionTitle} description={copy.orgSkills.sectionDescription}>
     {#key slug}
       <PagedSkills
         skills={data.skills}
@@ -131,6 +131,11 @@
 
 
   @media (max-width: 640px) {
+    .page-header, .cli-hint { margin-bottom: 1rem; }
+    .description, .cli-hint-text { display: none; }
+
+    .cli-command { margin-top: 0.5rem; }
+
     h1 {
       font-size: 1.375rem;
     }

@@ -90,7 +90,14 @@
     </div>
   {/if}
 
-  <SettingsSection title={sectionTitle} description={sectionDescription}>
+  {#if isPrivateView}
+    <details class="library-help">
+      <summary>{copy.userSkills.privateTitle}</summary>
+      <p>{copy.userSkills.privateDescription}</p>
+    </details>
+  {/if}
+
+  <SettingsSection title={sectionTitle} description={sectionDescription} mobileLayout="content">
     {#key data.view}
       <PagedSkills skills={data.skills} {pagination} view={data.view} query={data.query} {emptyTitle} {emptyDescription} {emptyHint} />
     {/key}
@@ -211,6 +218,28 @@
     h1 {
       font-size: 1.375rem;
     }
+  }
+
+  .library-help { display: none; }
+
+  @media (max-width: 640px) {
+    .description { display: none; }
+    .page-header { gap: 0.75rem; margin-bottom: 1rem; }
+    .library-help {
+      display: block;
+      margin: -0.5rem 0 0.5rem;
+      font-size: 0.875rem;
+      color: var(--muted-foreground);
+    }
+    .library-help summary {
+      cursor: pointer;
+      min-height: 2.75rem;
+      padding-block: 0.6875rem;
+      font-weight: 600;
+      color: var(--primary-text);
+      overflow-wrap: anywhere;
+    }
+    .library-help p { margin-bottom: 1rem; }
   }
 
   @media (max-width: 768px) {
