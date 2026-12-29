@@ -310,29 +310,46 @@ describe('CLI license risk interception', () => {
     expect(allowed.stderr).not.toContain('License risk detected');
   });
 
-  it('blocks custom sibling root license files even when primary LICENSE is Apache-2.0', async () => {
+  it('warns without blocking for open-core sibling root LICENSE-COMMERCIAL when primary LICENSE is Apache-2.0, while still blocking skill-scoped LICENSE-COMMERCIAL', async () => {
+    const apacheFullText = [
+      'Apache License',
+      'Version 2.0, January 2004',
+      'http://www.apache.org/licenses/',
+      '',
+      'TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION',
+      '2. Grant of Copyright License.',
+      '3. Grant of Patent License.',
+      '7. Disclaimer of Warranty.',
+      '8. Limitation of Liability.',
+      'END OF TERMS AND CONDITIONS',
+    ].join('\n');
+
     mockGitHubRepo({
       skillContent: SKILL_NO_LICENSE,
-      licenseText: [
-        'Apache License',
-        'Version 2.0, January 2004',
-        'http://www.apache.org/licenses/',
-        '',
-        'TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION',
-        '2. Grant of Copyright License.',
-        '3. Grant of Patent License.',
-        '7. Disclaimer of Warranty.',
-        '8. Limitation of Liability.',
-        'END OF TERMS AND CONDITIONS',
-      ].join('\n'),
+      licenseText: apacheFullText,
       repoLicenseSpdx: 'Apache-2.0',
       nestedLicensePath: 'LICENSE-COMMERCIAL',
       nestedLicenseText: 'Custom commercial terms apply to this package.',
     });
 
-    const blocked = await runCommand(() => add('acme/proprietary', { yes: true, agent: ['agents'] }));
-    expect(blocked.exitCode).toBe(1);
-    expect(blocked.stderr).toContain('License risk detected');
+    const openCoreAllowed = await runCommand(() => add('acme/proprietary', { yes: true, agent: ['agents'] }));
+    expect(openCoreAllowed.exitCode).toBeNull();
+    expect(openCoreAllowed.stderr).toContain('License notice:');
+    expect(openCoreAllowed.stderr).not.toContain('Installation blocked due to license risk');
+
+    // A repository without an open-source root license is still blocked by LICENSE-COMMERCIAL
+    resetTestCacheDir();
+    mockGitHubRepo({
+      skillContent: SKILL_NO_LICENSE,
+      licenseText: null,
+      repoLicenseSpdx: null,
+      nestedLicensePath: 'LICENSE-COMMERCIAL',
+      nestedLicenseText: 'Custom commercial terms apply to this package.',
+    });
+
+    const standaloneCommercialBlocked = await runCommand(() => add('acme/proprietary', { yes: true, agent: ['agents'] }));
+    expect(standaloneCommercialBlocked.exitCode).toBe(1);
+    expect(standaloneCommercialBlocked.stderr).toContain('License risk detected');
   });
 
   it('warns without blocking when a public registry skill omits licenseStatus and has no SKILL.md license declaration', async () => {

@@ -842,11 +842,19 @@ export async function assessGitSkillLicense(
         repoCache.treePromise = fetchGitLabTree(source.owner, source.repo, branch);
       }
       const tree = await repoCache.treePromise;
+      const nestedSkillDirs = !skillDir ? new Set(
+        tree.flatMap((item) => {
+          const norm = normalizeRepoPath(item.path);
+          if ((item.type !== 'blob' && item.type !== 'file') || !/(?:^|\/)skill\.md$/i.test(norm)) return [];
+          const slash = norm.lastIndexOf('/');
+          return slash > 0 ? [norm.slice(0, slash)] : [];
+        })
+      ) : undefined;
       const scoped = tree.filter((item) => {
         const normalizedPath = normalizeRepoPath(item.path);
         return (item.type === 'blob' || item.type === 'file')
           && isLicenseFile(normalizedPath)
-          && inLicenseScope(normalizedPath, skillDir);
+          && inLicenseScope(normalizedPath, skillDir, nestedSkillDirs);
       });
       if (scoped.length > 4) return unknownLicense('multiple_license_files');
 
@@ -874,11 +882,19 @@ export async function assessGitSkillLicense(
     if (!snapshot) return unknownLicense('license_check_failed');
 
     const tree = await snapshot.getTree();
+    const nestedSkillDirs = !skillDir ? new Set(
+      tree.flatMap((item) => {
+        const norm = normalizeRepoPath(item.path);
+        if (item.type !== 'blob' || !/(?:^|\/)skill\.md$/i.test(norm)) return [];
+        const slash = norm.lastIndexOf('/');
+        return slash > 0 ? [norm.slice(0, slash)] : [];
+      })
+    ) : undefined;
     const scoped = tree.filter((item) => {
       const normalizedPath = normalizeRepoPath(item.path);
       return item.type === 'blob'
         && isLicenseFile(normalizedPath)
-        && inLicenseScope(normalizedPath, skillDir);
+        && inLicenseScope(normalizedPath, skillDir, nestedSkillDirs);
     });
     if (scoped.length > 4) return unknownLicense('multiple_license_files');
 

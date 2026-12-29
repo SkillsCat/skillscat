@@ -44,21 +44,32 @@ const LICENSE_ALIASES = new Map<string, string>([
 
 export const LICENSE_TEXT_LIMIT = 65_536;
 const FRONTMATTER_LIMIT = 16_384;
-const RESTRICTIVE_DECLARATION_PATTERN = /^(?:LicenseRef-)?(?:proprietary|private|unlicensed|commercial(?:[- ]only)?|enterprise|closed[- ]source|non[- ]commercial)\b|^LicenseRef-[^\s]*(?:proprietary|commercial|enterprise|private|non[- ]?commercial|internal|restricted)\b|^all rights reserved\b|^CC-BY-NC(?:-|$)|^(?:BUSL|Elastic|SSPL|FSL|PolyForm-(?:Noncommercial|Small-Business|Strict|Internal-Use|Shield)|Commons-Clause)(?:[-.\d]|$)/i;
-const RESTRICTIVE_TERMS = new RegExp([
-  String.raw`\b(?:no redistribution|not for redistribution|redistribution (?:is )?(?:strictly )?(?:prohibited|forbidden|not (?:permitted|allowed))|do not (?:redistribute|republish|resell)|may not (?:be )?(?:redistributed|republished|resold|sublicensed)|commercial use (?:is )?(?:prohibited|forbidden|not (?:permitted|allowed)))`,
-  String.raw`\b(?:no (?:use|copying|reproduction|distribution|redistribution|reuse)|(?:not|never|prohibit(?:ed)?|forbid(?:den)?|may not|cannot|must not)\b[^.\n]{0,80}\b(?:copy|modify|distribute|redistribute|reproduce|share|sublicense|resell|reuse)\b[^.\n]{0,80}) without (?:the )?(?:prior |express )?written (?:permission|consent|authorization|approval|agreement)\b`,
-  String.raw`\b(?:for (?:personal|internal|non-commercial|evaluation|educational) use only|non-commercial use only|internal use only)\b`,
-  String.raw`\b(?:(?:requires?|require|needs?|subject to) (?:a )?(?:separate |paid |valid )?(?:commercial|enterprise|private|written) licen[cs]e|(?:commercial|enterprise|private) licen[cs]e (?:is )?(?:required|needed|necessary|mandatory)|(?:separate|paid) commercial licen[cs]e|custom commercial terms|commercial terms apply|licen[cs]ed separately|(?:contact|reach out to|email|inquire with)\b(?:[^.\n]|\.(?=\w)){0,60}\b(?:for|to obtain|regarding) (?:a )?(?:(?:commercial|enterprise|private|paid)\s+)?licen[cs](?:e|ing))\b`,
-  String.raw`\b(?:business source license|server side public license|elastic license(?: 2\.0)?|functional source license|commons clause|polyform (?:noncommercial|small business|strict|internal use|shield) license)\b`,
+// Keep aligned with apps/web/src/lib/server/skill/license.ts.
+const RESTRICTIVE_DECLARATION_PATTERN = /^(?:LicenseRef-)?(?:proprietary|private|unlicensed|commercial(?:[- ]only)?|enterprise(?:[- ]only)?|closed[- ]source|non[- ]commercial)\b|^LicenseRef-[^\s]*(?:proprietary|commercial|enterprise|private|non[- ]?commercial|internal|restricted)\b|^all rights reserved\b|^CC-BY-NC(?:-|$)|^(?:PolyForm-(?:Noncommercial|Strict|Internal-Use)|Commons-Clause)(?:[-.\d]|$)/i;
+const UNCONDITIONAL_RESTRICTIVE_TERMS = new RegExp([
+  String.raw`\b(?:no redistribution|not for redistribution|redistribution (?:is )?(?:strictly )?(?:prohibited|forbidden|not (?:permitted|allowed))|do not (?:redistribute|republish|resell)|may not (?:be )?(?:[a-z]+,\s*)*(?:redistributed|republished)|does not grant any right to redistribute|commercial use (?:is )?(?:prohibited|forbidden|not (?:permitted|allowed)))`,
+  String.raw`\b(?:no (?:use|copying|reproduction|distribution|redistribution|reuse)|(?:not|never|prohibit(?:ed)?|forbid(?:den)?|may not|cannot|must not)\b[^.\n]{0,80}\b(?:copy|modify|distribute|redistribute|reproduce|share|sublicense|resell|reuse)\b[^.\n]{0,80}) without (?:the )?(?:(?:prior|express|explicit)\s+)*written (?:permission|consent|authorization|approval|agreement)\b`,
+  String.raw`\b(?:proprietary software\s*[—–-]\s*not open source|no licen[cs]e to use,\s*copy,\s*modify)\b`,
+  String.raw`\b(?:for (?:personal|internal|non-commercial|evaluation|educational) use only|non-commercial use only|internal use only|solely for (?:your )?internal (?:operations|use))\b`,
+  String.raw`\b(?:commons clause|polyform (?:noncommercial|strict|internal use) license|creative commons attribution-noncommercial|cc[- ]by[- ]nc(?:[- ](?:sa|nd))?(?:[- ]\d\.\d)?)\b`,
   String.raw`(?:禁止|不得|严禁|不允许)(?:任何形式的)?(?:再分发|二次分发|分发|转载|商用|商业使用)`,
-  String.raw`(?:需要|须获得|必须获得|请联系[^，。\n]{0,20}(?:获取|购买))(?:单独的?)?(?:商业授权|商用授权|企业授权|书面授权|书面许可|私下授权|付费授权)`,
   String.raw`(?:仅限|仅供)(?:个人|内部|非商业|非商用|学习|评估)(?:使用|用途)`,
   String.raw`(?:闭源|专有)(?:软件)?(?:许可证|协议|授权)`,
   String.raw`(?:保留所有权利|版权所有)[，,。.\s]{0,6}(?:未经(?:书面)?(?:许可|授权)(?:不得|禁止))`,
 ].join('|'), 'i');
-const RESTRICTIVE_FILENAME_PATTERN = /(?:^|\/)(?:licen[cs]es?|copying)[._-](?:proprietary|commercial|enterprise|private)(?:\.[^/]+)?$/i;
+const CONDITIONAL_COMMERCIAL_TERMS = new RegExp([
+  String.raw`\b(?:(?:requires?|require|needs?|subject to|(?:must|shall) (?:obtain|purchase)) (?:a )?(?:(?:separate|paid|valid|written)\s+)*(?:commercial|enterprise|private|written) licen[cs]e|(?:commercial|enterprise|private) licen[cs]e (?:is )?(?:required|needed|necessary|mandatory|must be obtained)|(?:separate|paid) commercial licen[cs]e|custom commercial terms|commercial terms apply|licen[cs]ed separately|(?:contact|reach out to|email|inquire with)\b(?:[^.\n]|\.(?=\w)){0,60}\b(?:for|to obtain|to inquire about|regarding) (?:a )?(?:(?:commercial|enterprise|private|paid)\s+)?licen[cs](?:e|ing))\b`,
+  String.raw`(?:需要|须获得|必须获得|请联系[^，。\n]{0,20}(?:获取|购买))(?:单独的?)?(?:商业授权|商用授权|企业授权|书面授权|书面许可|私下授权|付费授权)`,
+].join('|'), 'i');
+const RESTRICTIVE_FILENAME_PATTERN = /(?:^|\/)(?:licen[cs]es?|copying)[._-](?:proprietary|commercial|enterprise|private|closed[-_]?source)(?:\.[^/]+)?$/i;
+const ENTERPRISE_ONLY_SKILL_PATH_PATTERN = /^(?:ee|enterprise|commercial|proprietary)(?:\/|$)/i;
+const ENTERPRISE_SUBDIR_PREFIX = /^(?:ee|enterprise|commercial|proprietary)\//i;
 const PERMISSIVE_GRANT_PHRASE = /\b(?:permission is hereby granted|redistribution and use\b[^.\n]{0,60}\bare permitted|hereby grant|grant of copyright license|free and unencumbered|permission to use,\s*copy,\s*modify|public domain)\b/i;
+const AFFIRMATIVE_REDISTRIBUTION_OR_OSS_GRANT = new RegExp([
+  PERMISSIVE_GRANT_PHRASE.source,
+  String.raw`\b(?:licensed under|based on|follow(?:s)?|governed by|available under) (?:the )?(?:Apache License(?:,?\s*Version\s*2\.0|\s*2\.0)?|MIT License|GNU (?:Affero |Lesser )?General Public License|Mozilla Public License|BSD (?:[23]-Clause )?License|ISC License)\b`,
+  String.raw`\bgrants? you (?:a |an )?(?:[^.\n]{0,120}\b)?(?:right|licen[cs]e)\b[^.\n]{0,120}\b(?:distribute|redistribute)\b`,
+].join('|'), 'i');
 
 const MIT_BODY = `Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -110,7 +121,9 @@ export function assessLicenseDeclaration(value: string, source: string): License
   const known = LICENSE_IDS.get(lower) ?? LICENSE_ALIASES.get(lower);
   if (known) return { status: 'redistributable', label: known, source };
   if (knownSpdxExpression(label)) return { status: 'redistributable', label, source };
-  const restricted = RESTRICTIVE_DECLARATION_PATTERN.test(label) || RESTRICTIVE_TERMS.test(label);
+  const restricted = RESTRICTIVE_DECLARATION_PATTERN.test(label)
+    || UNCONDITIONAL_RESTRICTIVE_TERMS.test(label)
+    || (CONDITIONAL_COMMERCIAL_TERMS.test(label) && !AFFIRMATIVE_REDISTRIBUTION_OR_OSS_GRANT.test(label));
   return { status: restricted ? 'restricted' : 'unknown', label: label.slice(0, 128) || null, source };
 }
 
@@ -198,7 +211,13 @@ function matchStandardLicenseBody(trimmed: string): string | null {
 }
 
 export function assessLicenseFile(text: string | null, path: string, spdx?: string | null): LicenseAssessment {
-  if (text && (/(?:^|\n)\s*(?:#{1,6}\s+)?(?:closed\s*\/\s*proprietary|proprietary (?:software )?licen[cs]e)\b/i.test(text) || RESTRICTIVE_TERMS.test(text))) {
+  const hasAffirmativeGrant = Boolean(text && AFFIRMATIVE_REDISTRIBUTION_OR_OSS_GRANT.test(text));
+  const hasConditionalCommercial = Boolean(text && CONDITIONAL_COMMERCIAL_TERMS.test(text));
+  if (text && (
+    /(?:^|\n)\s*(?:#{1,6}\s+)?(?:closed\s*\/\s*proprietary|proprietary (?:software )?licen[cs]e)\b/i.test(text)
+    || UNCONDITIONAL_RESTRICTIVE_TERMS.test(text)
+    || (hasConditionalCommercial && !hasAffirmativeGrant)
+  )) {
     return { status: 'restricted', label: 'Proprietary', source: path };
   }
   if (!text || text.length > LICENSE_TEXT_LIMIT) return unknownLicense(path, spdx ?? null);
@@ -217,11 +236,14 @@ export function assessLicenseFile(text: string | null, path: string, spdx?: stri
     }
     return declaration;
   }
+  if (hasConditionalCommercial) {
+    return unknownLicense(path, null);
+  }
   if (!metadata || metadata.status !== 'redistributable') {
     if (RESTRICTIVE_FILENAME_PATTERN.test(path)) {
       return { status: 'restricted', label: 'Proprietary', source: path };
     }
-    if (/\ball rights reserved\b/i.test(trimmed) && !PERMISSIVE_GRANT_PHRASE.test(trimmed)) {
+    if (/\ball rights reserved\b/i.test(trimmed) && !hasAffirmativeGrant) {
       return { status: 'restricted', label: 'All Rights Reserved', source: path };
     }
   }
@@ -256,10 +278,29 @@ export function isLicenseFile(path: string): boolean {
   return true;
 }
 
-export function inLicenseScope(path: string, skillPath: string): boolean {
-  const directory = path.slice(0, Math.max(0, path.lastIndexOf('/')));
-  return !directory || !skillPath || directory === skillPath
-    || skillPath.startsWith(directory + '/') || directory.startsWith(skillPath + '/');
+export function inLicenseScope(path: string, skillPath: string, nestedSkillDirs?: ReadonlySet<string>): boolean {
+  const lastSlash = path.lastIndexOf('/');
+  const directory = lastSlash === -1 ? '' : path.slice(0, lastSlash);
+  if (!directory) return true;
+  if (!skillPath) {
+    if (ENTERPRISE_SUBDIR_PREFIX.test(path)) return false;
+    if (nestedSkillDirs && nestedSkillDirs.size > 0) {
+      let cursor = directory;
+      while (cursor) {
+        if (nestedSkillDirs.has(cursor)) return false;
+        const slash = cursor.lastIndexOf('/');
+        cursor = slash === -1 ? '' : cursor.slice(0, slash);
+      }
+    }
+    return true;
+  }
+  return directory === skillPath
+    || skillPath.startsWith(directory + '/')
+    || directory.startsWith(skillPath + '/');
+}
+
+function isRootFileNotice(item: LicenseAssessment): boolean {
+  return !item.source.includes('/') && item.source !== 'SKILL.md' && item.source !== 'OpenClaw publish';
 }
 
 export function assessSkillLicense(
@@ -276,10 +317,31 @@ export function assessSkillLicense(
       declaration = [...notices, fallback].find((item) => item?.source === source) ?? declaration;
     }
   }
-  const evidence = [...notices, ...(declaration ? [declaration] : []), ...(fallback ? [fallback] : [])];
-  return evidence.find((item) => item.status === 'restricted')
-    ?? evidence.find((item) => item.status === 'unavailable')
-    ?? evidence.find((item) => item.status !== 'redistributable')
+  const rawEvidence = [...notices, ...(declaration ? [declaration] : []), ...(fallback ? [fallback] : [])];
+  const hasRedistributableRoot = rawEvidence.some((item) => isRootFileNotice(item) && item.status === 'redistributable');
+  const openCoreDualRoot = hasRedistributableRoot
+    && !ENTERPRISE_ONLY_SKILL_PATH_PATTERN.test(directory)
+    && rawEvidence.some((item) => isRootFileNotice(item) && item.status === 'restricted' && RESTRICTIVE_FILENAME_PATTERN.test(item.source))
+    && !rawEvidence.some((item) => isRootFileNotice(item) && item.status === 'restricted' && !RESTRICTIVE_FILENAME_PATTERN.test(item.source));
+
+  if (openCoreDualRoot) {
+    const localNotices = notices.filter((item) => !isRootFileNotice(item));
+    const localDecision = [...localNotices, ...(declaration ? [declaration] : [])];
+    const localRestricted = localDecision.find((item) => item.status === 'restricted')
+      ?? localDecision.find((item) => item.status === 'unavailable');
+    if (localRestricted) return localRestricted;
+    if (directory && localDecision.length > 0 && localDecision.every((item) => item.status === 'redistributable')) {
+      return declaration ?? localDecision[0]!;
+    }
+    const supplementaryRoot = rawEvidence.find(
+      (item) => isRootFileNotice(item) && item.status === 'restricted' && RESTRICTIVE_FILENAME_PATTERN.test(item.source)
+    );
+    return unknownLicense(supplementaryRoot?.source ?? 'SKILL.md', null);
+  }
+
+  return rawEvidence.find((item) => item.status === 'restricted')
+    ?? rawEvidence.find((item) => item.status === 'unavailable')
+    ?? rawEvidence.find((item) => item.status !== 'redistributable')
     ?? declaration ?? fallback ?? unknownLicense('SKILL.md');
 }
 
