@@ -13,6 +13,9 @@
     href?: string;
     disabled?: boolean;
     type?: 'button' | 'submit' | 'reset';
+    formaction?: string;
+    name?: string;
+    value?: string;
     children: Snippet;
   }
 

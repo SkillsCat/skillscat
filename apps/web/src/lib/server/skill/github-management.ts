@@ -4,7 +4,10 @@ import { getOrgPageSnapshotCacheKey } from '../cache/keys';
 import { PublicGitHubRepositoryReader } from '../github-client/public-web';
 import { buildTouchOrganizationStatement } from '../org/mutations';
 import { checkDurableRateLimit, checkRateLimit } from '../security/ratelimit';
+import { createDurableObjectKvStore } from '../state/client';
+import { LINKED_PUBLIC_GITHUB_SKILL_SQL } from './github-index-policy';
 import { GITHUB_REPO_FILTER } from './repo-metrics';
+import type { IndexingMessage } from '../../../../workers/shared/types/messages';
 
 type ManagementRequest = Pick<RequestEvent, 'locals' | 'platform' | 'request' | 'params'>;
 interface GithubOwner { githubId: number; userId: string | null; orgId: string | null }
@@ -41,11 +44,49 @@ async function getFormOwner(event: ManagementRequest) {
   return owner && { db, owner, actorUserId: session.user.id };
 }
 
-async function allowClaimAction(env: App.Platform['env'] | undefined, userId: string): Promise<boolean> {
-  const config = { limit: 10, windowSeconds: 60, prefix: 'github-claim' };
+async function allowRepositoryAction(env: App.Platform['env'] | undefined, userId: string, prefix: string): Promise<boolean> {
+  const config = { limit: 10, windowSeconds: 60, prefix };
   if (env?.STATE_DO) return (await checkDurableRateLimit(env.STATE_DO, userId, config)).allowed;
   if (env?.KV) return (await checkRateLimit(env.KV, userId, config)).allowed;
   return true;
+}
+
+async function readRepository(request: Request) {
+  const form = await request.formData();
+  const value = form.get('repository');
+  const submitted = typeof value === 'string' ? value.trim().slice(0, 200) : '';
+  const match = /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z0-9_.-]{1,100})\/?$/i.exec(submitted);
+  const repo = match?.[2].replace(/\.git$/i, '');
+  const parsed = match && repo && repo !== '.' && repo !== '..' ? { login: match[1], repo } : null;
+  return { submitted, parsed, refreshWithGithub: form.get('refreshAuth') === 'github' };
+}
+
+const REFRESH_INTERVAL_SECONDS = 15 * 60;
+
+async function queueRefresh(env: App.Platform['env'], messages: IndexingMessage[]) {
+  const [message] = messages;
+  const key = `github-refresh:v1:${message.repoOwner}/${message.repoName}`.toLowerCase();
+  const store = createDurableObjectKvStore(env.STATE_DO, { objectName: 'rate-limit-global' });
+  const value = JSON.stringify({ updatedAtEpochMs: Date.now() });
+  const expirationTtl = REFRESH_INTERVAL_SECONDS;
+  if (store) {
+    // Reserve before sending so concurrent owners cannot start duplicate refreshes.
+    const reservation = await store.putIfChanged(key, value, {
+      expirationTtl, noopWithinMs: expirationTtl * 1000, ignoreFields: ['updatedAtEpochMs'],
+    });
+    if (!reservation.written) return false;
+  } else {
+    if (await env.KV.get(key)) return false;
+    await env.KV.put(key, value, { expirationTtl });
+  }
+  try {
+    if (messages.length === 1) await env.PRIORITY_INDEXING_QUEUE.send(message);
+    else await env.PRIORITY_INDEXING_QUEUE.sendBatch(messages.map(body => ({ body })));
+    return true;
+  } catch (error) {
+    await (store ?? env.KV).delete(key);
+    throw error;
+  }
 }
 
 export const githubManagementActions = {
@@ -63,16 +104,12 @@ export const githubManagementActions = {
   claim: async (event: ManagementRequest) => {
     const identity = await getFormOwner(event);
     if (!identity) return fail(403, { claim: 'forbidden' as const });
-    if (!await allowClaimAction(event.platform?.env, identity.actorUserId)) {
+    if (!await allowRepositoryAction(event.platform?.env, identity.actorUserId, 'github-claim')) {
       return fail(429, { claim: 'verifyError' as const });
     }
-    const value = (await event.request.formData()).get('repository');
-    const submitted = typeof value === 'string' ? value.trim() : '';
-    const match = typeof value === 'string' && /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z0-9_.-]{1,100})\/?$/i.exec(submitted);
-    if (!match) return fail(400, { claim: 'invalid' as const, repository: submitted });
-    const login = match[1];
-    const repo = match[2].replace(/\.git$/i, '');
-    if (!repo || repo === '.' || repo === '..') return fail(400, { claim: 'invalid' as const, repository: submitted });
+    const { submitted, parsed } = await readRepository(event.request);
+    if (!parsed) return fail(400, { claim: 'invalid' as const, repository: submitted });
+    const { login, repo } = parsed;
     const { db, owner } = identity;
     let source;
     try {
@@ -85,24 +122,64 @@ export const githubManagementActions = {
       return fail(403, { claim: 'denied' as const, repository: submitted });
     }
     const repoCreatedAt = Date.parse(source.createdAt);
+    // Listings linked before github_owner_id was introduced can be verified
+    // again by the same personal or organization owner, never reassigned.
     // An undated legacy listing may only be claimed as historical public information.
     // A restricted legacy row needs an immutable owner ID, a matching repository
     // creation time, or a stored Git commit matching the current public repository.
     const result = await db.prepare(`
       UPDATE skills SET owner_id = ?, org_id = ?, github_owner_id = ?
-      WHERE ${GITHUB_REPO_FILTER} AND owner_id IS NULL AND org_id IS NULL AND github_hidden_visibility IS NULL
+      WHERE ${GITHUB_REPO_FILTER} AND github_hidden_visibility IS NULL
+        AND ((owner_id IS NULL AND org_id IS NULL)
+          OR (github_owner_id IS NULL AND owner_id IS ? AND org_id IS ?))
         AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = lower(repo_owner || '/' || repo_name))
         AND (github_owner_id IS NULL OR github_owner_id = ?)
         AND (github_owner_id = ? OR repo_created_at = ? OR
           (repo_created_at IS NULL AND created_at >= ? AND (visibility = 'public' OR commit_sha = ?)))
-    `).bind(owner.userId, owner.orgId, owner.githubId, login, repo, owner.githubId, owner.githubId,
-      repoCreatedAt, repoCreatedAt, source.headSha).run();
+    `).bind(owner.userId, owner.orgId, owner.githubId, login, repo, owner.userId, owner.orgId,
+      owner.githubId, owner.githubId, repoCreatedAt, repoCreatedAt, source.headSha).run();
     if (result.meta.changes > 0 && owner.orgId) {
       await buildTouchOrganizationStatement(db, owner.orgId, Date.now()).run();
       if (event.params.slug) {
         await invalidateCache(getOrgPageSnapshotCacheKey(event.params.slug.toLowerCase())).catch(() => undefined);
       }
     }
-    return { claim: result.meta.changes ? 'linked' as const : 'noMatches' as const };
+    return { claim: result.meta.changes ? 'linked' as const : 'noMatches' as const, repository: submitted };
+  },
+  refresh: async (event: ManagementRequest) => {
+    const identity = await getFormOwner(event);
+    if (!identity) return fail(403, { refresh: 'forbidden' as const });
+    const { submitted: repository, parsed, refreshWithGithub } = await readRepository(event.request);
+    if (!parsed) return fail(400, { refresh: 'invalid' as const, repository });
+    const env = event.platform?.env;
+    if (!env?.PRIORITY_INDEXING_QUEUE) return fail(503, { refresh: 'unavailable' as const, repository });
+    if (!await allowRepositoryAction(env, identity.actorUserId, 'github-refresh-actor')) {
+      return fail(429, { refresh: 'rateLimited' as const, repository });
+    }
+    const { db, owner } = identity;
+    // A case-only rename can leave several exact D1/R2 prefixes behind.
+    // Send one parent per spelling in a single bounded Queue batch.
+    const { results: linked } = await db.prepare(`
+      SELECT DISTINCT repo_owner AS repoOwner, repo_name AS repoName
+      FROM skills INDEXED BY skills_github_repo_metrics_idx
+      WHERE ${GITHUB_REPO_FILTER} AND ${LINKED_PUBLIC_GITHUB_SKILL_SQL}
+        AND github_owner_id = ? AND owner_id IS ? AND org_id IS ?
+        AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = lower(repo_owner || '/' || repo_name))
+      LIMIT 101
+    `).bind(parsed.login, parsed.repo, owner.githubId, owner.userId, owner.orgId)
+      .all<{ repoOwner: string; repoName: string }>();
+    if (linked.length > 100) return fail(503, { refresh: 'unavailable' as const, repository });
+    if (!linked.length) return fail(403, { refresh: 'notLinked' as const, repository });
+
+    try {
+      const queued = await queueRefresh(env, linked.map(repo => ({
+        type: 'check_skill', ...repo, refreshOwnerId: owner.githubId, refreshOrgId: owner.orgId ?? undefined,
+        refreshActorId: identity.actorUserId, refreshWithGithub,
+      })));
+      if (!queued) return fail(429, { refresh: 'rateLimited' as const, repository });
+    } catch {
+      return fail(503, { refresh: 'unavailable' as const, repository });
+    }
+    return { refresh: 'queued' as const, repository };
   },
 };

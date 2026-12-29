@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMigratedDb, createMemoryKv } from './helpers/migrated-db';
 import { linkAuthorToUser } from '../src/lib/server/auth';
 import { getGithubIndexDefault, githubManagementActions } from '../src/lib/server/skill/github-management';
+import { SkillscatStateDurableObject } from '../src/lib/server/state/durable-object';
 import { PublicGitHubRepositoryReader } from '../src/lib/server/github-client/public-web';
 import { getSkillBySlug } from '../src/lib/server/db/business/detail';
 import { resolveSkillFiles } from '../src/lib/server/skill/files';
@@ -26,11 +27,11 @@ function signUp({ sqlite }: Fixture, id: string, githubId: number) {
     .run(id, id, String(githubId));
 }
 
-function formEvent(db: D1Database, userId: string | null, values: Record<string,string>, slug?: string) {
+function formEvent(db: D1Database, userId: string | null, values: Record<string,string>, slug?: string, bindings = {}) {
   const body = new FormData();
   for (const [key, value] of Object.entries(values)) body.set(key, value);
   return { locals: { auth: async () => userId ? { user: { id: userId } } : null },
-    platform: { env: { DB: db } }, request: new Request('https://skills.test', { method: 'POST', body }), params: { slug } } as never;
+    platform: { env: { DB: db, ...bindings } }, request: new Request('https://skills.test', { method: 'POST', body }), params: { slug } } as never;
 }
 
 function index(db: D1Database, path: string, login = 'Alice', id = 42, type = 'User') {
@@ -74,8 +75,8 @@ describe('GitHub account control of automatically indexed skills', () => {
       const repo = { repository: 'https://github.com/Alice/Kit' };
       const denied = await githubManagementActions.claim(formEvent(db, 'submitter', repo));
       expect(denied).toMatchObject({ status: 403 });
-      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo))).toEqual({ claim: 'linked' });
-      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo))).toEqual({ claim: 'noMatches' });
+      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo))).toEqual({ claim: 'linked', ...repo });
+      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo))).toEqual({ claim: 'noMatches', ...repo });
       expect(verify).toHaveBeenCalledTimes(3);
       const managed = await loadUserSkillsPage(db, 'alice', { view: 'owned', page: 1, limit: 20 });
       expect(managed.skills.map(s => s.id).sort()).toEqual([beforeLogin.id, 'dated', 'unlisted', 'undated'].sort());
@@ -116,7 +117,7 @@ describe('GitHub account control of automatically indexed skills', () => {
       const repo = { repository: 'https://github.com/Studio/Kit' };
       expect(await githubManagementActions.claim(formEvent(db, 'alice', repo))).toMatchObject({ status: 403 });
       expect(await githubManagementActions.claim(formEvent(db, 'member', repo, 'studio'))).toMatchObject({ status: 403 });
-      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo, 'studio'))).toEqual({ claim: 'linked' });
+      expect(await githubManagementActions.claim(formEvent(db, 'alice', repo, 'studio'))).toEqual({ claim: 'linked', ...repo });
       expect(await githubManagementActions.indexDefault(formEvent(db, 'alice', { visibility: 'private' }, 'other'))).toMatchObject({ status: 403 });
       expect(await githubManagementActions.indexDefault(formEvent(db, 'member', { visibility: 'private' }, 'studio'))).toMatchObject({ status: 403 });
       await githubManagementActions.indexDefault(formEvent(db, 'alice', { visibility: 'private' }, 'studio'));
@@ -132,6 +133,178 @@ describe('GitHub account control of automatically indexed skills', () => {
       expect(independent.id).not.toBe('uploaded');
       expect(sqlite.prepare('SELECT visibility FROM skills WHERE id=?').get(independent.id)).toEqual({ visibility: 'private' });
       expect(sqlite.prepare("SELECT source_type,visibility FROM skills WHERE id='uploaded'").get()).toEqual({source_type:'upload',visibility:'private'});
+    } finally { sqlite.close(); }
+  });
+});
+
+describe('GitHub repository refresh from skill settings', () => {
+  it.each([
+    { type: 'User', login: 'Alice', githubId: 42, userId: 'alice', orgId: null, slug: undefined },
+    { type: 'Organization', login: 'Studio', githubId: 200, userId: null, orgId: 'o', slug: 'studio' },
+  ])('verifies a legacy $type link before allowing refresh without reassigning other listings', async ({
+    type, login, githubId, userId, orgId, slug,
+  }) => {
+    const f = createMigratedDb();
+    const { db, sqlite } = f;
+    try {
+      signUp(f, 'alice', 42);
+      sqlite.exec(`INSERT INTO organizations(id,name,slug,owner_id,github_org_id,verified_at)
+        VALUES ('o','Studio','studio','alice',200,1);
+        INSERT INTO org_members(org_id,user_id,role) VALUES ('o','alice','owner')`);
+      const insert = sqlite.prepare(`
+        INSERT INTO skills(id,name,slug,repo_owner,repo_name,skill_path,owner_id,org_id,github_owner_id,repo_created_at)
+        VALUES (?, 'Kit', ?, ?, 'Kit', ?, ?, ?, ?, ?)
+      `);
+      insert.run('legacy', 'legacy', login, 'legacy', userId, orgId, null, repoCreatedAt);
+      insert.run('other', 'other', login, 'other', orgId ? 'alice' : null, orgId ? null : 'o', null, repoCreatedAt);
+      insert.run('prior', 'prior', login, 'prior', userId, orgId, null, repoCreatedAt - 1);
+      insert.run('conflict', 'conflict', login, 'conflict', userId, orgId, 999, repoCreatedAt);
+      const send = vi.fn();
+      const bindings = { KV: createMemoryKv().kv, PRIORITY_INDEXING_QUEUE: { send } };
+      const repository = `https://github.com/${login}/Kit`;
+      const event = () => formEvent(db, 'alice', { repository }, slug, bindings);
+      currentSource(login, githubId, type);
+
+      expect(await githubManagementActions.refresh(event())).toMatchObject({ status: 403, data: { refresh: 'notLinked' } });
+      expect(send).not.toHaveBeenCalled();
+      expect(await githubManagementActions.claim(event())).toEqual({ claim: 'linked', repository });
+      expect(await githubManagementActions.claim(event())).toEqual({ claim: 'noMatches', repository });
+      expect(sqlite.prepare('SELECT id,owner_id,org_id FROM skills WHERE github_owner_id = ?').all(githubId))
+        .toEqual([{ id: 'legacy', owner_id: userId, org_id: orgId }]);
+      expect(await githubManagementActions.refresh(event())).toEqual({ refresh: 'queued', repository });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ refreshOwnerId: githubId, refreshActorId: 'alice' }));
+    } finally { sqlite.close(); }
+  });
+
+  it('reserves a rolling 15-minute cooldown on the shared Durable Object and releases it on queue failure', async () => {
+    const f = createMigratedDb();
+    const { db, sqlite } = f;
+    const values = new Map<string, unknown>();
+    const state = new SkillscatStateDurableObject({ storage: {
+      get: (key: string | string[]) => Array.isArray(key)
+        ? new Map(key.map(k => [k, values.get(k)])) : values.get(key),
+      put: (key: string, value: unknown) => values.set(key, value),
+      delete: (key: string) => values.delete(key),
+    } } as never);
+    const namespace = {
+      idFromName: vi.fn((name: string) => name),
+      get: () => ({ fetch: (url: string, init: RequestInit) => state.fetch(new Request(url, init)) }),
+    };
+    const send = vi.fn().mockRejectedValueOnce(new Error('queue unavailable'));
+    const submit = () => githubManagementActions.refresh(formEvent(db, 'alice',
+      { repository: 'https://github.com/Alice/Kit' }, undefined, { STATE_DO: namespace, PRIORITY_INDEXING_QUEUE: { send } }));
+    try {
+      signUp(f, 'alice', 42);
+      await index(db, '');
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T03:14:59Z'));
+      expect(await submit()).toMatchObject({ status: 503 });
+      expect(await submit()).toMatchObject({ refresh: 'queued' });
+      vi.advanceTimersByTime(899_999);
+      expect(await submit()).toMatchObject({ status: 429 });
+      vi.advanceTimersByTime(1);
+      expect(await submit()).toMatchObject({ refresh: 'queued' });
+      expect(send).toHaveBeenCalledTimes(3);
+      expect(new Set(namespace.idFromName.mock.calls.flat())).toEqual(new Set(['rate-limit-global']));
+    } finally { sqlite.close(); vi.useRealTimers(); }
+  });
+
+  it('uses the linked identity, bypasses the tier schedule, and shares the cooldown across URL variants', async () => {
+    const f = createMigratedDb();
+    const { db, sqlite } = f;
+    const send = vi.fn();
+    const bindings = { KV: createMemoryKv().kv, PRIORITY_INDEXING_QUEUE: { send } };
+    const submit = (user: string | null, repository = 'https://github.com/ALICE/kit.git/') =>
+      githubManagementActions.refresh(formEvent(db, user, { repository, refreshAuth: 'github', refreshActorId: 'other' }, undefined, bindings));
+    try {
+      signUp(f, 'alice', 42);
+      signUp(f, 'other', 12);
+      await index(db, 'skills/a');
+      await index(db, 'skills/b');
+      sqlite.exec("UPDATE skills SET tier='cold', next_update_at=9999999999999");
+      const outbound = vi.fn();
+      vi.stubGlobal('fetch', outbound);
+      const regular = vi.fn();
+      const missingPriority = await githubManagementActions.refresh(formEvent(db, 'alice',
+        { repository: 'https://github.com/Alice/Kit' }, undefined, { INDEXING_QUEUE: { send: regular } }));
+      expect(missingPriority).toMatchObject({ status: 503, data: { refresh: 'unavailable' } });
+      expect(regular).not.toHaveBeenCalled();
+      expect(await submit(null)).toMatchObject({ status: 403 });
+      expect(await submit('other')).toMatchObject({ status: 403, data: { refresh: 'notLinked' } });
+      expect(await submit('alice', 'https://github.com/Alice/Kit/tree/main')).toMatchObject({ status: 400 });
+      expect(await submit('alice', 'https://github.com/Alice/..')).toMatchObject({ status: 400 });
+      expect(send).not.toHaveBeenCalled();
+      send.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await submit('alice')).toMatchObject({ status: 503, data: { refresh: 'unavailable' } });
+      expect(await submit('alice')).toEqual({ refresh: 'queued', repository: 'https://github.com/ALICE/kit.git/' });
+      expect(await submit('alice', 'https://github.com/Alice/Kit')).toMatchObject({ status: 429 });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith({
+        type: 'check_skill', repoOwner: 'Alice', repoName: 'Kit', refreshOwnerId: 42, refreshActorId: 'alice', refreshWithGithub: true,
+      });
+      expect(outbound).not.toHaveBeenCalled();
+      const lookup = f.queries.find(q => q.sql.includes('AND owner_id IS ? AND org_id IS ?'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + lookup.sql).all(...lookup.params);
+      expect(plan.some(row => String(row.detail).includes('skills_github_repo_metrics_idx'))).toBe(true);
+    } finally { sqlite.close(); }
+  });
+
+  it('queues every stored spelling of one linked repository under a shared cooldown', async () => {
+    const f = createMigratedDb();
+    const { db, sqlite } = f;
+    try {
+      signUp(f, 'alice', 42);
+      await index(db, 'one');
+      await index(db, 'two');
+      await index(db, 'three');
+      sqlite.exec("UPDATE skills SET repo_owner='ALICE', repo_name='kit' WHERE skill_path='two'");
+      const sendBatch = vi.fn();
+      const bindings = { KV: createMemoryKv().kv, PRIORITY_INDEXING_QUEUE: { sendBatch } };
+      const submit = (name: string) => githubManagementActions.refresh(formEvent(db, 'alice',
+        { repository: 'https://github.com/' + name, refreshAuth: 'github' }, undefined, bindings));
+      expect(await submit('alice/KIT')).toMatchObject({ refresh: 'queued' });
+      expect(await submit('Alice/Kit')).toMatchObject({ status: 429 });
+      expect(sendBatch).toHaveBeenCalledOnce();
+      const [jobs] = sendBatch.mock.calls[0];
+      expect(jobs).toHaveLength(2);
+      expect(jobs).toEqual(expect.arrayContaining([['Alice','Kit'], ['ALICE','kit']].map(([repoOwner,repoName]) => ({
+        body: { type: 'check_skill', repoOwner, repoName, refreshOwnerId: 42, refreshActorId: 'alice', refreshWithGithub: true },
+      }))));
+    } finally { sqlite.close(); }
+  });
+
+  it('requires a verified organization owner and an active public listing linked to that GitHub identity', async () => {
+    const f = createMigratedDb();
+    const { db, sqlite } = f;
+    const send = vi.fn();
+    const bindings = { KV: createMemoryKv().kv, PRIORITY_INDEXING_QUEUE: { send } };
+    const submit = (user: string, slug?: string) => githubManagementActions.refresh(
+      formEvent(db, user, { repository: 'https://github.com/Studio/Kit' }, slug, bindings));
+    try {
+      signUp(f, 'alice', 42);
+      signUp(f, 'member', 12);
+      sqlite.exec(`INSERT INTO organizations(id,name,slug,owner_id,github_org_id,verified_at)
+        VALUES ('o','Studio','studio','alice',200,1);
+        INSERT INTO org_members(org_id,user_id,role) VALUES ('o','alice','owner'),('o','member','member')`);
+      await index(db, '', 'Studio', 200, 'Organization');
+      expect(await submit('alice')).toMatchObject({ status: 403 });
+      expect(await submit('member', 'studio')).toMatchObject({ status: 403 });
+      for (const field of ["visibility='private'", "visibility='unlisted'", "github_hidden_visibility='public'",
+        "source_type='upload'", "tier='archived'", 'github_owner_id=201', 'org_id=NULL']) {
+        sqlite.exec(`SAVEPOINT change; UPDATE skills SET ${field}`);
+        expect(await submit('alice', 'studio')).toMatchObject({ status: 403 });
+        sqlite.exec('ROLLBACK TO change; RELEASE change');
+      }
+      sqlite.exec("INSERT INTO github_index_exclusions(repository, reason) VALUES ('studio/kit','reviewed')");
+      expect(await submit('alice', 'studio')).toMatchObject({ status: 403 });
+      sqlite.exec("DELETE FROM github_index_exclusions; UPDATE organizations SET verified_at=NULL");
+      expect(await submit('alice', 'studio')).toMatchObject({ status: 403 });
+      sqlite.exec('UPDATE organizations SET verified_at=1');
+      expect(send).not.toHaveBeenCalled();
+      expect(await submit('alice', 'studio')).toMatchObject({ refresh: 'queued' });
+      expect(send).toHaveBeenCalledWith({
+        type: 'check_skill', repoOwner: 'Studio', repoName: 'Kit', refreshOwnerId: 200, refreshOrgId: 'o', refreshActorId: 'alice', refreshWithGithub: false,
+      });
     } finally { sqlite.close(); }
   });
 });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { enhance } from '$app/forms';
   import { useI18n } from '$lib/i18n/runtime';
   import { rightsCopy } from '$lib/i18n/rights';
@@ -6,12 +7,14 @@
   import SettingsSection from './SettingsSection.svelte';
 
   type ClaimOutcome = 'forbidden' | 'invalid' | 'denied' | 'verifyError' | 'linked' | 'noMatches';
+  type RefreshOutcome = 'forbidden' | 'invalid' | 'notLinked' | 'rateLimited' | 'unavailable' | 'queued';
   type PreferenceOutcome = 'forbidden' | 'invalidVisibility' | 'saved';
 
   interface Props {
     indexDefault: 'public' | 'private';
     form?: {
       claim?: ClaimOutcome;
+      refresh?: RefreshOutcome;
       preference?: PreferenceOutcome;
       repository?: string;
     } | null;
@@ -20,28 +23,22 @@
   const i18n = useI18n();
   const copy = $derived(rightsCopy[i18n.locale()]);
 
-  let selectedVisibility = $state<'public' | 'private'>('public');
-  let repository = $state('');
-  let savingDefault = $state(false);
-  let claiming = $state(false);
+  let selectedVisibility = $derived(indexDefault);
+  let repository = $state(untrack(() => form?.repository ?? ''));
+  let pending = $state<'preference' | 'claim' | 'refresh' | null>(null);
+  let edited = $state(false);
   let preferenceNetworkError = $state(false);
-  let claimNetworkError = $state(false);
-
-  $effect(() => {
-    selectedVisibility = indexDefault;
-  });
-
-  $effect(() => {
-    if (form?.repository && !repository) {
-      repository = form.repository;
-    }
-  });
+  let repositoryNetworkError = $state<'verifyError' | 'refreshUnavailable' | null>(null);
 
   const isPreferenceError = $derived(
     preferenceNetworkError || (form?.preference !== undefined && form.preference !== 'saved')
   );
-  const isClaimError = $derived(
-    claimNetworkError || (form?.claim !== undefined && form.claim !== 'linked' && form.claim !== 'noMatches')
+  const repositoryFeedback = $derived(
+    edited || pending ? undefined : repositoryNetworkError ?? form?.claim
+      ?? (form?.refresh === 'unavailable' ? 'refreshUnavailable' : form?.refresh)
+  );
+  const isRepositoryError = $derived(
+    repositoryFeedback !== 'linked' && repositoryFeedback !== 'noMatches' && repositoryFeedback !== 'queued'
   );
 </script>
 
@@ -50,10 +47,10 @@
     method="POST"
     action="?/indexDefault"
     aria-label={copy.future}
-    aria-busy={savingDefault}
+    aria-busy={pending === 'preference'}
     use:enhance={({ cancel }) => {
-      if (savingDefault) { cancel(); return; }
-      savingDefault = true;
+      if (pending) { cancel(); return; }
+      pending = 'preference';
       preferenceNetworkError = false;
       return async ({ result, update }) => {
         try {
@@ -63,18 +60,18 @@
             await update({ reset: false });
           }
         } finally {
-          savingDefault = false;
+          pending = null;
         }
       };
     }}
   >
     <label for="index-visibility">{copy.future}</label>
     <div class="controls">
-      <select id="index-visibility" name="visibility" bind:value={selectedVisibility} disabled={savingDefault}>
+      <select id="index-visibility" name="visibility" bind:value={selectedVisibility} disabled={pending !== null}>
         <option value="public">{copy.public}</option>
         <option value="private">{copy.private}</option>
       </select>
-      <Button variant="cute-secondary" size="sm" type="submit" disabled={savingDefault}>{copy.save}</Button>
+      <Button variant="cute-secondary" size="sm" type="submit" disabled={pending !== null}>{copy.save}</Button>
     </div>
     {#if preferenceNetworkError}
       <p class="feedback error" role="alert">{copy.verifyError}</p>
@@ -88,49 +85,65 @@
   <form
     method="POST"
     action="?/claim"
-    aria-label={copy.claim}
-    aria-busy={claiming}
-    use:enhance={({ cancel }) => {
-      if (claiming) { cancel(); return; }
-      claiming = true;
-      claimNetworkError = false;
+    aria-label={copy.repository}
+    aria-busy={pending === 'claim' || pending === 'refresh'}
+    use:enhance={({ action, cancel }) => {
+      if (pending) { cancel(); return; }
+      const refreshing = action.searchParams.has('/refresh');
+      pending = refreshing ? 'refresh' : 'claim';
+      repositoryNetworkError = null;
+      edited = false;
       return async ({ result, update }) => {
         try {
           if (result.type === 'error') {
-            claimNetworkError = true;
+            repositoryNetworkError = refreshing ? 'refreshUnavailable' : 'verifyError';
           } else {
-            if (result.type === 'success' && result.data && 'claim' in result.data && result.data.claim === 'linked') {
-              repository = '';
-            }
-            await update({ reset: false });
+            // Keep the URL for a follow-up refresh. Only linking changes the list immediately.
+            await update({ reset: false, invalidateAll: !refreshing });
           }
         } finally {
-          claiming = false;
+          pending = null;
         }
       };
     }}
   >
-    <label for="claim-repository">{copy.claim}</label>
+    <label for="claim-repository">{copy.repository}</label>
     <div class="controls">
       <input
         id="claim-repository"
         name="repository"
         type="url"
         bind:value={repository}
+        oninput={() => { edited = true; }}
+        aria-describedby="github-repository-help"
         placeholder="https://github.com/owner/repo"
         autocorrect="off"
         autocapitalize="none"
         spellcheck="false"
-        disabled={claiming}
+        disabled={pending !== null}
         required
       />
-      <Button variant="cute-secondary" size="sm" type="submit" disabled={claiming}>{copy.link}</Button>
+      <div class="actions">
+        <Button variant="cute-secondary" size="sm" type="submit" disabled={pending !== null}>{copy.link}</Button>
+        <Button
+          variant="cute-secondary"
+          size="sm"
+          type="submit"
+          formaction="?/refresh"
+          name="refreshAuth"
+          value="github"
+          aria-describedby="github-refresh-authorization"
+          disabled={pending !== null}
+        >
+          {pending === 'refresh' ? copy.requesting : copy.refresh}
+        </Button>
+      </div>
     </div>
-    {#if claimNetworkError}
-      <p class="feedback error" role="alert">{copy.verifyError}</p>
-    {:else if form?.claim}
-      <p class="feedback" class:error={isClaimError} class:success={form.claim === 'linked'} role={isClaimError ? 'alert' : 'status'}>
-        {copy[form.claim]}
+    <p id="github-refresh-authorization" class="feedback authorization">{copy.refreshAuthorization}</p>
+    <p id="github-repository-help" class="feedback">{copy.repositoryHelp}</p>
+    {#if repositoryFeedback}
+      <p class="feedback" class:error={isRepositoryError} class:success={!isRepositoryError} role={isRepositoryError ? 'alert' : 'status'}>
+        {copy[repositoryFeedback]}
       </p>
     {/if}
   </form>
@@ -147,7 +160,7 @@
     color: var(--fg-muted);
     margin-bottom: .5rem;
   }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; }
+  .controls, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; }
   select, input {
     font: inherit;
     font-size: .875rem;
@@ -173,7 +186,7 @@
     line-height: 1.5;
     color: var(--muted-foreground);
   }
-  .feedback.success { color: var(--foreground); }
+  .feedback.authorization, .feedback.success { color: var(--foreground); }
   .feedback.error { color: var(--error); }
   .support-link {
     display: inline-block;

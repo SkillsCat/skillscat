@@ -48,7 +48,7 @@ const USER_SKILLS_LINK_KO = '<a href="/user/skills">내 스킬(/user/skills)</a>
 const en = {
   privacy: {
     title: 'Privacy Policy',
-    lastUpdated: 'Last updated: December 4, 2026',
+    lastUpdated: 'Last updated: December 29, 2026',
     lead:
       'SkillsCat ("we", "our", or "us") is an open platform for discovering, sharing, and installing AI agent skills. This Privacy Policy explains how we collect, use, and safeguard your information when you use our website and services.',
     sections: [
@@ -62,7 +62,7 @@ const en = {
               '<strong>Account Information:</strong> When you sign in using GitHub OAuth, we receive account data such as your username, email address, profile image, and GitHub account identifier.',
               '<strong>Submitted Content:</strong> Skills you submit or upload, including repository URLs, uploaded SKILL.md content, companion files, and related metadata.',
               '<strong>Sharing and Collaboration Data:</strong> If you share private skills or manage organizations, we store the user IDs or email addresses needed to enforce those permissions.',
-              '<strong>User Preferences and Credentials:</strong> Your favorites, GitHub indexing visibility preferences, API token metadata, and account/session records.',
+              '<strong>User Preferences and Credentials:</strong> Your favorites, GitHub indexing visibility preferences, API token metadata, and account/session records. We store your GitHub OAuth access token to perform actions you authorize.',
             ],
           },
           {
@@ -112,7 +112,7 @@ const en = {
         title: '5. Third-Party Services',
         paragraphs: ['Our service integrates with:'],
         items: [
-          '<strong>GitHub:</strong> For OAuth authentication and repository metadata, license, or content access.',
+          '<strong>GitHub:</strong> For OAuth authentication and access to repository metadata, licenses, and content. When you click “Refresh skills” in skill settings, we may use your token and personal GitHub API quota to read only the public repository you specify for that refresh. We never use your token or quota for other users’ requests or routine automated indexing.',
           '<strong>Cloudflare:</strong> For hosting, CDN, D1, KV, R2, Queues, Cache API, and security services.',
           '<strong>OpenRouter and configured AI providers (optional):</strong> For automated skill classification and security analysis if configured.',
           '<strong>OnFire (optional):</strong> For private support, copyright, and takedown ticket portals when enabled; opening the portal shares only your SkillsCat account identifier. Submitting the support form also sends the subject and message you enter to OnFire. If verification is enabled, Cloudflare Turnstile processes browser signals for abuse prevention.',
@@ -366,7 +366,7 @@ const en = {
 const zhCN = {
   privacy: {
     title: '隐私政策',
-    lastUpdated: '最后更新：2026 年 12 月 4 日',
+    lastUpdated: '最后更新：2026 年 12 月 29 日',
     lead:
       'SkillsCat（“我们”）是一个用于发现、分享和安装 AI agent skills 的开放平台。本隐私政策说明你在使用我们的网站和服务时，我们如何收集、使用并保护你的信息。',
     sections: [
@@ -380,7 +380,7 @@ const zhCN = {
               '<strong>账号信息：</strong>当你通过 GitHub OAuth 登录时，我们会接收用户名、邮箱地址、头像和 GitHub 账号标识等信息。',
               '<strong>提交内容：</strong>你提交或上传的技能，包括仓库地址、上传的 SKILL.md 内容、配套文件及相关元数据。',
               '<strong>分享与协作数据：</strong>如果你分享私有技能或管理组织，我们会保存执行这些权限所需的用户 ID 或邮箱地址。',
-              '<strong>偏好与凭据：</strong>你的收藏、GitHub 收录可见性偏好、API Token 元数据，以及账号和会话记录。',
+              '<strong>偏好与凭据：</strong>你的收藏、GitHub 收录可见性偏好、API Token 元数据，以及账号和会话记录。我们会保存你的 GitHub OAuth 访问令牌，用于执行你授权的操作。',
             ],
           },
           {
@@ -428,7 +428,7 @@ const zhCN = {
         title: '5. 第三方服务',
         paragraphs: ['我们的服务集成了以下第三方服务：'],
         items: [
-          '<strong>GitHub：</strong>用于 OAuth 登录、仓库元数据、许可证核验和内容访问。',
+          '<strong>GitHub：</strong>用于 OAuth 登录、获取仓库元数据、核验许可证和读取内容。当你在技能管理页点击“刷新技能”时，我们可能会使用你的令牌和个人 GitHub API 额度，在本次刷新中仅读取你指定的公开仓库。我们不会将你的令牌或额度用于其他用户的请求或日常自动采集。',
           '<strong>Cloudflare：</strong>用于托管、CDN、D1、KV、R2、Queues、Cache API 以及安全服务。',
           '<strong>OpenRouter 及已配置的 AI 服务商（可选）：</strong>在启用时用于自动技能分类和安全分析。',
           '<strong>OnFire（可选）：</strong>在启用时用于提供私密的支持、版权与下架工单门户；进入门户时仅共享你的 SkillsCat 账号标识。提交站内支持表单还会将你填写的主题和正文发送给 OnFire；启用验证时，Cloudflare Turnstile 会处理浏览器信号以防止滥用。',
@@ -644,7 +644,7 @@ const zhCN = {
 const ja = {
   privacy: {
     title: 'プライバシーポリシー',
-    lastUpdated: '最終更新日: 2026年12月4日',
+    lastUpdated: '最終更新日: 2026年12月29日',
     lead:
       'SkillsCat（以下「当社」）は、AI agent skills を見つけ、共有し、インストールできるオープンプラットフォームです。このプライバシーポリシーでは、当社サイトおよびサービスの利用時に、どのような情報を収集、利用、保護するかを説明します。',
     sections: [
@@ -658,7 +658,7 @@ const ja = {
               '<strong>アカウント情報:</strong> GitHub OAuth でサインインすると、ユーザー名、メールアドレス、プロフィール画像、GitHub アカウント識別子などを受け取ります。',
               '<strong>投稿コンテンツ:</strong> 提出またはアップロードしたスキル、リポジトリ URL、SKILL.md の内容、付随ファイル、および関連メタデータ。',
               '<strong>共有とコラボレーション情報:</strong> 非公開スキルを共有したり組織を管理したりする場合、その権限を適用するために必要なユーザー ID やメールアドレスを保存します。',
-              '<strong>設定と認証情報:</strong> お気に入り、GitHub 索引の公開範囲設定、API トークンのメタデータ、アカウントおよびセッション記録。',
+              '<strong>設定と認証情報:</strong> お気に入り、GitHub 索引の公開範囲設定、API トークンのメタデータ、アカウントおよびセッション記録。当社は、お客様が許可した操作を実行するために GitHub OAuth アクセストークンを保存します。',
             ],
           },
           {
@@ -704,7 +704,7 @@ const ja = {
         title: '5. 第三者サービス',
         paragraphs: ['当サービスは次の外部サービスと連携します。'],
         items: [
-          '<strong>GitHub:</strong> OAuth 認証、リポジトリのメタデータ、ライセンス確認、および内容取得。',
+          '<strong>GitHub:</strong> OAuth 認証、リポジトリのメタデータや内容の取得、ライセンスの確認に利用します。スキル管理画面で「スキルを更新」を押すと、その更新のためにお客様のトークンと個人の GitHub API 利用枠を使い、指定された公開リポジトリのみを読み取る場合があります。他のユーザーからのリクエストや定期的な自動収集には、お客様のトークンや利用枠を使用しません。',
           '<strong>Cloudflare:</strong> ホスティング、CDN、D1、KV、R2、Queues、Cache API、およびセキュリティサービス。',
           '<strong>OpenRouter および設定された AI プロバイダー（任意）:</strong> 設定されている場合の自動スキル分類およびセキュリティ分析。',
           '<strong>OnFire（任意）:</strong> 有効な場合の著作権・掲載停止サポートポータル。ポータルを開く際は SkillsCat アカウント識別子のみを共有します。サポートフォームの送信時には入力した件名と本文も OnFire に送信します。認証が有効な場合、Cloudflare Turnstile が不正利用防止のためブラウザーのシグナルを処理します。',
@@ -916,7 +916,7 @@ const ja = {
 const ko = {
   privacy: {
     title: '개인정보 처리방침',
-    lastUpdated: '최종 업데이트: 2026년 12월 4일',
+    lastUpdated: '최종 업데이트: 2026년 12월 29일',
     lead:
       'SkillsCat(이하 "당사")는 AI agent skills를 찾고, 공유하고, 설치할 수 있는 오픈 플랫폼입니다. 이 개인정보 처리방침은 웹사이트와 서비스를 사용할 때 당사가 정보를 어떻게 수집, 사용, 보호하는지 설명합니다.',
     sections: [
@@ -930,7 +930,7 @@ const ko = {
               '<strong>계정 정보:</strong> GitHub OAuth로 로그인하면 사용자 이름, 이메일 주소, 프로필 이미지, GitHub 계정 식별자 등을 받습니다.',
               '<strong>제출한 콘텐츠:</strong> 제출하거나 업로드한 스킬, 저장소 URL, SKILL.md 내용, 부속 파일 및 관련 메타데이터.',
               '<strong>공유 및 협업 데이터:</strong> 비공개 스킬을 공유하거나 조직을 관리하는 경우, 해당 권한을 적용하는 데 필요한 사용자 ID 또는 이메일 주소를 저장합니다.',
-              '<strong>환경설정 및 자격 정보:</strong> 즐겨찾기, GitHub 색인 공개 범위 기본값, API 토큰 메타데이터, 계정 및 세션 기록.',
+              '<strong>환경설정 및 자격 정보:</strong> 즐겨찾기, GitHub 색인 공개 범위 기본값, API 토큰 메타데이터, 계정 및 세션 기록. 당사는 회원님이 승인한 작업을 수행하기 위해 GitHub OAuth 액세스 토큰을 저장합니다.',
             ],
           },
           {
@@ -976,7 +976,7 @@ const ko = {
         title: '5. 제3자 서비스',
         paragraphs: ['당사 서비스는 다음과 같은 제3자 서비스와 연동됩니다.'],
         items: [
-          '<strong>GitHub:</strong> OAuth 인증과 저장소 메타데이터, 라이선스 확인 및 콘텐츠 접근.',
+          '<strong>GitHub:</strong> OAuth 인증, 저장소 메타데이터 및 콘텐츠 조회, 라이선스 확인에 사용합니다. 스킬 관리 화면에서 ‘스킬 새로고침’을 누르면 해당 새로고침에 한해 회원님의 토큰과 개인 GitHub API 할당량을 사용하여 지정한 공개 저장소만 읽을 수 있습니다. 다른 사용자의 요청이나 정기적인 자동 수집에는 회원님의 토큰이나 할당량을 사용하지 않습니다.',
           '<strong>Cloudflare:</strong> 호스팅, CDN, D1, KV, R2, Queues, Cache API 및 보안 서비스.',
           '<strong>OpenRouter 및 구성된 AI 제공업체(선택 사항):</strong> 설정된 경우 자동 스킬 분류 및 보안 분석.',
           '<strong>OnFire(선택 사항):</strong> 활성화된 경우 비공개 지원, 저작권 및 게시 중단 티켓 포털 제공. 포털을 열 때 SkillsCat 계정 식별자만 전달됩니다. 지원 양식을 제출하면 입력한 제목과 본문도 OnFire에 전달됩니다. 인증이 활성화된 경우 Cloudflare Turnstile이 남용 방지를 위해 브라우저 신호를 처리합니다.',
