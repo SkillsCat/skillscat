@@ -37,8 +37,7 @@ import {
 export { classifyByKeywords, determineClassificationMethod };
 import {
   DEFAULT_OPENROUTER_PAID_MODEL,
-  OPENROUTER_FREE_ROUTER_MODEL,
-  getDefaultOpenRouterFreeModel,
+  HY_FLASH_MODEL,
   getOpenRouterJsonGenerationOptions,
   getOpenRouterFreePauseUntil,
   getOpenRouterFreePauseStore,
@@ -49,9 +48,11 @@ import {
   readOpenRouterChat,
   pauseOpenRouterFreeModels,
   resolveOpenRouterFreeModelCandidates,
+  shortOutputOptions,
 } from './shared/ai/openrouter';
 import { createLogger } from './shared/utils';
 import { classifyWithJev } from './shared/ai/jev-classification';
+import { isHotSkill } from './shared/ai/eligibility';
 import { guardModelInput, ModelInputUnavailable, type ModelInputGuard } from './shared/ai/model-input';
 import { buildGithubSkillR2Keys, buildUploadSkillR2Key } from '../src/lib/skill-path';
 import { invalidateCache } from '../src/lib/server/cache';
@@ -143,6 +144,7 @@ interface ClassificationSkillStorageLocation {
   skill_path: string | null;
   readme: string | null;
   tier?: SkillTier | null;
+  stars?: number | null;
   sourceHash?: string;
   legacyMarkdownHash?: string | null;
   hasKeywordCategories?: number;
@@ -178,7 +180,7 @@ async function loadClassificationSkillStorageLocations(
 
   const placeholders = skillIds.map(() => '?').join(',');
   const result = await env.DB.prepare(`
-    SELECT id, slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
+    SELECT id, slug, source_type, repo_owner, repo_name, skill_path, readme, tier, stars,
       ${STORAGE_REVISION}
     FROM skills
     WHERE id IN (${placeholders})
@@ -197,6 +199,7 @@ async function loadClassificationSkillStorageLocations(
         skill_path: row.skill_path,
         readme: row.readme,
         tier: row.tier,
+        stars: row.stars,
         sourceHash: row.sourceHash,
         legacyMarkdownHash: row.legacyMarkdownHash,
         hasKeywordCategories: row.hasKeywordCategories,
@@ -222,7 +225,7 @@ async function loadSingleStorageLocation(
   skillId: string
 ): Promise<ClassificationSkillStorageLocation | null> {
   return db.prepare(`
-    SELECT slug, source_type, repo_owner, repo_name, skill_path, readme, tier,
+    SELECT slug, source_type, repo_owner, repo_name, skill_path, readme, tier, stars,
       ${STORAGE_REVISION}
     FROM skills WHERE id = ? LIMIT 1
   `).bind(skillId).first<ClassificationSkillStorageLocation>();
@@ -369,15 +372,6 @@ export function sanitizeSkillSummary(raw: string | null | undefined): string | n
   return sanitizeSummary(raw);
 }
 
-// Short JSON completions from the free router can exhaust the entire output
-// budget on reasoning. Leave explicitly selected models and the existing
-// classification retry untouched for providers with mandatory reasoning.
-function shortFreeOutputOptions(model: string, retry = false) {
-  return !retry && normalizeOpenRouterModelId(model) === OPENROUTER_FREE_ROUTER_MODEL
-    ? { reasoning: { enabled: false } }
-    : {};
-}
-
 /**
  * Read the raw model response for bilingual introduction repair. The prompt
  * requests JSON; parsing and validation happen before anything is persisted.
@@ -405,7 +399,7 @@ async function callOpenRouterText(
         },
       ],
       ...getOpenRouterProviderRouting(model),
-      ...shortFreeOutputOptions(model),
+      ...shortOutputOptions(model),
       temperature: 0.3,
       max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     }),
@@ -416,17 +410,16 @@ async function callOpenRouterText(
 
 /**
  * Repair introductions using free candidates and the shared pause store.
- * No paid fallback is allowed for this standalone work.
+ * A null result means the pool is paused, not a generation failure.
  */
 async function generateFreeLocalizedSummaries(
   skillMdContent: string, description: string | null, env: ClassificationEnv,
   beforeRequest?: ModelInputGuard
-): Promise<Partial<Record<SummaryLocale, string>>> {
+): Promise<Partial<Record<SummaryLocale, string>> | null> {
   if (!env.OPENROUTER_API_KEY) return {};
   const store = getOpenRouterFreePauseStore(env);
-  if (await getOpenRouterFreePauseUntil(store, Date.now())) return {};
-  // FREE_MODELS historically accepted paid IDs. Summary backfill must not.
-  const models = getFreeModelCandidates(env).filter(isOpenRouterFreeModel);
+  if (await getOpenRouterFreePauseUntil(store, Date.now())) return null;
+  const models = getFreeModelCandidates(env);
   for (const model of models) {
     try {
       await beforeRequest?.();
@@ -437,7 +430,7 @@ async function generateFreeLocalizedSummaries(
       if (error instanceof ModelInputUnavailable) throw error;
       if (isOpenRouterFreePauseError(error)) {
         await pauseOpenRouterFreeModels(store, { retryAfterMs: error.retryAfterMs });
-        break;
+        return null;
       }
       log.warn(`Free introduction generation failed for ${model}`);
     }
@@ -448,7 +441,7 @@ async function generateFreeLocalizedSummaries(
 export async function generateSkillSummary(
   skillMdContent: string, description: string | null, env: ClassificationEnv
 ): Promise<string | null> {
-  return (await generateFreeLocalizedSummaries(skillMdContent, description, env)).en ?? null;
+  return (await generateFreeLocalizedSummaries(skillMdContent, description, env))?.en ?? null;
 }
 
 export interface PreloadedLocalizationState {
@@ -473,6 +466,7 @@ interface EnsureSkillSummaryParams {
   summaries?: Partial<Record<SummaryLocale, string>>;
   sourceHash?: string;
   allowGeneration?: boolean;
+  onFreePoolPaused?: () => void;
 }
 
 /**
@@ -537,7 +531,12 @@ export async function ensureSkillSummary(
             AND COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) = ?
             ${row.legacyMarkdownHash ? `AND ${LEGACY_MARKDOWN_HASH_SQL} = ?` : ''} LIMIT 1`)
           .bind(params.skillId, row.sourceHash, ...(row.legacyMarkdownHash ? [row.legacyMarkdownHash] : [])).first());
-        summaries = await generateFreeLocalizedSummaries(content, row.description, env, beforeRequest);
+        const generated = await generateFreeLocalizedSummaries(content, row.description, env, beforeRequest);
+        if (!generated) {
+          params.onFreePoolPaused?.();
+          return null;
+        }
+        summaries = generated;
       }
     }
     if (!summaries.en && !summaries['zh-CN']) {
@@ -648,8 +647,7 @@ export interface SummaryBackfillRunStats {
  * small batches; rows that fail simply get revisited on the next wrap-around.
  */
 export async function runSummaryBackfill(env: ClassificationEnv): Promise<SummaryBackfillRunStats> {
-  if (!env.OPENROUTER_API_KEY || !getFreeModelCandidates(env).some(isOpenRouterFreeModel)
-    || await getOpenRouterFreePauseUntil(getOpenRouterFreePauseStore(env), Date.now())) {
+  if (!env.OPENROUTER_API_KEY || await getOpenRouterFreePauseUntil(getOpenRouterFreePauseStore(env), Date.now())) {
     return { processed: 0, generated: 0, cursor: 0 };
   }
   const nextRun = Number(await env.KV.get('summary-backfill:next-run'));
@@ -677,11 +675,16 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
 
   let generated = 0;
   let maxRowid = cursor;
+  let processed = 0;
+  let paused = false;
 
   for (const candidate of candidates) {
     if (Date.now() - startedAt >= 20000) break;
-    maxRowid = Math.min(maxRowid, candidate.rowid);
-    if (!candidate.eligible) continue;
+    if (!candidate.eligible) {
+      maxRowid = candidate.rowid;
+      processed += 1;
+      continue;
+    }
     const preloadedLocalizations: PreloadedLocalizationState[] = [];
     if (candidate.zhSourceHash !== null || candidate.zhSummary !== null || candidate.zhNextAttemptAt !== null) {
       preloadedLocalizations.push({
@@ -703,6 +706,7 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
     }
     const summary = await ensureSkillSummary(env, {
       skillId: candidate.id,
+      onFreePoolPaused: () => { paused = true; },
       sourceHash: candidate.sourceHash,
       skillSlug: candidate.slug,
       skillMdPath: buildSummaryBackfillSkillMdPath(candidate),
@@ -723,21 +727,26 @@ export async function runSummaryBackfill(env: ClassificationEnv): Promise<Summar
         localizations: preloadedLocalizations,
       },
     });
+    // The next tick must revisit the interrupted row once the pool recovers.
+    if (paused) break;
+    maxRowid = candidate.rowid;
+    processed += 1;
     if (summary) {
       generated += 1;
     }
   }
 
-  await env.KV.put(SUMMARY_BACKFILL_CURSOR_KV_KEY, String(maxRowid));
-  return { processed: candidates.length, generated, cursor: maxRowid };
+  if (processed > 0) await env.KV.put(SUMMARY_BACKFILL_CURSOR_KV_KEY, String(maxRowid));
+  return { processed, generated, cursor: maxRowid };
 }
 
 async function callOpenRouter(
   prompt: string,
-  model: string,
+  candidates: string[],
   apiKey: string,
   retry = false
 ): Promise<ExtendedClassificationResult> {
+  const [model] = candidates;
   const response = await fetch(OPENROUTER_API_URL, {
     signal: AbortSignal.timeout(15000),
     method: 'POST',
@@ -748,7 +757,7 @@ async function callOpenRouter(
       'X-Title': 'SkillsCat Classification Worker',
     },
     body: JSON.stringify({
-      model,
+      ...(candidates.length > 1 ? { models: candidates } : { model }),
       messages: [
         {
           role: 'user',
@@ -756,13 +765,18 @@ async function callOpenRouter(
         },
       ],
       ...getOpenRouterJsonGenerationOptions(model, 'classification'),
-      ...shortFreeOutputOptions(model, retry),
+      ...shortOutputOptions(model, retry),
       ...getOpenRouterProviderRouting(model),
       max_tokens: 500,
     }),
   });
 
-  const { content } = await readOpenRouterChat(response, model);
+  const { content, usage, model: servedModel, provider } = await readOpenRouterChat(response, model);
+  if (!isOpenRouterFreeModel(model)) {
+    log.info('Paid classification usage', {
+      model: servedModel, provider, tokens: usage?.total_tokens, costUsd: usage?.cost,
+    });
+  }
   return parseClassificationResult(content);
 }
 
@@ -842,29 +856,27 @@ export function getFreeModelCandidates(env: ClassificationEnv): string[] {
   return resolveOpenRouterFreeModelCandidates(env.AI_MODEL, env.FREE_MODELS);
 }
 
-function getClassificationPaidModel(env: ClassificationEnv): string {
-  const configured = normalizeOpenRouterModelId(
-    env.CLASSIFICATION_PAID_MODEL?.trim() || DEFAULT_OPENROUTER_PAID_MODEL
-  );
-  return isOpenRouterFreeModel(configured) ? DEFAULT_OPENROUTER_PAID_MODEL : configured;
+function getClassificationPaidModels(env: ClassificationEnv): string[] {
+  const configured = normalizeOpenRouterModelId(env.CLASSIFICATION_PAID_MODEL || '');
+  if (configured) return isOpenRouterFreeModel(configured) ? [] : [configured];
+  return [DEFAULT_OPENROUTER_PAID_MODEL, HY_FLASH_MODEL];
 }
 
 /**
  * Classify skill using AI with multi-model fallback strategy:
  * 1. Try configured free candidates in order, retrying the first once
- * 2. Try TypeSafe Jev's independent category judgments when configured
- * 3. Try the configured paid model
- * 4. Fall back to keyword classification
+ * 2. Only hot skills may use paid Jev and then one price-sorted chat request
+ * 3. Fall back to keyword classification
  */
 export async function classifyWithAI(
   skillMdContent: string,
   env: ClassificationEnv,
   tags?: string[],
-  beforeRequest?: ModelInputGuard
+  beforeRequest?: ModelInputGuard,
+  allowPaidFallback = false
 ): Promise<ExtendedClassificationResult> {
   const prompt = buildClassificationPrompt(skillMdContent, tags);
-  const freeModels = getFreeModelCandidates(env).filter(isOpenRouterFreeModel);
-  const paidModel = getClassificationPaidModel(env);
+  const freeModels = getFreeModelCandidates(env);
   const now = Date.now();
   const openRouterPauseStore = getOpenRouterFreePauseStore(env);
   const freePausedUntil = await getOpenRouterFreePauseUntil(openRouterPauseStore, now);
@@ -886,7 +898,7 @@ export async function classifyWithAI(
             : `[OpenRouter] Trying free classification model: ${attempt.model}`
         );
         await beforeRequest?.();
-        return await callOpenRouter(prompt, attempt.model, env.OPENROUTER_API_KEY, attempt.retry);
+        return await callOpenRouter(prompt, [attempt.model], env.OPENROUTER_API_KEY, attempt.retry);
       } catch (error) {
         if (error instanceof ModelInputUnavailable) throw error;
         console.error(
@@ -897,7 +909,6 @@ export async function classifyWithAI(
         );
         if (isOpenRouterFreePauseError(error)) {
           await pauseOpenRouterFreeModels(openRouterPauseStore, {
-            now,
             retryAfterMs: error.retryAfterMs,
           });
           freeRateLimited = true;
@@ -911,7 +922,11 @@ export async function classifyWithAI(
     console.log(`[OpenRouter] Free classification models paused until ${new Date(freePausedUntil).toISOString()}`);
   }
 
-  // 2. Jev is a paid fallback; successful free judgments never call it.
+  if (!allowPaidFallback) {
+    return { ...classifyByKeywords(skillMdContent, tags), usedKeywordFallback: true };
+  }
+
+  // Jev is a paid fallback; successful free judgments never call it.
   try {
     const result = await classifyWithJev(skillMdContent, tags || [], env, beforeRequest);
     if (result) return result;
@@ -920,19 +935,19 @@ export async function classifyWithAI(
     log.warn('TypeSafe classification unavailable; using existing classification fallback');
   }
 
-  // 3. Use the configured paid model after free candidates and Jev are exhausted.
-  if (env.OPENROUTER_API_KEY) {
+  const paidModels = getClassificationPaidModels(env);
+  if (env.OPENROUTER_API_KEY && paidModels.length) {
     try {
-      console.log(`[OpenRouter] Trying paid classification model: ${paidModel}`);
+      console.log(`[OpenRouter] Trying paid classification: ${paidModels.join(', ')}`);
       await beforeRequest?.();
-      return await callOpenRouter(prompt, paidModel, env.OPENROUTER_API_KEY);
+      return await callOpenRouter(prompt, paidModels, env.OPENROUTER_API_KEY);
     } catch (error) {
       if (error instanceof ModelInputUnavailable) throw error;
       console.error('[OpenRouter] Paid classification model failed:', error);
     }
   }
 
-  // 4. Final fallback to keyword classification
+  // Final fallback to keyword classification
   if (freeRateLimited) {
     console.log('[Fallback] Free classification models are rate limited, using keyword classification');
   } else {
@@ -977,8 +992,8 @@ function writeClassificationBatchMetric(
     env.CLASSIFICATION_ANALYTICS.writeDataPoint({
       blobs: [
         preloadStatus,
-        getFreeModelCandidates(env).find(isOpenRouterFreeModel) || getDefaultOpenRouterFreeModel(),
-        getClassificationPaidModel(env),
+        getFreeModelCandidates(env)[0],
+        getClassificationPaidModels(env).join(',') || 'disabled',
       ],
       doubles: [
         stats.total,
@@ -1032,8 +1047,9 @@ async function processMessage(
   }
 
   // Determine classification method based on hot-worthiness.
-  const resolvedTier = normalizeSkillTier(message.tier) ?? normalizeSkillTier(storage?.tier);
-  const requestedMethod = determineClassificationMethod(stars, resolvedTier);
+  // The queue can outlive a demotion. Prefer the current row over message hints.
+  const resolvedTier = normalizeSkillTier(storage?.tier) ?? normalizeSkillTier(message.tier);
+  const requestedMethod = determineClassificationMethod(storage?.stars ?? stars, resolvedTier);
   // Get SKILL.md content
   if (!storage) return null;
   const { content: skillMdContent, mismatch } = await readClassificationSource(env.R2, skillId, skillMdPath, storage);
@@ -1053,13 +1069,20 @@ async function processMessage(
   log.log(`SKILL.md content length: ${skillMdContent.length} chars`);
 
   // A queued or preloaded skill may have become private while waiting on R2.
-  const readPublicSource = () => env.DB.prepare(`SELECT COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills
+  const readPublicSource = () => env.DB.prepare(`SELECT tier, stars, classification_method,
+      COALESCE(content_hash, commit_sha, CAST(indexed_at AS TEXT)) AS sourceHash FROM skills
     WHERE id = ? AND visibility = 'public' AND github_hidden_visibility IS NULL
       ${storage.legacyMarkdownHash ? `AND ${LEGACY_MARKDOWN_HASH_SQL} = ?` : ''} LIMIT 1`)
-    .bind(skillId, ...(storage.legacyMarkdownHash ? [storage.legacyMarkdownHash] : [])).first<{ sourceHash: string }>();
+    .bind(skillId, ...(storage.legacyMarkdownHash ? [storage.legacyMarkdownHash] : [])).first<{
+      sourceHash: string; stars: number | null; tier: SkillTier; classification_method: ClassificationMethod | null;
+    }>();
   const generationSource = requestedMethod === 'ai' ? await readPublicSource() : null;
   if (requestedMethod === 'ai' && storage.legacyMarkdownHash && !generationSource) return null;
   if (generationSource && storage?.sourceHash && storage.sourceHash !== generationSource.sourceHash) return null;
+  // Trending upgrades only keyword labels. A replay may find that another
+  // message has already upgraded this revision. Content updates still run.
+  if (isReclassification && (generationSource?.classification_method === 'ai'
+    || generationSource?.classification_method === 'direct')) return null;
   const sourceHash = generationSource?.sourceHash ?? storage?.sourceHash;
   if (!storage.sourceHash && !await matchesSourceContent(skillMdContent, sourceHash)) {
     throw new Error('Stored SKILL.md does not match the current revision');
@@ -1071,8 +1094,10 @@ async function processMessage(
     log.log(`Starting AI classification for ${skillId}`);
     const checkRevision = guardModelInput(async () => (await readPublicSource())?.sourceHash === generationSource.sourceHash);
     try {
-      result = await classifyWithAI(skillMdContent, env, tags, checkRevision);
+      const allowPaidFallback = isHotSkill(generationSource.tier, generationSource.stars ?? 0);
+      result = await classifyWithAI(skillMdContent, env, tags, checkRevision, allowPaidFallback);
       await checkRevision();
+      if (result.usedKeywordFallback && isReclassification && storage.hasKeywordCategories) return null;
       if (result.usedKeywordFallback) method = 'keyword';
     } catch (error) {
       if (!(error instanceof ModelInputUnavailable)) throw error;

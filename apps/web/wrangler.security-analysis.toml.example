@@ -3,8 +3,8 @@
 # GitHub API 鉴权请通过 wrangler secret 设置 `GITHUB_TOKEN` 或 `GITHUB_TOKENS`
 # 消费 security-analysis 队列，并定时回补 dirty / missing 的安全分析状态
 #
-# 常规打标优先使用 OpenRouter 免费模型，不可用后回退 Jev（可选 TYPESAFE_API_KEY）。
-# premium 仍由 OpenRouter 多轮复核；DeepSeek V4.1 Flash 路由 GMICloud（允许 fallback）。
+# 常规打标优先使用免费模型。仅热门可以回退付费 Decisions / Jev，其他等级限流时延后。
+# Premium 多轮复核使用独立模型。1214 选择最低价端点，禁用供应商回退。
 
 name = "skillscat-security-analysis"
 main = "workers/security-analysis.ts"
@@ -54,8 +54,7 @@ script_name = "skillscat-state"
 TYPESAFE_MODEL = "jev-1.16.0"
 SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
 SECURITY_DECISION_MODELS = "nvidia/nemotron-3.5-decision-8b:free,antdigital/lingdt-decision-fast-1.0:free,perplexity/guardian-1-decider"
-SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-SECURITY_FREE_MODELS = "openrouter/free"
+SECURITY_FREE_MODEL = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_MAX_AI_FILES = "8"
 SECURITY_MAX_AI_TEXT_BYTES = "48000"
@@ -101,8 +100,7 @@ script_name = "skillscat-state-production"
 TYPESAFE_MODEL = "jev-1.16.0"
 SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
 SECURITY_DECISION_MODELS = "nvidia/nemotron-3.5-decision-8b:free,antdigital/lingdt-decision-fast-1.0:free,perplexity/guardian-1-decider"
-SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-SECURITY_FREE_MODELS = "openrouter/free"
+SECURITY_FREE_MODEL = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_MAX_AI_FILES = "8"
 SECURITY_MAX_AI_TEXT_BYTES = "48000"

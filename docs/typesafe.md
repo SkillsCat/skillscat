@@ -24,7 +24,11 @@ VirusTotal 在领取任务、查询文件摘要和上传前复核公开状态，
 | `TYPESAFE_API_KEY` | 可选的服务端 secret；在 classification 和 security-analysis 两个 Worker 上分别配置 |
 | `TYPESAFE_MODEL` | 默认 `jev-1.16.0`（LTSafe 24 个月支持），固定版本便于比较打标结果；可以显式覆盖 |
 | `SECURITY_DECISION_MODEL` / `SECURITY_DECISION_MODELS` | 可选的 OpenRouter Decisions 候选池（如 `perplexity/pplx-decider-v1.3:free`、`nvidia/nemotron-3.5-decision-8b:free`、`antdigital/lingdt-decision-fast-1.0:free`、`perplexity/guardian-1-decider`），调用 `POST /api/v1/decisions` |
-| `OPENROUTER_API_KEY` | 常规任务优先使用免费模型；也用于 OpenRouter Decisions 分诊及 `deepseek/deepseek-v4.1-flash-1214` 深度代码复核与摘要生成 |
+| `OPENROUTER_API_KEY` | 用于免费候选、热门任务的付费回退、OpenRouter Decisions 及 Premium 安全复核 |
+| `AI_MODEL` / `FREE_MODELS` | 分类和简介修复的免费聊天候选，示例使用 `openrouter/free` 和 `google/gemma-4-31b-it:free` |
+| `CLASSIFICATION_PAID_MODEL` | 可选，指定单一付费分类模型。未设置使用下文的双模型比价。填入免费 ID 会禁用付费聊天回退 |
+| `SECURITY_FREE_MODEL` / `SECURITY_FREE_MODELS` | 常规安全复核的免费聊天候选 |
+| `SECURITY_PREMIUM_MODEL` | 独立的 Premium 安全复核模型，示例使用 `deepseek/deepseek-v4.1-flash-1214` |
 
 本地使用 `.dev.vars`；Worker 示例配置包含基础环境和 production 的模型变量。
 初始化脚本支持读取或询问 TypeSafe key，并仅为上述两个 Worker 配置此 secret；已有
@@ -34,16 +38,29 @@ Cloudflare secrets 沿用原有保留逻辑。部署脚本按配置发现 Worker
 
 ## 路由与打标含义
 
-- 分类保留 frontmatter 直接匹配及 hot-worthiness 门槛。需要 AI 的任务先调用 OpenRouter
-  免费候选池，保留首个免费模型的一次重试。免费结果有效即返回，不调用 Jev。
-  免费候选失败、限流或冷却中时才尝试 Jev；Jev 也无法判断后，使用已有的付费分类模型，
-  最后回退关键词。仅 `openrouter/free` 或 `:free` 模型视为免费。
+- 常规付费资格沿用热度规则。排除 archived，当前 D1 等级为 hot 或 star 数达到
+  `TIER_CONFIG.hot.minStars`（1000）即可。未达到门槛时不调用付费 Decisions、Jev 或付费聊天。
+  榜首、举报阈值等已有 Premium 升级条件保持独立。
+- 两个 Worker 都先过滤免费聊天配置，仅保留 [OpenRouter 免费模型](https://openrouter.ai/docs/guides/routing/model-variants/free)
+  `openrouter/free` 和以 `:free` 结尾的 ID。无有效候选时使用 `openrouter/free`。
+  旧配置把付费模型写入免费池也不会调用它。
+- 分类先匹配 frontmatter，非热门走本地关键词。热门优先免费，首个免费模型可重试一次，
+  429 立即停止免费尝试。失败或冷却时可立即尝试 Jev，仍无法判断时只发一次付费聊天请求，
+  最后回退关键词。可选的重新分类失败时保留已有关键词类别。
+- 热门付费分类默认在 `deepseek/deepseek-v4.1-flash-1214` 与 `tencent/hy4.1-flash` 间
+  [按价格选择端点](https://openrouter.ai/docs/guides/routing/provider-selection#advanced-sorting-with-partition)，
+  使用 `sort.by=price`、`partition=none` 跨模型排序，关闭供应商回退和分类可选推理。
+  旧 Wrangler 配置若设置了 `CLASSIFICATION_PAID_MODEL`，删除该覆盖值即可参与双模型比价。
+  Premium 只在指定模型内选供应商。1214 及 HY4.1 Flash 都不固定供应商，报价变化无需更新 Worker。
+  可用端点受账号路由策略和可用性限制。分类日志记录付费响应返回的模型、供应商、token 和费用。
+- 独立的双语简介修复只用免费模型。遇到限流保留当前游标位置，待冷却后由定时任务继续。
+  手动 `pnpm summary:backfill` 默认免费，显式指定付费模型时仅处理公开热门技能。
+  `--dry-run` 仍会调用模型。
 - Jev 分类回退批量询问所有现有类别的独立 Noul：是否为主要或实质能力。选择概率至少
   0.8 的类别，按概率排序，最多三个。Noul 是标签成立的概率，不是类别强度，也没有独立
   confidence 字段。无足够把握的匹配则继续回退。
-- 常规安全任务优先使用 OpenRouter 免费模型的现有多阶段复核。只有免费链路不可用时才
-  尝试 Jev，不因配置中存在 TypeSafe key 就增加调用。历史配置在免费候选池中的付费 ID
-  只作为 Jev 之后的兼容回退，不能排在实际免费模型之前。
+- 常规安全任务的多阶段聊天只用免费模型。热门任务在免费链路不可用时可用付费 Decisions
+  和 Jev。已尝试 Premium 后的降级不再触发付费分析。
 - Jev 安全回退保留现有 eligibility、文件选择及输入上限，按每份可读文件的五个维度
   批量询问 Score：prompt injection、隐私外传、危险操作、供应链恶意行为、混淆逃逸；
   二进制及仅有元数据的文件不送作可读内容，也不凭其存在判恶意。
@@ -63,8 +80,9 @@ Cloudflare secrets 沿用原有保留逻辑。部署脚本按配置发现 Worker
 429/529 将 Retry-After（至少 60 秒）写入现有 KV 的独立、按模型区分的冷却键
 `typesafe:v1:paused_until:<model>`，后续任务在冷却期直接回退。不会立即反复请求 TypeSafe，
 也不与 OpenRouter 的免费额度冷却混用。免费模型限流即记录共享冷却，即使随后 Jev 成功
-也保留该冷却。OpenRouter 已暂停时跳过免费请求并尝试 Jev；Jev 不可用后遵守原有
-OpenRouter 延后机制，不借冷却期触发付费兼容候选。
+也保留该冷却。免费池暂停时，非热门安全任务或热门回退仍未能判断的任务保留
+`dirty=1` 和 `pending`，到期后由现有定时任务领取，不消耗队列重试次数。
+普通安全任务遇到 5xx、超时或无效响应时，首次失败延后一小时，重试仍失败时保留原有启发式降级。
 仅配置 Jev 或其他回退也失败时，Jev 的限流同样使安全任务保持 dirty 并延后到
 冷却结束，不会把限流期间的临时启发式判断保存为已完成扫描。
 
@@ -78,7 +96,7 @@ API 的 score 和各档概率可能分别舍入到两位小数，分布校验按
 每次实际外发前增加一次 D1 主键查询。多轮复核的读取次数随请求次数增加。分类和安全分析
 在返回结果后复核版本，简介写入时核对同一版本。每个 Jev 尝试读取一次 KV 冷却状态，
 只在限流时写入。文件继续复用已有 R2 读取。模型接入本身没有新增迁移、队列、R2 衍生对象或前台公共缓存。分类统计的迁移另见[联调记录](./search-cli-private-review-2026-12-28.md)。
-免费额度耗尽或失败仍可能产生 Jev 输入费用，需观测真实流量中的回退比例。
+热门任务耗尽免费额度或失败后可能产生付费请求，需观测真实流量中的回退比例和待处理积压。
 
 OpenRouter Chat 可能在 [HTTP 200 的正文中报告错误](https://openrouter.ai/docs/api-reference/errors)。
 客户端只提取状态码和重试时间，遇到免费模型的 429 时沿用现有冷却策略。错误响应正文可能
@@ -125,7 +143,7 @@ OpenRouter Chat 可能在 [HTTP 200 的正文中报告错误](https://openrouter
 留空沿用原路由。免费候选（如 `perplexity/pplx-decider-v1.3:free`、`nvidia/nemotron-3.5-decision-8b:free`、
 `antdigital/lingdt-decision-fast-1.0:free`）在免费聊天复核前执行初筛，共享免费池暂停期间跳过；
 付费安全专精候选（如 `perplexity/guardian-1-decider`，Qwen4 MoE 网络安全/Agent/供应链决策模型，$0.02/1M input）
-在免费聊天未能给出结果后、直连 Jev 之前执行。Premium 深度复核继续使用多轮生成式代码审计（默认 `deepseek/deepseek-v4.1-flash-1214`，不依赖 OAI/Google/Anthropic 闭源模型）。
+仅在常规热门任务的免费聊天未能给出结果后、直连 Jev 之前执行。Premium 深度复核继续使用多轮生成式代码审计（默认 `deepseek/deepseek-v4.1-flash-1214`）。
 
 每次 Decisions 请求在单次批量调用中同时发送：
 - 5 个跨文件 `Noul` 攻击手法探针（无人值守静默执行、预打包 `node_modules`/混淆载荷、远端不可信托管或链上 EtherHiding C2、凭据/Cookie/钱包窃取、跨文件欺骗）；

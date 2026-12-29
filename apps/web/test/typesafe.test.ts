@@ -141,7 +141,7 @@ describe('Jev classification routing', () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => jevResponse(body(init), {
       labels: { security: 0.98, testing: 0.95, 'code-review': 0.9, automation: 0.85, git: 0.51 },
     }));
-    const result = await classifyWithAI(files[0].content!, { ...context.env, OPENROUTER_API_KEY: 'or-key' }, ['security']);
+    const result = await classifyWithAI(files[0].content!, { ...context.env, OPENROUTER_API_KEY: 'or-key' }, ['security'], undefined, true);
     expect(result.categories).toEqual(['security', 'testing', 'code-review']);
     expect(result.confidence).toBe(0.9);
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -161,7 +161,7 @@ describe('Jev classification routing', () => {
       if (body(init).model === 'openrouter/free') return new Response('', { status: 503 });
       return openRouterResponse();
     });
-    const result = await classifyWithAI(files[0].content!, { ...env().env, OPENROUTER_API_KEY: 'or-key', AI_MODEL: 'openrouter/free', CLASSIFICATION_PAID_MODEL: 'vendor/paid' });
+    const result = await classifyWithAI(files[0].content!, { ...env().env, OPENROUTER_API_KEY: 'or-key', AI_MODEL: 'openrouter/free', CLASSIFICATION_PAID_MODEL: 'vendor/paid' }, undefined, undefined, true);
     expect(result.categories).toEqual(['security']);
     expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', 'openrouter/free', DEFAULT_TYPESAFE_MODEL, 'vendor/paid']);
   });
@@ -227,7 +227,7 @@ describe('OpenRouter Decisions security screening', () => {
       SECURITY_DECISION_MODELS: 'perplexity/guardian-1-decider',
       SECURITY_FREE_MODEL: 'openrouter/free',
       SECURITY_STABILITY_ROUNDS: '1',
-    });
+    }, undefined, true);
 
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(result?.provider).toBe('openrouter');
@@ -254,6 +254,18 @@ describe('OpenRouter Decisions security screening', () => {
     ]);
   });
 
+  it.each([429, 503])('retains a free Decisions warning after HTTP %i without retrying through paid chat', async (status) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => String(url).endsWith('/decisions')
+      ? jevResponse(body(init), { labels: { probe_credential_theft: 0.98 } })
+      : new Response(null, { status }));
+    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', {
+      ...workerEnv(),
+      SECURITY_FREE_MODELS: 'deepseek/deepseek-v4.1-flash-1214',
+    }, undefined, true);
+    expect(result?.dimensions.find((d) => d.dimension === 'privacy_exfiltration')?.score).toBeGreaterThanOrEqual(8.5);
+    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual([freeModel, 'openrouter/free']);
+  });
+
   it.each(['uncertain', 'harmful', 'malformed', 'rate limited'])('continues to multi-stage review when Decisions is %s', async (scenario) => {
     const context = workerEnv();
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
@@ -278,7 +290,7 @@ describe('OpenRouter Decisions security screening', () => {
 
   it('reserves paid Decisions for free-chat failure, and bypasses screening for partial evidence, heuristic flags and premium', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => openRouterResponse());
-    await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel));
+    await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel), undefined, true);
     await runAiPipeline([...clean, ...files], clean, runSecurityHeuristics(clean), 'free', workerEnv());
     await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', workerEnv());
     await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'premium', { ...workerEnv(), SECURITY_PREMIUM_MODEL: 'vendor/premium' });
@@ -287,7 +299,7 @@ describe('OpenRouter Decisions security screening', () => {
 
     fetch.mockClear().mockImplementation(async (url, init) => String(url).endsWith('/decisions')
       ? jevResponse(body(init)) : new Response(null, { status: 503 }));
-    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel));
+    const result = await runAiPipeline(clean, clean, runSecurityHeuristics(clean), 'free', workerEnv(paidModel), undefined, true);
     expect(result?.provider).toBe('openrouter');
     expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', paidModel]);
   });
@@ -316,11 +328,13 @@ describe('Jev security routing', () => {
     expect(result?.dimensions.find(({ dimension }) => dimension === 'privacy_exfiltration')?.score).toBe(8.2);
   });
 
-  it('uses Jev with only its key and bypasses unrelated OpenRouter cooldowns', async () => {
+  it('uses a standalone Jev key only when paid fallback is allowed', async () => {
     const context = env();
     context.values.set('openrouter:free:paused_until', String(Date.now() + 60_000));
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => jevResponse(body(init)));
-    const result = await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', context.env);
+    expect(await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', context.env)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    const result = await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', context.env, undefined, true);
     expect(result?.provider).toBe('typesafe');
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -330,7 +344,7 @@ describe('Jev security routing', () => {
       ? jevResponse(body(init), { lowConfidence: true }) : openRouterResponse());
     const result = await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', {
       ...env().env, OPENROUTER_API_KEY: 'or-key', SECURITY_STABILITY_ROUNDS: '1',
-    });
+    }, undefined, true);
     expect(result?.provider).toBe('openrouter');
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(fetch.mock.calls.every(([, init]) => body(init).model === 'openrouter/free')).toBe(true);
@@ -342,30 +356,30 @@ describe('Jev security routing', () => {
       ? jevResponse(body(init)) : new Response('', { status, headers: { 'Retry-After': '120' } }));
     const result = await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', {
       ...context.env, OPENROUTER_API_KEY: 'or-key', SECURITY_FREE_MODELS: 'vendor/paid,openrouter/free', SECURITY_STABILITY_ROUNDS: '1',
-    });
+    }, undefined, true);
     expect(result?.provider).toBe('typesafe');
     expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', DEFAULT_TYPESAFE_MODEL]);
     expect(context.values.has('openrouter:free:paused_until')).toBe(status === 429);
   });
 
-  it('preserves a configured paid fallback after free failure and uncertain Jev', async () => {
+  it.each(['503', 'malformed'])('never uses legacy paid chat after a %s free response and uncertain Jev', async (failure) => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
       if (String(url).includes('typesafe.ai')) return jevResponse(body(init), { lowConfidence: true });
-      if (body(init).model === 'openrouter/free') return new Response('', { status: 503 });
-      return openRouterResponse();
+      if (body(init).model !== 'openrouter/free') return openRouterResponse();
+      return failure === '503' ? new Response(null, { status: 503 }) : new Response('broken JSON');
     });
-    const result = await runAiPipeline(files, files, runSecurityHeuristics(files), 'free', {
-      ...env().env, OPENROUTER_API_KEY: 'or-key', SECURITY_FREE_MODELS: 'vendor/paid,openrouter/free', SECURITY_STABILITY_ROUNDS: '1',
-    });
-    expect(result?.model).toBe('vendor/paid');
-    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', DEFAULT_TYPESAFE_MODEL, ...Array(4).fill('vendor/paid')]);
+    await expect(runAiPipeline(files, files, runSecurityHeuristics(files), 'free', {
+      ...env().env, OPENROUTER_API_KEY: 'or-key', SECURITY_FREE_MODEL: 'deepseek/deepseek-v4.1-flash-1214',
+      SECURITY_FREE_MODELS: 'vendor/paid,openrouter/free', SECURITY_STABILITY_ROUNDS: '1',
+    }, undefined, true)).rejects.toThrow(failure === '503' ? '503' : 'invalid JSON');
+    expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', DEFAULT_TYPESAFE_MODEL]);
   });
 
   it('preserves queue deferral when Jev cannot decide and OpenRouter is paused', async () => {
     const context = env();
     context.values.set('openrouter:free:paused_until', String(Date.now() + 60_000));
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => jevResponse(body(init), { lowConfidence: true }));
-    await expect(runAiPipeline(files, files, runSecurityHeuristics(files), 'free', { ...context.env, OPENROUTER_API_KEY: 'or-key' }))
+    await expect(runAiPipeline(files, files, runSecurityHeuristics(files), 'free', { ...context.env, OPENROUTER_API_KEY: 'or-key' }, undefined, true))
       .rejects.toMatchObject({ status: 429, model: 'openrouter/free' });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -374,7 +388,7 @@ describe('Jev security routing', () => {
     const context = env();
     context.values.set(`typesafe:v1:paused_until:${DEFAULT_TYPESAFE_MODEL}`, String(Date.now() + 60_000));
     const fetch = vi.spyOn(globalThis, 'fetch');
-    await expect(runAiPipeline(files, files, runSecurityHeuristics(files), 'free', context.env)).rejects.toThrow(TypeSafeRateLimitError);
+    await expect(runAiPipeline(files, files, runSecurityHeuristics(files), 'free', context.env, undefined, true)).rejects.toThrow(TypeSafeRateLimitError);
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -386,6 +400,111 @@ describe('Jev security routing', () => {
     expect(result?.provider).toBe('openrouter');
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(fetch.mock.calls.every(([url]) => String(url).includes('openrouter.ai'))).toBe(true);
+  });
+
+  const premiumChat = 'deepseek/deepseek-v4.1-flash-1214';
+  const paidDecision = 'perplexity/guardian-1-decider';
+  function securityQueue(tier: string, stars = 0) {
+    const { db, sqlite } = createMigratedDb();
+    const context = env();
+    sqlite.prepare(`INSERT INTO skills (id, name, slug, readme, source_type, tier, stars, visibility, file_structure)
+      VALUES ('routing', 'Audit', 'owner/audit', ?, 'upload', ?, ?, 'public', ?)`)
+      .run(files[0].content!, tier, stars, JSON.stringify({ files: files.map(({ path, size, type }) => ({ path, size, type })) }));
+    const workerEnv: SecurityAnalysisEnv = {
+      ...context.env, DB: db, OPENROUTER_API_KEY: 'or-key',
+      SECURITY_FREE_MODEL: premiumChat, SECURITY_PREMIUM_MODEL: premiumChat,
+      SECURITY_DECISION_MODEL: paidDecision, SECURITY_STABILITY_ROUNDS: '1',
+      R2: { get: async (key: string) => ({ text: async () => key.endsWith('SKILL.md') ? files[0].content : files[1].content }) } as unknown as R2Bucket,
+    };
+    return {
+      sqlite, workerEnv, values: context.values,
+      state: () => sqlite.prepare("SELECT dirty, status, next_update_at, fail_count FROM skill_security_state WHERE skill_id='routing'").get(),
+      scan: () => sqlite.prepare("SELECT provider, model, analysis_tier FROM skill_security_scans WHERE skill_id='routing'").get(),
+      scheduled: () => securityWorker.scheduled({} as never, workerEnv, {} as never),
+      async process(requestedTier = 'free') {
+        const ack = vi.fn();
+        const retry = vi.fn();
+        const message = { id: 'routing', body: { skillId: 'routing', requestedTier, trigger: 'content_update' }, ack, retry };
+        await securityWorker.queue({ messages: [message] } as never, workerEnv, {} as never);
+        expect(ack).toHaveBeenCalledOnce();
+        expect(retry).not.toHaveBeenCalled();
+      },
+    };
+  }
+
+  it.each([
+    ['warm', 999, false], ['cool', 0, true], ['archived', 5_000, true],
+  ] as const)('waits for the free pool for %s skills, then completes on the scheduled retry', async (tier, stars, paused) => {
+    const queue = securityQueue(tier, stars);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const until = now + 120_000;
+    if (paused) queue.values.set('openrouter:free:paused_until', String(until));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
+    try {
+      await queue.process();
+      expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(paused ? [] : ['openrouter/free']);
+      expect(queue.state()).toMatchObject({ dirty: 1, status: 'pending', next_update_at: until, fail_count: 0 });
+      expect(queue.scan()).toBeUndefined();
+      fetch.mockClear().mockImplementation(async () => openRouterResponse());
+      now = until;
+      await queue.scheduled();
+      expect(queue.scan()).toMatchObject({ provider: 'openrouter', model: 'openrouter/free', analysis_tier: 'free' });
+      expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(Array(4).fill('openrouter/free'));
+    } finally { queue.sqlite.close(); }
+  });
+
+  it.each([['hot', 0], ['warm', 1_000]] as const)('allows immediate paid Decisions after 429 for %s with %i stars', async (tier, stars) => {
+    const queue = securityQueue(tier, stars);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) =>
+      String(url).endsWith('/decisions') ? jevResponse(body(init), { dangerous: true }) : new Response(null, { status: 429 }));
+    try {
+      await queue.process();
+      expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', paidDecision]);
+      expect(queue.scan()).toMatchObject({ provider: 'openrouter', analysis_tier: 'free' });
+      expect(queue.values.has('openrouter:free:paused_until')).toBe(true);
+    } finally { queue.sqlite.close(); }
+  });
+
+  it('retries a transient free failure just once without spending on a non-hot skill', async () => {
+    const queue = securityQueue('warm');
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockImplementation(async () => new Response('invalid JSON'));
+    try {
+      await queue.process();
+      expect(queue.scan()).toBeUndefined();
+      expect(queue.state()).toMatchObject({ dirty: 1, status: 'pending', fail_count: 1, next_update_at: now + 3_600_000 });
+      now += 3_600_000;
+      await queue.scheduled();
+      expect(queue.scan()).toMatchObject({ provider: 'heuristic' });
+      expect(queue.state()).toMatchObject({ dirty: 0, fail_count: 0 });
+      expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual(['openrouter/free', 'openrouter/free']);
+    } finally { queue.sqlite.close(); }
+  });
+
+  it('keeps non-hot work local with only a Jev key', async () => {
+    const queue = securityQueue('warm');
+    delete queue.workerEnv.OPENROUTER_API_KEY;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => openRouterResponse());
+    try {
+      await queue.process();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(queue.scan()).toMatchObject({ provider: 'heuristic' });
+      expect(queue.state()).toMatchObject({ dirty: 0 });
+    } finally { queue.sqlite.close(); }
+  });
+
+  it('never repeats a failed premium review through the legacy free configuration or a paid decision', async () => {
+    const queue = securityQueue('hot');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      await queue.process('premium');
+      expect(fetch.mock.calls.map(([, init]) => body(init).model)).toEqual([premiumChat, 'openrouter/free']);
+      expect(queue.scan()).toMatchObject({ provider: 'heuristic', analysis_tier: 'free' });
+    } finally { queue.sqlite.close(); }
   });
 
   it('persists the provider, model, token usage and findings through the real queue path', async () => {

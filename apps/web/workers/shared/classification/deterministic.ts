@@ -5,7 +5,7 @@ import type {
   ClassificationResult,
   SkillTier,
 } from '../types';
-import { TIER_CONFIG } from '../types';
+import { isHotSkill } from '../ai/eligibility';
 import {
   CATEGORIES,
   canonicalizeCategorySlug,
@@ -212,12 +212,7 @@ export function determineClassificationMethod(
   stars: number,
   tier?: SkillTier | null
 ): ClassificationMethod {
-  if (tier === 'hot' || stars >= TIER_CONFIG.hot.minStars) {
-    return 'ai';
-  }
-
-  // All other repos get keyword classification (never skip)
-  return 'keyword';
+  return isHotSkill(tier, stars) ? 'ai' : 'keyword';
 }
 
 export function normalizeSkillTier(tier: string | null | undefined): SkillTier | null {

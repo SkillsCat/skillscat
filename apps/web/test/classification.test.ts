@@ -44,7 +44,7 @@ describe('classification model helpers', () => {
     try {
       await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter/free', OPENROUTER_API_KEY: 'fixture' } as never);
       expect(Number(values.get('openrouter:free:paused_until'))).toBeGreaterThan(Date.now());
-      expect(request).toHaveBeenCalledTimes(2); // free, then the existing paid fallback
+      expect(request).toHaveBeenCalledTimes(1); // no paid eligibility
       expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain('fixture-echoed-source');
     } finally {
       request.mockRestore();
@@ -60,7 +60,7 @@ describe('classification model helpers', () => {
       .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{fixture-echoed-source}' } }] }));
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter/free', OPENROUTER_API_KEY: 'fixture' } as never);
+      await classifyWithAI('Example', { KV: kv, AI_MODEL: 'openrouter/free', OPENROUTER_API_KEY: 'fixture' } as never, undefined, undefined, true);
       expect(request).toHaveBeenCalledTimes(3);
       expect(errors.mock.calls.flat().map(String).join(' ')).not.toContain('fixture-echoed-source');
     } finally {
@@ -108,70 +108,33 @@ describe('classification model helpers', () => {
       } as never, {} as never);
       expect(ack).toHaveBeenCalledOnce();
       expect(request).toHaveBeenCalledTimes(3);
-      for (const [,init] of request.mock.calls) expect(JSON.parse(String(init?.body))).not.toHaveProperty('reasoning');
+      for (const [,init] of request.mock.calls.slice(0, 2)) expect(JSON.parse(String(init?.body))).not.toHaveProperty('reasoning');
       expect(sqlite.prepare('SELECT classification_method FROM skills').get()).toEqual({ classification_method: 'keyword' });
       expect(writeDataPoint.mock.calls[0][0].doubles).toEqual([1, 1, 0, 0, 0, 0, 1]);
     } finally { sqlite.close(); request.mockRestore(); errors.mockRestore(); }
   });
 
-  it('keeps explicitly configured model candidates ordered and deduplicated', () => {
+  it('filters legacy paid IDs and preserves the order of distinct free models', () => {
+    const base = { DB: {} as never, KV: {} as never, R2: {} as never };
     expect(getFreeModelCandidates({
-      DB: {} as never,
-      KV: {} as never,
-      R2: {} as never,
-      AI_MODEL: 'deepseek-v4-flash',
+      ...base, AI_MODEL: 'deepseek-v4-flash',
       FREE_MODELS: 'openrouter:free,deepseek/deepseek-v4-flash,vendor/paid-model',
-    })).toEqual([
-      'deepseek/deepseek-v4.1-flash-1214',
-      'openrouter/free',
-      'deepseek/deepseek-v4-flash',
-      'vendor/paid-model',
-    ]);
-
+    })).toEqual(['openrouter/free']);
     expect(getFreeModelCandidates({
-      DB: {} as never,
-      KV: {} as never,
-      R2: {} as never,
-      AI_MODEL: 'vendor/paid-model',
-      FREE_MODELS: 'custom/model:free,deepseek-v4-flash,openrouter:free',
-    })).toEqual([
-      'vendor/paid-model',
-      'custom/model:free',
-      'deepseek/deepseek-v4.1-flash-1214',
-      'openrouter/free',
-    ]);
+      ...base, AI_MODEL: 'vendor/paid-model',
+      FREE_MODELS: 'custom/model:free,deepseek-v4-flash, openrouter:free,openrouter/free,custom/model:free',
+    })).toEqual(['custom/model:free', 'openrouter/free']);
+    expect(getFreeModelCandidates({ ...base, AI_MODEL: 'deepseek-ai/DeepSeek-V4-Flash' })).toEqual(['openrouter/free']);
+    expect(getFreeModelCandidates(base)).toEqual(['openrouter/free']);
   });
 
-  it('keeps an explicitly configured model without falling back to defaults', () => {
-    expect(getFreeModelCandidates({
-      DB: {} as never,
-      KV: {} as never,
-      R2: {} as never,
-      AI_MODEL: 'deepseek-ai/DeepSeek-V4-Flash',
-      FREE_MODELS: '',
-    })).toEqual([
-      'deepseek-ai/DeepSeek-V4-Flash',
-    ]);
-  });
-
-  it('falls back to the default free models only when nothing is configured', () => {
-    expect(getFreeModelCandidates({
-      DB: {} as never,
-      KV: {} as never,
-      R2: {} as never,
-    })).toEqual([
-      'deepseek/deepseek-v4.1-flash-1214',
-      'openrouter/free',
-    ]);
-  });
-
-  it('uses DeepSeek V4.1 Flash 1214 as the permanent default OpenRouter model', () => {
+  it('keeps DeepSeek aliases separate from the default free router', () => {
     expect(normalizeOpenRouterModelId('deepseek-v4-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
     expect(normalizeOpenRouterModelId('deepseek-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
     expect(normalizeOpenRouterModelId('deepseek-v4.1-flash')).toBe('deepseek/deepseek-v4.1-flash-1214');
     expect(normalizeOpenRouterModelId('deepseek/deepseek-v4-flash')).toBe('deepseek/deepseek-v4-flash');
     expect(normalizeOpenRouterModelId('openrouter:free')).toBe('openrouter/free');
-    expect(getDefaultOpenRouterFreeModel()).toBe('deepseek/deepseek-v4.1-flash-1214');
+    expect(getDefaultOpenRouterFreeModel()).toBe('openrouter/free');
   });
 
   it('uses DeepSeek-compatible generation parameters', () => {
@@ -196,14 +159,16 @@ describe('classification model helpers', () => {
     });
   });
 
-  it('routes DeepSeek V4 / V4.1 Flash models to GMICloud and leaves the free pool unrouted', () => {
+  it('sorts both current paid models by price and leaves the free pool unrouted', () => {
     const gmiRouting = {
       provider: { order: ['GMICloud'], allow_fallbacks: true },
     };
-    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(gmiRouting);
+    const cheapest = { provider: { sort: { by: 'price', partition: 'none' }, allow_fallbacks: false } };
+    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(cheapest);
+    expect(getOpenRouterProviderRouting('tencent/hy4.1-flash')).toEqual(cheapest);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash-0731')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash')).toEqual(gmiRouting);
-    expect(getOpenRouterProviderRouting('deepseek-v4-flash')).toEqual(gmiRouting);
+    expect(getOpenRouterProviderRouting('deepseek-v4-flash')).toEqual(cheapest);
     expect(getOpenRouterProviderRouting('openrouter/free')).toEqual({});
     expect(getOpenRouterProviderRouting('vendor/paid-model')).toEqual({});
   });
@@ -240,7 +205,7 @@ describe('classification model helpers', () => {
         AI_MODEL: 'openrouter/free',
         FREE_MODELS: 'deepseek/deepseek-v4-flash,openrouter/free',
         CLASSIFICATION_PAID_MODEL: 'deepseek-v4-flash',
-      });
+      }, undefined, undefined, true);
 
       expect(result.categories).toEqual(['automation']);
     } finally {
@@ -262,17 +227,16 @@ describe('classification model helpers', () => {
     ]);
     expect(requestBodies[0]).toMatchObject({ reasoning: { enabled: false }, max_tokens: 500 });
     expect(requestBodies[1]).not.toHaveProperty('reasoning');
-    expect(requestBodies[2]).not.toHaveProperty('reasoning');
+    expect(requestBodies[2]).toMatchObject({ reasoning: { enabled: false } });
     expect(requestBodies[0]?.response_format).toBeUndefined();
     expect(requestBodies[1]?.response_format).toBeUndefined();
     expect(requestBodies[2]?.response_format).toEqual({ type: 'json_object' });
-    // The free pool is never routed; DeepSeek V4 Flash is pinned to GMICloud.
     expect(requestBodies[0]?.provider).toBeUndefined();
     expect(requestBodies[1]?.provider).toBeUndefined();
-    expect(requestBodies[2]?.provider).toEqual({ order: ['GMICloud'], allow_fallbacks: true });
+    expect(requestBodies[2]?.provider).toEqual({ sort: { by: 'price', partition: 'none' }, allow_fallbacks: false });
   });
 
-  it('targets the OpenRouter endpoint with attribution headers and GMICloud routing for the default model', async () => {
+  it('uses the free router with attribution even when the legacy primary is paid', async () => {
     const originalFetch = globalThis.fetch;
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       choices: [{
@@ -316,9 +280,9 @@ describe('classification model helpers', () => {
       response_format?: { type: string };
       provider?: { order: string[]; allow_fallbacks: boolean };
     };
-    expect(requestBody.model).toBe('deepseek/deepseek-v4.1-flash-1214');
-    expect(requestBody.response_format).toEqual({ type: 'json_object' });
-    expect(requestBody.provider).toEqual({ order: ['GMICloud'], allow_fallbacks: true });
+    expect(requestBody.model).toBe('openrouter/free');
+    expect(requestBody.response_format).toBeUndefined();
+    expect(requestBody.provider).toBeUndefined();
   });
 
   it('uses AI classification only for hot-worthy skills', () => {
@@ -326,6 +290,65 @@ describe('classification model helpers', () => {
     expect(determineClassificationMethod(1200, null)).toBe('ai');
     expect(determineClassificationMethod(999, null)).toBe('keyword');
     expect(determineClassificationMethod(3, 'warm')).toBe('keyword');
+    expect(determineClassificationMethod(2000, 'archived')).toBe('keyword');
+  });
+
+  it.each([
+    ['hot', 0, true], ['cold', 1000, true], ['warm', 999, false], ['cold', 0, false],
+  ] as const)('checks D1 tier %s and %i stars before spending during a pause', async (tier, stars, paid) => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv, values } = createMemoryKv();
+    values.set('openrouter:free:paused_until', String(Date.now() + 60_000));
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({
+        model: 'tencent/hy4.1-flash', provider: 'fixture', usage: { total_tokens: 128, cost: 0.00001 },
+        choices: [{ message: { content: '{"categories":["git"]}' } }],
+      }));
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const ack = vi.fn();
+    try {
+      sqlite.prepare(`INSERT INTO skills(id, name, slug, readme, tier, stars, content_hash)
+        VALUES ('s', 'Git', 'team/git', 'Git commit helper', ?, ?, 'current')`).run(tier, stars);
+      await classificationWorker.queue({ messages: [{
+        id: 'm', ack, retry: vi.fn(), body: { type: 'classify', skillId: 's', sourceHash: 'current',
+          skillMdPath: 'SKILL.md', stars: paid ? 0 : 5000, tier: paid ? 'cold' : 'hot' },
+      }] } as never, {
+        DB: db, KV: kv, R2: { get: async () => null }, OPENROUTER_API_KEY: 'fixture', INDEXNOW_ENABLED: '0',
+      } as never, {} as never);
+      expect(ack).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledTimes(paid ? 1 : 0);
+      expect(sqlite.prepare('SELECT classification_method FROM skills').get())
+        .toEqual({ classification_method: paid ? 'ai' : 'keyword' });
+      if (paid) {
+        const body = JSON.parse(String(request.mock.calls[0][1]?.body));
+        expect(body).not.toHaveProperty('model');
+        expect(body).toMatchObject({
+          models: ['deepseek/deepseek-v4.1-flash-1214', 'tencent/hy4.1-flash'],
+          provider: { sort: { by: 'price', partition: 'none' }, allow_fallbacks: false },
+          reasoning: { enabled: false }, response_format: { type: 'json_object' }, max_tokens: 500,
+        });
+        expect(info).toHaveBeenCalledWith(expect.stringContaining('Paid classification usage'), {
+          model: 'tencent/hy4.1-flash', provider: 'fixture', tokens: 128, costUsd: 0.00001,
+        });
+      }
+    } finally { info.mockRestore(); request.mockRestore(); sqlite.close(); }
+  });
+
+  it('tries the named free fallback before either paid provider, stopping immediately on success', async () => {
+    const { kv } = createMemoryKv();
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: '{"categories":["git"]}' } }] }));
+    try {
+      const result = await classifyWithAI('Git commit helper', {
+        KV: kv, AI_MODEL: 'openrouter/free', FREE_MODELS: 'google/gemma-4-31b-it:free',
+        OPENROUTER_API_KEY: 'fixture', TYPESAFE_API_KEY: 'fixture',
+      } as never, undefined, undefined, true);
+      expect(result.categories).toEqual(['git']);
+      expect(request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model))
+        .toEqual(['openrouter/free', 'openrouter/free', 'google/gemma-4-31b-it:free']);
+    } finally { request.mockRestore(); }
   });
 });
 
@@ -666,7 +689,7 @@ describe('classification queue preloading', () => {
       messages: Array<{ content: string }>;
     };
     expect(requestBody).toMatchObject({
-      model: 'deepseek/deepseek-v4.1-flash-1214',
+      model: 'openrouter/free',
     });
     expect(requestBody.messages[0]?.content).toContain('Use design for UI/UX direction');
     expect(requestBody.messages[0]?.content).toContain('Use embeddings only for real vector retrieval');
@@ -1052,7 +1075,7 @@ describe('classification queue preloading', () => {
 
     expect(writeDataPoint).toHaveBeenCalledTimes(1);
     expect(writeDataPoint).toHaveBeenCalledWith({
-      blobs: ['succeeded', 'openrouter/free', 'deepseek/deepseek-v4.1-flash-1214'],
+      blobs: ['succeeded', 'openrouter/free', 'deepseek/deepseek-v4.1-flash-1214,tencent/hy4.1-flash'],
       doubles: [2, 2, 0, 0, 1, 0, 1],
       indexes: ['classification-batch'],
     });
@@ -1387,6 +1410,27 @@ describe('validated bilingual introduction generation', () => {
       await runSummaryBackfill(env);
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally { fetch.mockRestore(); sqlite.close(); }
+  });
+
+  it('resumes at the interrupted introduction without treating a shared 429 as a content failure', async () => {
+    const { env, sqlite, values } = setup();
+    sqlite.exec(`INSERT INTO skills (id, name, slug, readme, content_hash, indexed_at)
+      SELECT 'second', 'Second', 'owner/second', '# Another skill', 'hash2', indexed_at FROM skills`);
+    const success = () => Response.json({ choices: [{ message: { content: JSON.stringify({ en, 'zh-CN': zh }) } }] });
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(success())
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '120' } }))
+      .mockResolvedValueOnce(success());
+    try {
+      expect(await runSummaryBackfill(env)).toEqual({ processed: 1, generated: 1, cursor: 2 });
+      expect(sqlite.prepare("SELECT count(*) AS n FROM skill_localizations WHERE skill_id='skill-1'").get()).toEqual({ n: 0 });
+      expect((await runSummaryBackfill(env)).processed).toBe(0);
+      expect(request).toHaveBeenCalledTimes(2);
+      values.delete('openrouter:free:paused_until');
+      expect(await runSummaryBackfill(env)).toEqual({ processed: 1, generated: 1, cursor: 1 });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(sqlite.prepare("SELECT summary FROM skills WHERE id='skill-1'").get()).toEqual({ summary: en });
+    } finally { request.mockRestore(); sqlite.close(); }
   });
 
   it('reuses preloaded summaries and rechecks only the public revision immediately before inference', async () => {

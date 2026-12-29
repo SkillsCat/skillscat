@@ -4,33 +4,32 @@ const OPENROUTER_FREE_PAUSE_KEY = 'openrouter:free:paused_until';
 const DEFAULT_OPENROUTER_FREE_PAUSE_MS = 15 * 60 * 1000;
 const MAX_OPENROUTER_ERROR_LOG_CHARS = 1_000;
 export const OPENROUTER_FREE_ROUTER_MODEL = 'openrouter/free';
-export const DEFAULT_OPENROUTER_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
 export const DEFAULT_OPENROUTER_PAID_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
+export const HY_FLASH_MODEL = 'tencent/hy4.1-flash';
 
 type OpenRouterJsonTask = 'classification' | 'security';
 
 /**
  * Models known to support OpenAI-compatible JSON object mode, matched
- * case-insensitively. Covers the DeepSeek V4 / V4.1 Flash family on OpenRouter.
+ * case-insensitively.
  */
 const JSON_OBJECT_MODEL_IDS = new Set([
   'deepseek/deepseek-v4-flash',
   'deepseek/deepseek-v4-flash-0731',
   'deepseek/deepseek-v4.1-flash',
   'deepseek/deepseek-v4.1-flash-1017',
-  'deepseek/deepseek-v4.1-flash-1214',
+  DEFAULT_OPENROUTER_PAID_MODEL,
+  HY_FLASH_MODEL,
 ]);
 
 /**
- * DeepSeek V4 / V4.1 Flash variants that should be routed to GMICloud on OpenRouter
- * (discounted serving, with fallbacks allowed), matched case-insensitively on the normalized model ID.
+ * Preserve routing for explicit legacy Flash versions.
  */
 const GMI_CLOUD_ROUTED_MODEL_IDS = new Set([
   'deepseek/deepseek-v4-flash',
   'deepseek/deepseek-v4-flash-0731',
   'deepseek/deepseek-v4.1-flash',
   'deepseek/deepseek-v4.1-flash-1017',
-  'deepseek/deepseek-v4.1-flash-1214',
 ]);
 
 export function getOpenRouterJsonGenerationOptions(
@@ -48,13 +47,29 @@ export function getOpenRouterJsonGenerationOptions(
   return options;
 }
 
+// Reserve short classification and summary budgets for the answer. The free
+// router's retry stays compatible with providers that require reasoning.
+export function shortOutputOptions(model: string, retry = false) {
+  return !retry && [OPENROUTER_FREE_ROUTER_MODEL, DEFAULT_OPENROUTER_PAID_MODEL, HY_FLASH_MODEL].includes(model)
+    ? { reasoning: { enabled: false } }
+    : {};
+}
+
 /**
- * OpenRouter provider routing for the request body. DeepSeek V4 Flash models
- * are pinned to GMICloud (with fallbacks allowed) to use the discounted SKU;
- * every other model — notably the `openrouter/free` pool — gets no routing.
+ * Compare all eligible endpoints by price, even across models. The default
+ * partition would exhaust the first model before considering a cheaper one.
  */
 export function getOpenRouterProviderRouting(model: string): Record<string, unknown> {
-  if (!GMI_CLOUD_ROUTED_MODEL_IDS.has(normalizeOpenRouterModelId(model).toLowerCase())) {
+  const normalized = normalizeOpenRouterModelId(model).toLowerCase();
+  if (normalized === DEFAULT_OPENROUTER_PAID_MODEL || normalized === HY_FLASH_MODEL) {
+    return {
+      provider: {
+        sort: { by: 'price', partition: 'none' },
+        allow_fallbacks: false,
+      },
+    };
+  }
+  if (!GMI_CLOUD_ROUTED_MODEL_IDS.has(normalized)) {
     return {};
   }
 
@@ -122,7 +137,7 @@ export async function readOpenRouterChat(response: Response, model: string) {
     throw new Error('OpenRouter returned no content before the output limit');
   }
   if (!content) throw new Error('OpenRouter returned no content');
-  return { content, usage: payload.usage };
+  return { content, usage: payload.usage, model: payload.model, provider: payload.provider };
 }
 
 function extractOpenRouterTextContent(payload: OpenRouterResponse): string | null {
@@ -189,29 +204,28 @@ export function normalizeOpenRouterModelId(model: string): string {
     normalized === 'deepseek-v4.1-flash' ||
     normalized === 'deepseek-v4.1-flash-1214'
   ) {
-    return DEFAULT_OPENROUTER_MODEL;
+    return DEFAULT_OPENROUTER_PAID_MODEL;
   }
   return normalized;
 }
 
 export function getDefaultOpenRouterFreeModel(): string {
-  return DEFAULT_OPENROUTER_MODEL;
+  return OPENROUTER_FREE_ROUTER_MODEL;
 }
 
 export function getDefaultOpenRouterFreeModels(): string[] {
-  return [DEFAULT_OPENROUTER_MODEL, OPENROUTER_FREE_ROUTER_MODEL];
+  return [getDefaultOpenRouterFreeModel()];
 }
 
 export function resolveOpenRouterFreeModelCandidates(
   primaryModel: string | undefined,
   additionalModels: string | undefined
 ): string[] {
-  // Explicit configuration is authoritative: the primary model and every
-  // FREE_MODELS entry are kept as-is (no OpenRouter `:free` whitelist), so
-  // non-OpenRouter gateways like GMI Cloud can use their own model IDs.
+  // Old Wrangler files put paid IDs in both free settings. Never let those
+  // bypass the free route, even when no other model was configured.
   const configured = [primaryModel || '', ...(additionalModels || '').split(',')]
     .map(normalizeOpenRouterModelId)
-    .filter(Boolean);
+    .filter(isOpenRouterFreeModel);
 
   return configured.length > 0
     ? Array.from(new Set(configured))

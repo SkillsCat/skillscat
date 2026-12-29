@@ -145,7 +145,7 @@ describe('non-public content stays local in background workers', () => {
     }
   );
 
-  it('accepts matching indexed content and replays the same suggestion without duplicating it', async () => {
+  it('accepts matching content and skips a completed upgrade when the message is replayed', async () => {
     const { sqlite, env, batch, message } = setup('public');
     const sourceHash = await computeSha256Hex('Notes for reviewing a project.');
     sqlite.prepare("UPDATE skills SET content_hash = ? WHERE id = 'one'").run(sourceHash);
@@ -158,8 +158,13 @@ describe('non-public content stays local in background workers', () => {
     try {
       await classification.queue(batch, env, {} as never);
       await classification.queue(batch, env, {} as never);
-      expect(request).toHaveBeenCalledTimes(2);
+      expect(request).toHaveBeenCalledTimes(1);
       expect(message.ack).toHaveBeenCalledTimes(2);
+      // Regular content indexing still re-evaluates prior AI labels.
+      message.body.isReclassification = false;
+      await classification.queue(batch, env, {} as never);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(message.ack).toHaveBeenCalledTimes(3);
       expect(sqlite.prepare("SELECT classification_method FROM skills WHERE id='one'").get()?.classification_method).toBe('ai');
       expect(sqlite.prepare('SELECT category_slug FROM skill_categories ORDER BY category_slug').all())
         .toEqual([{ category_slug: 'git' }, { category_slug: 'new-suggestion' }]);

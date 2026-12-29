@@ -50,21 +50,20 @@ TYPESAFE_MODEL=jev-1.13.0
 # ========== OpenRouter API (分类/常规安全优先免费、premium 复核和摘要生成) ==========
 # 获取 API Key: https://openrouter.ai/keys
 # 查看可用免费模型: https://openrouter.ai/models?q=:free
-# DeepSeek V4.1 Flash 请求已通过 provider 路由锁定 GMICloud(折扣 SKU,允许 fallback)
+# DeepSeek 1214 和 HY4.1 Flash 按价格选择端点，禁用供应商回退。
 OPENROUTER_API_KEY=
 
-# 分类依次尝试 DeepSeek V4.1 Flash 1214、OpenRouter Free
-AI_MODEL=deepseek/deepseek-v4.1-flash-1214
-FREE_MODELS=openrouter/free
-
-# 免费池都失败后使用付费模型
-CLASSIFICATION_PAID_MODEL=deepseek/deepseek-v4.1-flash-1214
+# 热门技能优先用免费模型。分类需要付费聊天时默认在 1214 与 HY4.1 Flash 间比价。
+AI_MODEL=openrouter/free
+FREE_MODELS=google/gemma-4-31b-it:free
+# 可选，固定单个付费分类模型
+# CLASSIFICATION_PAID_MODEL=tencent/hy4.1-flash
 
 # ========== Security Analysis (可选调参) ==========
-# 免费分析依次使用 DeepSeek V4.1 Flash 1214、OpenRouter Free;premium 显式使用付费模型
+# 常规安全分析只用免费聊天。仅热门可用付费 Decisions / Jev，Premium 保留深度复核。
 # SECURITY_DECISION_MODEL=perplexity/pplx-decider-v1.3:free
-SECURITY_FREE_MODEL=deepseek/deepseek-v4.1-flash-1214
-SECURITY_FREE_MODELS=openrouter/free
+SECURITY_FREE_MODEL=openrouter/free
+# SECURITY_FREE_MODELS=google/gemma-4-31b-it:free
 SECURITY_PREMIUM_MODEL=deepseek/deepseek-v4.1-flash-1214
 # SECURITY_PREMIUM_TOP_N=50
 # SECURITY_MAX_AI_FILES=8

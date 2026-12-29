@@ -44,14 +44,22 @@ describe('security analysis worker helpers', () => {
       SECURITY_PREMIUM_MODEL: 'deepseek/deepseek-v4-flash',
       SECURITY_FREE_MODEL: 'openrouter:free',
       SECURITY_FREE_MODELS: 'foo/model:free,openrouter:free,vendor/paid-model',
-    })).toEqual(['openrouter/free', 'foo/model:free', 'vendor/paid-model']);
+    })).toEqual(['openrouter/free', 'foo/model:free']);
 
     expect(getTierModelCandidates('free', {
       DB: {} as never,
       KV: {} as never,
       R2: {} as never,
       OPENROUTER_API_KEY: 'or-key',
-    })).toEqual(['deepseek/deepseek-v4.1-flash-1214', 'openrouter/free']);
+      SECURITY_FREE_MODEL: 'deepseek/deepseek-v4.1-flash-1214',
+    })).toEqual(['openrouter/free']);
+
+    expect(getTierModelCandidates('free', {
+      DB: {} as never,
+      KV: {} as never,
+      R2: {} as never,
+      OPENROUTER_API_KEY: 'or-key',
+    })).toEqual(['openrouter/free']);
 
     expect(getTierModelCandidates('premium', {
       DB: {} as never,
@@ -182,11 +190,15 @@ describe('security analysis worker helpers', () => {
     }));
   });
 
-  it('pins DeepSeek V4 / V4.1 Flash models to GMICloud and leaves the free pool unrouted', () => {
+  it('routes 1214 by price, keeps legacy DeepSeek routing and leaves the free pool unrouted', () => {
     const gmiRouting = {
       provider: { order: ['GMICloud'], allow_fallbacks: true },
     };
-    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(gmiRouting);
+    const cheapest = {
+      provider: { sort: { by: 'price', partition: 'none' }, allow_fallbacks: false },
+    };
+    expect(getOpenRouterProviderRouting('deepseek/deepseek-v4.1-flash-1214')).toEqual(cheapest);
+    expect(getOpenRouterProviderRouting('deepseek-flash')).toEqual(cheapest);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash-0731')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('deepseek/deepseek-v4-flash')).toEqual(gmiRouting);
     expect(getOpenRouterProviderRouting('openrouter/free')).toEqual({});

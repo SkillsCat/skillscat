@@ -5,8 +5,9 @@
 # AI 分类 Fallback 策略:
 # 1. OpenRouter 免费候选优先（首个重试一次），有效结果直接返回
 # 2. 免费候选不可用后用 Jev Noul 批量判断标签（可选 TYPESAFE_API_KEY）
-# 3. Jev 未配置、低置信度或失败时使用 CLASSIFICATION_PAID_MODEL（DeepSeek 路由 GMICloud）
-# 4. 最终降级到关键词分类；摘要仍由 OpenRouter 生成
+# 3. 仅热门可付费。默认在 DeepSeek 1214 与 HY4.1 Flash 间按价格选一个端点
+#    可设置 CLASSIFICATION_PAID_MODEL 固定单个模型
+# 4. 最终降级到关键词分类。独立简介修复只用免费模型
 
 name = "skillscat-classification"
 main = "workers/classification.ts"
@@ -56,9 +57,8 @@ crons = ["17 * * * *"]
 
 [vars]
 TYPESAFE_MODEL = "jev-1.16.0"
-AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-FREE_MODELS = "openrouter/free"
-CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+AI_MODEL = "openrouter/free"
+FREE_MODELS = "google/gemma-4-31b-it:free"
 INDEXNOW_ENABLED = "0"
 # Introduction repair uses free models only; no independent paid fallback.
 SUMMARY_BACKFILL_BATCH_SIZE = "40"
@@ -93,9 +93,8 @@ dataset = "skillscat_classification_batches"
 
 [env.production.vars]
 TYPESAFE_MODEL = "jev-1.16.0"
-AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-FREE_MODELS = "openrouter/free"
-CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+AI_MODEL = "openrouter/free"
+FREE_MODELS = "google/gemma-4-31b-it:free"
 INDEXNOW_ENABLED = "1"
 # Introduction repair uses free models only; no independent paid fallback.
 SUMMARY_BACKFILL_BATCH_SIZE = "40"

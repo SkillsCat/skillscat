@@ -14,6 +14,8 @@ export interface ClassificationResult {
 
 export interface OpenRouterResponse {
   id: string;
+  model?: string;
+  provider?: string;
   choices: {
     message: {
       role: string;

@@ -971,10 +971,9 @@ binding = "KV"
 id = "<your-production-kv-namespace-id>"
 
 [env.production.vars]
-AI_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+AI_MODEL = "openrouter/free"
 TYPESAFE_MODEL = "jev-1.13.0"
-FREE_MODELS = "openrouter/free"
-CLASSIFICATION_PAID_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+FREE_MODELS = "google/gemma-4-31b-it:free"
 INDEXNOW_ENABLED = "1"
 `.trim(),
   'wrangler.security-analysis.toml': `
@@ -1015,9 +1014,8 @@ script_name = "skillscat-state-production"
 
 [env.production.vars]
 # SECURITY_DECISION_MODEL = "perplexity/pplx-decider-v1.3:free"
-SECURITY_FREE_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+SECURITY_FREE_MODEL = "openrouter/free"
 TYPESAFE_MODEL = "jev-1.13.0"
-SECURITY_FREE_MODELS = "openrouter/free"
 SECURITY_PREMIUM_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 SECURITY_MAX_AI_FILES = "8"
 SECURITY_MAX_AI_TEXT_BYTES = "48000"

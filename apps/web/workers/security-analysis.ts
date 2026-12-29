@@ -11,6 +11,7 @@ import {
   assessSecurityWithDecisionModel,
   screenSecurityWithDecisionModel,
 } from './shared/ai/decision-security';
+import { isHotSkill } from './shared/ai/eligibility';
 import { getJevEndpoint, TypeSafeRateLimitError } from './shared/ai/typesafe';
 import { guardModelInput, ModelInputUnavailable, type ModelInputGuard } from './shared/ai/model-input';
 import {
@@ -89,6 +90,7 @@ const MAX_AI_TEXT_BYTES = 96_000;
 const MAX_STABILITY_ROUNDS = 3;
 const DEFAULT_HEURISTIC_THRESHOLD = 4.5;
 const DEFAULT_STABILITY_ROUNDS = 2;
+const SECURITY_AI_RETRY_MS = 60 * 60 * 1000;
 const VT_MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 // A cron invocation has 15 minutes of wall time. Leave room for the
 // in-flight item to finish without starting another slow external review.
@@ -586,7 +588,8 @@ export async function runAiPipeline(
   heuristic: ReturnType<typeof runSecurityHeuristics>,
   tier: SecurityAnalysisTier,
   env: SecurityAnalysisEnv,
-  beforeRequest?: ModelInputGuard
+  beforeRequest?: ModelInputGuard,
+  allowPaidFallback = false
 ): Promise<AiAssessmentResult | null> {
   const candidates = getTierModelCandidates(tier, env);
   if (tier === 'premium') {
@@ -629,8 +632,8 @@ export async function runAiPipeline(
     return null;
   }
 
-  // Only actual free models may run before paid decision/Jev fallbacks, even if
-  // a paid model was historically configured in SECURITY_FREE_MODEL(S).
+  // The free tier never runs paid chat, including legacy SECURITY_FREE_MODEL(S)
+  // entries that point at the same model as the premium tier.
   let freeError: unknown;
   if (env.OPENROUTER_API_KEY) {
     const pauseStore = getOpenRouterFreePauseStore(env);
@@ -649,7 +652,7 @@ export async function runAiPipeline(
         if (screened) return screened;
       }
       try {
-        const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter(isOpenRouterFreeModel), beforeRequest);
+        const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates, beforeRequest);
         if (assessment) return assessment;
       } catch (error) {
         if (error instanceof ModelInputUnavailable) throw error;
@@ -662,43 +665,26 @@ export async function runAiPipeline(
     }
   }
 
-  if (decisionModels.paid.length > 0 && !flaggedDecisionAssessment) {
+  if (allowPaidFallback && decisionModels.paid.length > 0 && !flaggedDecisionAssessment) {
     const screened = await tryDecisionCandidates(decisionModels.paid, {
       allowWhenHeuristicFlagged: true,
     });
     if (screened) return screened;
   }
 
-  let typeSafeRateLimit: TypeSafeRateLimitError | null = null;
-  if (!flaggedDecisionAssessment) {
+  // Keep a high-confidence warning even when the detailed review is unavailable.
+  if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
+  if (allowPaidFallback) {
     try {
       const assessment = await assessSecurityWithDecisionModel(allFiles, files, env, getJevEndpoint(env, beforeRequest));
       if (assessment) return assessment;
     } catch (error) {
       if (error instanceof ModelInputUnavailable) throw error;
-      if (error instanceof TypeSafeRateLimitError) typeSafeRateLimit = error;
+      if (error instanceof TypeSafeRateLimitError && !isOpenRouterFreePauseError(freeError)) throw error;
       log.warn('TypeSafe security fallback unavailable');
     }
   }
 
-  // Preserve the existing pause/deferral behavior rather than spending on a
-  // configured paid chat candidate while the free pool is paused — unless a
-  // decision model already confidently flagged a high-risk threat.
-  if (isOpenRouterFreePauseError(freeError)) {
-    if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
-    throw freeError;
-  }
-  try {
-    const assessment = await runOpenRouterPipeline(allFiles, files, heuristic, tier, env, candidates.filter((model) => !isOpenRouterFreeModel(model)), beforeRequest);
-    if (assessment) return assessment;
-  } catch (error) {
-    if (error instanceof ModelInputUnavailable) throw error;
-    if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
-    if (typeSafeRateLimit) throw typeSafeRateLimit;
-    throw error;
-  }
-  if (flaggedDecisionAssessment) return flaggedDecisionAssessment;
-  if (typeSafeRateLimit) throw typeSafeRateLimit;
   if (freeError) throw freeError;
   return null;
 }
@@ -1421,7 +1407,7 @@ async function markSecurityAnalysisBlockedForMissingContent(
     .run();
 }
 
-async function deferSecurityAnalysisForAiPause(
+async function deferSecurityAnalysis(
   db: D1Database,
   params: {
     skillId: string;
@@ -1432,6 +1418,7 @@ async function deferSecurityAnalysisForAiPause(
     premiumRequestedFingerprint: string | null;
     premiumLastAnalyzedFingerprint: string | null;
     nextAttemptAt: number;
+    failCount: number;
     now: number;
   }
 ): Promise<void> {
@@ -1453,7 +1440,7 @@ async function deferSecurityAnalysisForAiPause(
       created_at,
       updated_at
     )
-    VALUES (?, ?, 1, ?, 'pending', ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
+    VALUES (?, ?, 1, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
     ON CONFLICT(skill_id) DO UPDATE SET
       content_fingerprint = excluded.content_fingerprint,
       dirty = 1,
@@ -1464,7 +1451,7 @@ async function deferSecurityAnalysisForAiPause(
       premium_due_reason = excluded.premium_due_reason,
       premium_requested_fingerprint = excluded.premium_requested_fingerprint,
       premium_last_analyzed_fingerprint = excluded.premium_last_analyzed_fingerprint,
-      fail_count = 0,
+      fail_count = excluded.fail_count,
       last_error = NULL,
       last_error_at = NULL,
       updated_at = excluded.updated_at
@@ -1480,6 +1467,7 @@ async function deferSecurityAnalysisForAiPause(
       params.premiumDueReason,
       params.premiumRequestedFingerprint,
       params.premiumLastAnalyzedFingerprint,
+      params.failCount,
       params.now,
       params.now,
     )
@@ -1665,17 +1653,20 @@ async function processSecurityMessage(
 
   const heuristic = runSecurityHeuristics(securityFiles);
   const heuristicThreshold = parsePositiveFloat(env.SECURITY_HEURISTIC_THRESHOLD, DEFAULT_HEURISTIC_THRESHOLD);
-  const hasDecisionScreener = Boolean(
-    (env.OPENROUTER_API_KEY && (env.SECURITY_DECISION_MODEL?.trim() || env.SECURITY_DECISION_MODELS?.trim()))
-    || env.TYPESAFE_API_KEY?.trim()
-  );
   // Check after R2 reads, including for queue messages with preloaded public metadata.
   const currentPublicRevision = () => env.DB.prepare(`
-    SELECT 1 FROM skills s JOIN skill_security_state ss ON ss.skill_id = s.id
+    SELECT ss.fail_count, s.tier, s.stars FROM skills s JOIN skill_security_state ss ON ss.skill_id = s.id
     WHERE s.id = ? AND s.visibility = 'public' AND s.github_hidden_visibility IS NULL
       AND ss.content_fingerprint = ? LIMIT 1
-  `).bind(skill.id, contentFingerprint).first();
-  const stillPublic = skill.visibility === 'public' && Boolean(await currentPublicRevision());
+  `).bind(skill.id, contentFingerprint).first<{ fail_count: number; tier: string; stars: number | null }>();
+  const revision = skill.visibility === 'public' ? await currentPublicRevision() : null;
+  const stillPublic = Boolean(revision);
+  // A failed premium review may use free chat, never a second paid fallback.
+  const allowPaidFallback = requestedTier === 'free' && Boolean(revision && isHotSkill(revision.tier, revision.stars ?? 0));
+  const hasDecisionScreener = Boolean(
+    (env.OPENROUTER_API_KEY && (env.SECURITY_DECISION_MODEL?.trim() || env.SECURITY_DECISION_MODELS?.trim()))
+    || (allowPaidFallback && env.TYPESAFE_API_KEY?.trim())
+  );
   const beforeRequest = guardModelInput(currentPublicRevision);
   const aiEligible = stillPublic && (!heuristic.pureText
     || heuristic.hasBundledDependencies
@@ -1730,7 +1721,7 @@ async function processSecurityMessage(
 
   if (executedTier === 'free' && aiEligible && aiFiles.length > 0) {
     try {
-      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'free', env, beforeRequest);
+      aiResult = await runAiPipeline(securityFiles, aiFiles, heuristic, 'free', env, beforeRequest, allowPaidFallback);
       await beforeRequest();
     } catch (aiError) {
       if (aiError instanceof ModelInputUnavailable) {
@@ -1738,12 +1729,23 @@ async function processSecurityMessage(
         // The outstanding lease stays dirty for a fresh local or public scan.
         return;
       }
-      if (!await currentPublicRevision()) return;
-      if (isOpenRouterFreePauseError(aiError) || aiError instanceof TypeSafeRateLimitError) {
-        const freePauseUntil = aiError instanceof TypeSafeRateLimitError
-          ? Date.now() + aiError.retryAfterMs
-          : await pauseOpenRouterFreeModels(openRouterPauseStore, { now, retryAfterMs: aiError.retryAfterMs });
-        await deferSecurityAnalysisForAiPause(env.DB, {
+      const current = await currentPublicRevision();
+      if (!current) return;
+      let nextAttemptAt: number | null = null;
+      let failCount = current.fail_count;
+      if (isOpenRouterFreePauseError(aiError)) {
+        nextAttemptAt = await pauseOpenRouterFreeModels(openRouterPauseStore, { now, retryAfterMs: aiError.retryAfterMs });
+      } else if (aiError instanceof TypeSafeRateLimitError) {
+        nextAttemptAt = Date.now() + aiError.retryAfterMs;
+      } else if (requestedTier === 'free' && failCount === 0
+        && (!(aiError instanceof OpenRouterApiError) || aiError.status === 408 || aiError.status >= 500)) {
+        // Give transient outages and invalid generations one scheduled retry for
+        // this revision before accepting the existing heuristic-only fallback.
+        nextAttemptAt = Date.now() + SECURITY_AI_RETRY_MS;
+        failCount += 1;
+      }
+      if (nextAttemptAt !== null) {
+        await deferSecurityAnalysis(env.DB, {
           skillId: skill.id,
           contentFingerprint,
           reportCount: reportSummary.openSecurityReportCount,
@@ -1751,10 +1753,11 @@ async function processSecurityMessage(
           premiumDueReason,
           premiumRequestedFingerprint,
           premiumLastAnalyzedFingerprint,
-          nextAttemptAt: freePauseUntil,
+          nextAttemptAt,
+          failCount,
           now,
         });
-        log.log(`Paused free security AI for ${skill.id} until ${new Date(freePauseUntil).toISOString()}`);
+        log.log(`Deferred security AI for ${skill.id} until ${new Date(nextAttemptAt).toISOString()}`);
         return;
       }
       log.error(`AI pipeline degraded to heuristic-only for ${skill.id}:`, aiError);
