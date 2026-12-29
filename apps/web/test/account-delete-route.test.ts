@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMigratedDb } from './helpers/migrated-db';
 
 const mocks = vi.hoisted(() => ({
   deleteSkillArtifactsAndInvalidateCaches: vi.fn(),
   invalidateOpenClawSkillCaches: vi.fn(),
 }));
+
+vi.mock('$lib/server/cache', () => ({ invalidateCache: vi.fn() }));
 
 vi.mock('$lib/server/skill/delete', () => ({
   deleteSkillArtifactsAndInvalidateCaches: mocks.deleteSkillArtifactsAndInvalidateCaches,
@@ -138,7 +141,111 @@ function confirmAccount(id?: string) {
   });
 }
 
+function ownershipFixture() {
+  const { db, sqlite, queries } = createMigratedDb();
+  sqlite.exec(`
+    INSERT INTO user(id,name,email,email_verified,created_at,updated_at) VALUES
+      ('a','Alice','a@example.test',1,1,1),('b','Bob','b@example.test',1,1,1),
+      ('c','Cat','c@example.test',1,1,1);
+    INSERT INTO organizations(id,name,slug,owner_id) VALUES
+      ('one','One','one','a'),('two','Two','two','a'),('three','Three','three','b');
+    INSERT INTO org_members(org_id,user_id,role) VALUES
+      ('one','a','owner'),('one','b','member'),('two','a','owner'),
+      ('three','b','owner'),('three','a','owner');
+    INSERT INTO notifications(id,user_id,type,title,metadata) VALUES
+      ('transfer','c','org_invite','Transfer','{"orgId":"one","inviterId":"a"}'),
+      ('removed','c','org_invite','Removed','{"orgId":"two"}'),
+      ('co-owner','c','org_invite','Co-owner','{"orgId":"three","inviterId":"a"}'),
+      ('keep','c','org_invite','Keep','{"orgId":"three","inviterId":"b"}'),
+      ('old','c','org_invite','Old','malformed');
+  `);
+  const perform = async () => {
+    const { DELETE } = await import('../src/routes/api/account/+server');
+    return DELETE({
+      request: confirmAccount('a'),
+      locals: { auth: async () => ({ user: { id: 'a' } }) },
+      platform: { env: { DB: db } },
+    } as never);
+  };
+  return { sqlite, queries, perform };
+}
+
 describe('account deletion organization ownership', () => {
+  it('retires invitations on transfer, dissolution and co-owner departure using indexed lookups', async () => {
+    const { sqlite, queries, perform } = ownershipFixture();
+    expect((await perform()).status).toBe(200);
+    expect(sqlite.prepare('SELECT id, owner_id FROM organizations ORDER BY id').all())
+      .toEqual([{ id: 'one', owner_id: 'b' }, { id: 'three', owner_id: 'b' }]);
+    expect(sqlite.prepare("SELECT role FROM org_members WHERE org_id='one' AND user_id='b'").get())
+      .toEqual({ role: 'owner' });
+    expect(sqlite.prepare('SELECT id FROM notifications WHERE processed=0 ORDER BY id').all())
+      .toEqual([{ id: 'keep' }, { id: 'old' }]);
+    expect(sqlite.prepare('SELECT count(*) n FROM notifications WHERE processed=1 AND read=1 AND processed_at IS NOT NULL').get()).toEqual({ n: 3 });
+    const writes = queries.filter(({ sql }) => sql.includes('UPDATE notifications'));
+    expect(writes).toHaveLength(2);
+    for (const { sql, params } of writes) {
+      const plan = JSON.stringify(sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all(...params));
+      expect(plan).toContain('notifications_pending_org_idx');
+      expect(plan).not.toContain('SCAN notifications');
+    }
+  });
+
+  it('rolls back the owner change when the matching membership promotion fails', async () => {
+    const { sqlite, perform } = ownershipFixture();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    sqlite.exec(`CREATE TRIGGER fail_promotion BEFORE UPDATE OF role ON org_members
+      BEGIN SELECT RAISE(ABORT,'local failure'); END;`);
+    try {
+      await expect(perform()).rejects.toMatchObject({ status: 500 });
+      expect(sqlite.prepare("SELECT owner_id FROM organizations WHERE id='one'").get()).toEqual({ owner_id: 'a' });
+      expect(sqlite.prepare("SELECT role FROM org_members WHERE org_id='one' AND user_id='b'").get()).toEqual({ role: 'member' });
+      expect(sqlite.prepare("SELECT id FROM user WHERE id='a'").get()).toBeTruthy();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('keeps the account and organization when another member joins before dissolution', async () => {
+    const { sqlite, perform } = ownershipFixture();
+    sqlite.exec(`
+      CREATE TRIGGER late_join AFTER UPDATE OF owner_id ON organizations WHEN NEW.id='one'
+      BEGIN INSERT INTO org_members (org_id,user_id,role) VALUES ('two','c','member'); END;
+    `);
+    expect((await perform()).status).toBe(409);
+    expect(sqlite.prepare("SELECT id FROM user WHERE id='a'").get()).toBeTruthy();
+    expect(sqlite.prepare("SELECT owner_id FROM organizations WHERE id='two'").get()).toEqual({ owner_id: 'a' });
+    expect(sqlite.prepare("SELECT user_id FROM org_members WHERE org_id='two' AND user_id='c'").get()).toBeTruthy();
+    expect(sqlite.prepare("SELECT processed FROM notifications WHERE id='removed'").get()).toEqual({ processed: 0 });
+    expect((await perform()).status).toBe(200);
+    expect(sqlite.prepare("SELECT owner_id FROM organizations WHERE id='two'").get()).toEqual({ owner_id: 'c' });
+  });
+
+  it('keeps membership and outstanding invites together when account finalization fails', async () => {
+    const { sqlite, perform } = ownershipFixture();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    sqlite.exec(`CREATE TRIGGER fail_final BEFORE DELETE ON user
+      BEGIN SELECT RAISE(ABORT,'local failure'); END;`);
+    try {
+      await expect(perform()).rejects.toMatchObject({ status: 500 });
+      expect(sqlite.prepare("SELECT role FROM org_members WHERE org_id='three' AND user_id='a'").get()).toEqual({ role: 'owner' });
+      expect(sqlite.prepare("SELECT processed FROM notifications WHERE id='co-owner'").get()).toEqual({ processed: 0 });
+      sqlite.exec('DROP TRIGGER fail_final');
+      expect((await perform()).status).toBe(200);
+      expect(sqlite.prepare("SELECT processed FROM notifications WHERE id='co-owner'").get()).toEqual({ processed: 1 });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('keeps parameter counts bounded for accounts with over 100 organizations', async () => {
+    const { sqlite, queries, perform } = ownershipFixture();
+    sqlite.exec(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<102)
+      INSERT INTO organizations (id,name,slug,owner_id) SELECT 'o'||i,'Team '||i,'t'||i,'a' FROM ids;`);
+    expect((await perform()).status).toBe(200);
+    expect(Math.max(...queries.map(({ params }) => params.length))).toBeLessThan(10);
+    expect(sqlite.prepare('SELECT COUNT(*) n FROM organizations').get()).toEqual({ n: 2 });
+  });
+
   it.each([undefined, 'another-user'])('rejects missing or stale confirmation before cleanup (%s)', async (id) => {
     const { DELETE } = await import('../src/routes/api/account/+server');
     const { db, runs } = createDb();

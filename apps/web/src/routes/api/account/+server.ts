@@ -2,6 +2,9 @@ import { json, error } from '@sveltejs/kit';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { RequestHandler } from './$types';
 import { deleteSkillArtifactsAndInvalidateCaches } from '$lib/server/skill/delete';
+import { PENDING_ORG_FILTER, retireInvitations } from '$lib/server/org/invitations';
+import { invalidateCache } from '$lib/server/cache';
+import { getOrgPageSnapshotCacheKey } from '$lib/server/cache/keys';
 import { invalidateOpenClawSkillCaches } from '$lib/server/openclaw/cache';
 
 interface OwnedOrganizationRow {
@@ -49,7 +52,6 @@ async function loadReplacementOwnersByOrg(
     return new Map();
   }
 
-  const placeholders = orgIds.map(() => '?').join(',');
   const result = await db.prepare(`
     WITH ranked_members AS (
       SELECT
@@ -59,17 +61,17 @@ async function loadReplacementOwnersByOrg(
           PARTITION BY om.org_id
           ORDER BY
             CASE om.role WHEN 'owner' THEN 0 ELSE 1 END,
-            om.joined_at ASC
+            om.joined_at ASC, om.user_id ASC
         ) AS rn
       FROM org_members om
-      WHERE om.org_id IN (${placeholders})
+      WHERE om.org_id IN (SELECT value FROM json_each(?))
         AND om.user_id != ?
     )
     SELECT org_id, user_id
     FROM ranked_members
     WHERE rn = 1
   `)
-    .bind(...orgIds, excludedUserId)
+    .bind(JSON.stringify(orgIds), excludedUserId)
     .all<ReplacementOwnerRow>();
 
   return new Map((result.results || []).map((row) => [row.org_id, row.user_id]));
@@ -108,7 +110,6 @@ async function loadOrganizationSkillsByOrg(
     return new Map();
   }
 
-  const placeholders = orgIds.map(() => '?').join(',');
   const result = await db.prepare(`
     SELECT
       id,
@@ -120,10 +121,10 @@ async function loadOrganizationSkillsByOrg(
       skill_path,
       org_id
     FROM skills
-    WHERE org_id IN (${placeholders})
+    WHERE org_id IN (SELECT value FROM json_each(?))
       AND github_hidden_visibility IS NULL
   `)
-    .bind(...orgIds)
+    .bind(JSON.stringify(orgIds))
     .all<AccountSkillRow>();
 
   const skillsByOrg = new Map<string, AccountSkillRow[]>();
@@ -230,86 +231,95 @@ export const DELETE: RequestHandler = async ({ locals, platform, request }) => {
       const transferAt = Date.now();
 
       if (replacementOwnerUserId) {
-          // Preserve the organization and all of its skills when another member
-          // can take ownership, regardless of current skill visibility.
-          await db.prepare(`
+        // A member may have left since the snapshot. Transfer ownership and
+        // the corresponding role together, or leave the account retryable.
+        const [transfer, promotion] = await db.batch([
+          db.prepare(`
             UPDATE organizations
             SET owner_id = ?,
                 updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
-            WHERE id = ?
-          `)
-            .bind(replacementOwnerUserId, transferAt, transferAt, org.id)
-            .run();
+            WHERE id = ? AND owner_id = ? AND EXISTS (
+              SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?
+            )
+          `).bind(replacementOwnerUserId, transferAt, transferAt, org.id, userId, org.id, replacementOwnerUserId),
+          db.prepare(`
+            UPDATE org_members SET role = 'owner'
+            WHERE org_id = ? AND user_id = ? AND EXISTS (
+              SELECT 1 FROM organizations WHERE id = ? AND owner_id = ?
+            )
+          `).bind(org.id, replacementOwnerUserId, org.id, replacementOwnerUserId),
+        ]);
+        if (!transfer.meta.changes || !promotion.meta.changes) {
+          return json({ success: false, message: 'Organization membership changed. Retry.' }, { status: 409 });
+        }
+        continue;
+      }
 
-          await db.prepare(`
-            UPDATE org_members
-            SET role = 'owner'
-            WHERE org_id = ? AND user_id = ?
-          `)
-            .bind(org.id, replacementOwnerUserId)
-            .run();
-      } else {
-          // No remaining member to transfer to.
-          // Treat org as deleted: remove non-public org skills, keep public skills.
-          const orgSkills = orgSkillsByOrg.get(org.id) || [];
-          for (const skill of orgSkills) {
-            if (skill.visibility === 'public') continue;
-            await deleteSkillArtifactsAndInvalidateCaches({
-              db,
-              r2: platform?.env?.R2,
-              skill: {
-                id: skill.id,
-                slug: skill.slug,
-                sourceType: skill.source_type,
-                repoOwner: skill.repo_owner,
-                repoName: skill.repo_name,
-                skillPath: skill.skill_path,
-              },
-            });
-          }
+      // No remaining member. Keep public skills and remove private content.
+      const orgSkills = orgSkillsByOrg.get(org.id) || [];
+      for (const skill of orgSkills) {
+        if (skill.visibility === 'public') continue;
+        await deleteSkillArtifactsAndInvalidateCaches({
+          db,
+          r2: platform?.env?.R2,
+          skill: {
+            id: skill.id,
+            slug: skill.slug,
+            sourceType: skill.source_type,
+            repoOwner: skill.repo_owner,
+            repoName: skill.repo_name,
+            skillPath: skill.skill_path,
+          },
+        });
+      }
 
-          // Once the organization is removed, its surviving public skills (and any
-          // hidden GitHub rows awaiting upstream cleanup) become ownerless records.
-          await db.prepare(`
-            UPDATE skills
-            SET owner_id = NULL
-            WHERE org_id = ? AND (visibility = 'public' OR github_hidden_visibility IS NOT NULL)
-          `).bind(org.id).run();
-
-          // Delete org members first (explicit), then org.
-          // Public skills are preserved and detached via ON DELETE SET NULL (skills.org_id).
-          await db.prepare(`DELETE FROM org_members WHERE org_id = ?`).bind(org.id).run();
-          await db.prepare(`DELETE FROM organizations WHERE id = ?`).bind(org.id).run();
-
-          for (const skill of orgSkills) {
-            if (skill.visibility === 'public') {
-              await invalidateOpenClawSkillCaches(skill.id, skill.slug, org.slug);
-            }
-          }
+      // Recheck before cascading membership deletion. A concurrent join or
+      // upload must not detach new private content from the organization.
+      const removable = `id = ? AND owner_id = ?
+        AND NOT EXISTS (SELECT 1 FROM org_members WHERE org_id = ? AND user_id != ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM skills
+          WHERE org_id = ? AND visibility != 'public' AND github_hidden_visibility IS NULL
+        )`;
+      const check = [org.id, userId, org.id, userId, org.id];
+      const [, removed] = await db.batch([
+        db.prepare(`
+          UPDATE skills SET owner_id = NULL
+          WHERE org_id = ? AND (visibility = 'public' OR github_hidden_visibility IS NOT NULL)
+            AND EXISTS (SELECT 1 FROM organizations WHERE ${removable})
+        `).bind(org.id, ...check),
+        db.prepare(`DELETE FROM organizations WHERE ${removable}`).bind(...check),
+        retireInvitations(db, org.id),
+      ]);
+      if (!removed.meta.changes) {
+        return json({ success: false, message: 'Organization contents changed. Retry.' }, { status: 409 });
+      }
+      await invalidateCache(getOrgPageSnapshotCacheKey(org.slug));
+      for (const skill of orgSkills) {
+        if (skill.visibility === 'public') {
+          await invalidateOpenClawSkillCaches(skill.id, skill.slug, org.slug);
+        }
       }
     }
 
-    // Advance the organization marker before removing the remaining
-    // memberships. Other data centers validate public snapshots against this
-    // marker, so a departed user is not shown until the local cache TTL ends.
+    // 4. Retire only the departing sender's invitations in surviving teams.
+    // Resolve memberships before removing them, in the same transaction as
+    // session removal, so a failed finalization is safe to retry.
     const membershipRemovalAt = Date.now();
-    await db.prepare(`
-      UPDATE organizations
-      SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
-      WHERE id IN (
-        SELECT org_id FROM org_members WHERE user_id = ?
-      )
-    `)
-      .bind(membershipRemovalAt, membershipRemovalAt, userId)
-      .run();
-
-    // Remove user from organizations they don't own
-    await db.prepare(`DELETE FROM org_members WHERE user_id = ?`).bind(userId).run();
-
-    // 4. Atomically remove authentication and user-owned private state last.
-    // D1 batch executes transactionally, so a failure keeps the account and
-    // current session available for a safe retry.
     await db.batch([
+      db.prepare(`
+        UPDATE organizations
+        SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+        WHERE id IN (SELECT org_id FROM org_members WHERE user_id = ?)
+      `).bind(membershipRemovalAt, membershipRemovalAt, userId),
+      // Unary + removes the column affinity so SQLite can seek the JSON
+      // expression index for each org instead of scanning pending invites.
+      db.prepare(`
+        UPDATE notifications SET processed = 1, processed_at = ?, read = 1
+        WHERE ${PENDING_ORG_FILTER} IN (SELECT +org_id FROM org_members WHERE user_id = ?)
+          AND CASE WHEN json_valid(metadata) THEN metadata ->> '$.inviterId' END = ?
+      `).bind(membershipRemovalAt, userId, userId),
+      db.prepare(`DELETE FROM org_members WHERE user_id = ?`).bind(userId),
       db.prepare(`DELETE FROM session WHERE user_id = ?`).bind(userId),
       db.prepare(`DELETE FROM api_tokens WHERE user_id = ?`).bind(userId),
       db.prepare(`DELETE FROM refresh_tokens WHERE user_id = ?`).bind(userId),
