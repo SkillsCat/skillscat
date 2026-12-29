@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CatalogHeading from '$lib/components/layout/CatalogHeading.svelte';
   import SearchBox from '$lib/components/common/SearchBox.svelte';
   import SEO from '$lib/components/common/SEO.svelte';
   import { getLocalizedCategorySections, localizeCategory } from '$lib/i18n/categories';
@@ -225,15 +226,12 @@
 
 <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
   <!-- Header -->
-  <div class="mb-8">
-    <h1 class="text-3xl md:text-4xl font-bold text-fg mb-2">
-      {messages.categories.title}
-    </h1>
-    <p class="text-fg-muted">{messages.categories.description}</p>
+  <div class="mb-4 sm:mb-8">
+    <CatalogHeading title={messages.categories.title} description={messages.categories.description} />
   </div>
 
   <!-- Search -->
-  <div class="mb-8 max-w-md">
+  <div class="mb-5 sm:mb-8 max-w-md">
     <SearchBox
       placeholder={messages.categories.searchPlaceholder}
       bind:value={searchQuery}

@@ -7,12 +7,13 @@
     icon?: Snippet;
     title: string;
     description?: string;
+    compactOnMobile?: boolean;
     actionText?: string;
     actionHref?: string;
     actionOnClick?: () => void;
   }
 
-  let { emoji, icon, title, description, actionText, actionHref, actionOnClick }: Props = $props();
+  let { emoji, icon, title, description, compactOnMobile = false, actionText, actionHref, actionOnClick }: Props = $props();
 </script>
 
 <div class="empty-state">
@@ -25,7 +26,7 @@
   </div>
   <h2 class="empty-state-title">{title}</h2>
   {#if description}
-    <p class="empty-state-description">{description}</p>
+    <p class="empty-state-description" class:compact={compactOnMobile}>{description}</p>
   {/if}
   {#if actionText && (actionHref || actionOnClick)}
     <Button href={actionHref} onclick={actionOnClick} variant="cute">
@@ -86,5 +87,8 @@
     50% {
       transform: translateY(-8px);
     }
+  }
+  @media (max-width: 639px) {
+    .empty-state-description.compact { display: none; }
   }
 </style>

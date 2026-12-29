@@ -175,7 +175,7 @@
   }
 
   .skill-card:hover .skill-title {
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .skill-desc {
@@ -252,21 +252,16 @@
 
   .meta-badge-category {
     background: var(--primary-subtle);
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .meta-badge-time {
     color: var(--fg-muted);
-    opacity: 0.8;
   }
 
   .skill-card:hover .meta-badge-stars {
     background: var(--primary-subtle);
-    color: var(--primary);
-  }
-
-  .skill-card:hover .meta-badge-time {
-    opacity: 1;
+    color: var(--primary-text);
   }
 
   .meta-badge-category {

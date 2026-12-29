@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CatalogHeading from '$lib/components/layout/CatalogHeading.svelte';
   import SearchBox from '$lib/components/layout/DeferredSearchBox.svelte';
   import Grid from '$lib/components/layout/Grid.svelte';
   import SkillCard from '$lib/components/skill/SkillCard.svelte';
@@ -59,21 +60,15 @@
   const endItem = $derived(pagination ? Math.min(pagination.currentPage * pagination.itemsPerPage, pagination.totalItems) : skills.length);
 </script>
 
-<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+<div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
   <!-- Header -->
-  <div class="mb-8">
-    <h1 class="page-title">
-      <span class="page-title-icon">
-        {@render titleIcon()}
-      </span>
-      {title}
-    </h1>
-    <p class="text-fg-muted">{description}</p>
+  <div class="mb-4 sm:mb-8">
+    <CatalogHeading {title} {description} icon={titleIcon} />
   </div>
 
   {#if skills.length > 0}
     <!-- Search -->
-    <div class="mb-8 max-w-md">
+    <div class="mb-4 sm:mb-8 max-w-md">
       <SearchBox
         placeholder={messages.lists.filterSkills}
         bind:value={searchQuery}
@@ -82,7 +77,7 @@
     </div>
 
     <!-- Results count -->
-    <div class="mb-6 text-sm text-fg-muted">
+    <div class="mb-4 sm:mb-6 text-sm text-fg-muted">
       {#if searchQuery}
         {i18n.t(messages.lists.showingFilteredOnPage, { count: showingCount, pageCount: skills.length })}
       {:else if pagination}
@@ -136,53 +131,3 @@
     </EmptyState>
   {/if}
 </div>
-
-<style>
-  .page-title {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    font-size: 1.875rem;
-    font-weight: 700;
-    color: var(--fg);
-    margin-bottom: 0.5rem;
-  }
-
-  @media (min-width: 768px) {
-    .page-title {
-      font-size: 2.25rem;
-    }
-  }
-
-  .page-title-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.75rem;
-    height: 2.75rem;
-    background: var(--primary-subtle);
-    border: 2px solid var(--primary);
-    border-radius: var(--radius-lg);
-    color: var(--primary);
-    flex-shrink: 0;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon {
-      width: 3rem;
-      height: 3rem;
-    }
-  }
-
-  .page-title-icon :global(svg) {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon :global(svg) {
-      width: 1.5rem;
-      height: 1.5rem;
-    }
-  }
-</style>

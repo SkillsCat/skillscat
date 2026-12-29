@@ -324,9 +324,14 @@
 
         <main class="flex-1">
           {#if locale === 'ca' && ['/search', '/trending', '/recent', '/top', '/categories', '/category/[slug]'].includes($page.route.id ?? '')}
-            <aside class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 text-sm text-fg-muted" aria-label="Llengua del contingut">
-              La interfície i les categories predefinides són en català. Les descripcions dels skills i les categories generades conserven el text d’origen; la llengua original no consta al catàleg.
-              <a href="/ca/catala" class="text-primary hover:underline">Consulta l’abast de la traducció.</a>
+            <aside class="translation-note max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 sm:pt-6 text-sm text-fg-muted" aria-label="Llengua del contingut">
+              <span class="hidden sm:inline">
+                La interfície i les categories predefinides són en català. Les descripcions dels skills i les categories generades conserven el text d’origen. La llengua original no consta al catàleg.
+              </span>
+              <a href="/ca/catala">
+                <span class="hidden sm:inline">Consulta l’abast de la traducció.</span>
+                <span class="sm:hidden">Quins textos es mantenen en la llengua original?</span>
+              </a>
             </aside>
           {/if}
           {@render children()}
@@ -344,6 +349,16 @@
 </div>
 
 <style>
+  .translation-note a {
+    color: var(--primary-text);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  @media (max-width: 639px) {
+    .translation-note a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  }
+
   .app-wrapper {
     position: relative;
     min-height: 100vh;

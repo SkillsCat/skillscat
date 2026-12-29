@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CatalogHeading from '$lib/components/layout/CatalogHeading.svelte';
   import Grid from '$lib/components/layout/Grid.svelte';
   import SkillCard from '$lib/components/skill/SkillCard.svelte';
   import EmptyState from '$lib/components/feedback/EmptyState.svelte';
@@ -68,21 +69,18 @@
 
 <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
   <!-- Header -->
-  <div class="mb-8">
-    <h1 class="page-title">
-      <span class="page-title-icon">
+  <div class="mb-4 sm:mb-8">
+    <CatalogHeading title={copy.bookmarks.title} description={copy.bookmarks.description}>
+      {#snippet icon()}
         <HugeiconsIcon icon={Bookmark02Icon} strokeWidth={2} />
-      </span>
-      {copy.bookmarks.title}
-    </h1>
-    <p class="text-fg-muted">
-      {copy.bookmarks.description}
-    </p>
+      {/snippet}
+    </CatalogHeading>
   </div>
 
   {#if !data.isAuthenticated}
     <EmptyState
       title={copy.bookmarks.signInTitle}
+      compactOnMobile
       description={copy.bookmarks.signInDescription}
       actionText={messages.common.signIn}
       actionOnClick={() => void openLoginDialog()}
@@ -93,7 +91,7 @@
     </EmptyState>
   {:else if favorites.length > 0 && data.pagination}
     <!-- Private filters must stay out of URLs, shared suggestions and search history. -->
-    <div class="bookmark-filter mb-5 max-w-md" bind:this={filterContainer}>
+    <div class="bookmark-filter mb-4 sm:mb-5 max-w-md" bind:this={filterContainer}>
       <Input
         type="search"
         icon="search"
@@ -113,7 +111,12 @@
       {/if}
     </div>
 
-    <div class="mb-6 text-sm text-fg-muted" role="status" aria-atomic="true">
+    <div
+      class="mb-4 sm:mb-6 text-sm text-fg-muted"
+      class:quiet={!query && data.pagination.totalPages === 1}
+      role="status"
+      aria-atomic="true"
+    >
       {i18n.t(data.pagination.totalPages > 1 ? copy.bookmarks.pageSummary : copy.bookmarks.countSummary, {
         shown: filteredBookmarks.length,
         total: data.pagination.totalItems,
@@ -163,6 +166,19 @@
 {/if}
 
 <style>
+  @media (max-width: 639px) {
+    /* Keep the live region mounted while the filter is cleared. */
+    .quiet {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: 0;
+      clip-path: inset(50%);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+  }
+
   .bookmark-filter {
     position: relative;
   }
@@ -199,53 +215,5 @@
   .bookmark-filter :global(input:focus-visible) {
     outline: 2px solid var(--fg);
     outline-offset: 3px;
-  }
-
-  .page-title {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    font-size: 1.875rem;
-    font-weight: 700;
-    color: var(--fg);
-    margin-bottom: 0.5rem;
-  }
-
-  @media (min-width: 768px) {
-    .page-title {
-      font-size: 2.25rem;
-    }
-  }
-
-  .page-title-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.75rem;
-    height: 2.75rem;
-    background: var(--primary-subtle);
-    border: 2px solid var(--primary);
-    border-radius: var(--radius-lg);
-    color: var(--primary);
-    flex-shrink: 0;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon {
-      width: 3rem;
-      height: 3rem;
-    }
-  }
-
-  .page-title-icon :global(svg) {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon :global(svg) {
-      width: 1.5rem;
-      height: 1.5rem;
-    }
   }
 </style>

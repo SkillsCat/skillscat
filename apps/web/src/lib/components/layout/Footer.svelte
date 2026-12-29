@@ -10,16 +10,16 @@
   const messages = $derived(i18n.messages());
 </script>
 
-<footer data-sveltekit-preload-code="hover" class="border-t border-border mt-16 bg-bg-subtle/50">
-  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+<footer data-sveltekit-preload-code="hover" class="border-t border-border mt-8 md:mt-16 bg-bg-subtle/50">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 md:py-12">
     <div class="grid grid-cols-1 md:grid-cols-4 gap-8">
       <!-- Brand -->
-      <div class="md:col-span-1">
+      <div class="flex items-center justify-between flex-wrap gap-3 md:block md:col-span-1">
         <Logo size="sm" />
-        <p class="mt-3 text-sm text-fg-muted">
+        <p class="hidden md:block mt-3 text-sm text-fg-muted">
           {messages.footer.description}
         </p>
-        <a href="/ca/catala" lang="ca" class="inline-flex mt-3 text-sm text-fg-muted hover:text-primary transition-colors">
+        <a href="/ca/catala" lang="ca" class="inline-flex items-center min-h-11 md:min-h-0 md:mt-3 text-sm text-fg-muted hover:text-primary transition-colors">
           SkillsCat <span class="mx-1" aria-label="estima">🧡</span> Català
         </a>
       </div>
@@ -105,7 +105,7 @@
     {/if}
 
     <!-- Bottom -->
-    <div class="mt-8 pt-8 border-t border-border flex flex-col sm:flex-row items-center justify-between gap-4">
+    <div class="mt-4 pt-4 md:mt-8 md:pt-8 border-t border-border flex flex-col sm:flex-row items-center justify-between gap-4">
       <div class="flex flex-col sm:flex-row items-center gap-2 sm:gap-4">
         <p class="text-sm text-fg-subtle">
           © {new Date().getFullYear()} SkillsCat. {messages.footer.openSourceNotice}

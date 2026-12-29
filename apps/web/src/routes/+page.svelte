@@ -92,9 +92,13 @@
 
         <div class="hero-content">
           <p class="hero-brand">SkillsCat</p>
-          <h1 class="hero-title">{messages.home.heroTitle}</h1>
+          <h1 class="hero-title">
+            <span class="hidden sm:inline">{messages.home.heroTitle}</span>
+            <span class="sm:hidden">{messages.home.compactTitle}</span>
+          </h1>
           <p class="hero-subtitle">
-            {i18n.t(messages.home.heroSubtitle, { count: displayCount })}
+            <span class="hidden sm:inline">{i18n.t(messages.home.heroSubtitle, { count: displayCount })}</span>
+            <span class="sm:hidden">{i18n.t(messages.home.compactCount, { count: displayCount })}</span>
           </p>
         </div>
       </div>
@@ -111,7 +115,7 @@
         </h2>
         <a href={i18n.href('/trending')} class="home-view-all-link" data-sveltekit-preload-data="hover">
           {messages.common.viewAll}
-          <span aria-hidden="true">-></span>
+          <span aria-hidden="true">→</span>
         </a>
       </div>
       {#if data.trending.length > 0}
@@ -144,7 +148,7 @@
           </h2>
           <a href={i18n.href('/recent')} class="home-view-all-link" data-sveltekit-preload-data="hover">
             {messages.common.viewAll}
-            <span aria-hidden="true">-></span>
+            <span aria-hidden="true">→</span>
           </a>
         </div>
         {#if data.recent.length > 0}
@@ -177,7 +181,7 @@
           </h2>
           <a href={i18n.href('/top')} class="home-view-all-link" data-sveltekit-preload-data="hover">
             {messages.common.viewAll}
-            <span aria-hidden="true">-></span>
+            <span aria-hidden="true">→</span>
           </a>
         </div>
         {#if data.top.length > 0}
@@ -271,7 +275,7 @@
     font-weight: 800;
     letter-spacing: 0.1em;
     text-transform: uppercase;
-    color: var(--primary);
+    color: var(--primary-text);
   }
 
   .hero-title {
@@ -341,7 +345,7 @@
     padding: 0.5rem 1rem;
     font-size: 0.875rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--on-orange);
     text-decoration: none;
     background-color: var(--primary);
     border-radius: var(--radius-full);
@@ -397,9 +401,13 @@
     color: var(--fg-muted);
   }
 
-  .deferred-home-section {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 1000px;
+  /* One- and two-column grids are taller than a desktop placeholder.
+     Keep their scroll positions stable as each section comes into view. */
+  @media (min-width: 1024px) {
+    .deferred-home-section {
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto 50rem;
+    }
   }
 
   @media (min-width: 768px) {
@@ -411,6 +419,42 @@
     .home-section-icon {
       width: 2.5rem;
       height: 2.5rem;
+    }
+  }
+
+  @media (max-width: 639px) {
+    .hero-brand { display: none; }
+    .hero-section { margin-bottom: 1.75rem; }
+    .hero-card { padding: 1.375rem; }
+    .hero-circle-yellow { width: 5rem; height: 5rem; }
+    .hero-circle-blue { width: 4rem; height: 4rem; }
+    .hero-content { width: 100%; }
+    .hero-title {
+      margin: 0 0 0.5rem;
+      padding-inline-end: 1.25rem;
+      font-size: clamp(1.5rem, 6.5vw, 1.875rem);
+      text-wrap: balance;
+      overflow-wrap: anywhere;
+    }
+    .hero-subtitle { font-size: 0.9375rem; }
+    .home-section-header {
+      margin-bottom: 1rem;
+      gap: 0.5rem;
+    }
+    .home-section-title {
+      min-width: 0;
+      font-size: 1rem;
+      text-wrap: balance;
+      overflow-wrap: anywhere;
+    }
+    .home-view-all-link {
+      flex-shrink: 0;
+      min-height: 2.75rem;
+      max-width: 48%;
+      margin-inline-start: auto;
+      padding-inline: 0.75rem;
+      gap: 0.25rem;
+      overflow-wrap: anywhere;
     }
   }
 

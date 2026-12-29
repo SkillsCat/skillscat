@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CatalogHeading from '$lib/components/layout/CatalogHeading.svelte';
   import { stripSeoLocale } from '$lib/seo/locale-path';
   import { buildSearchPath, newSearchPath } from '$lib/search-pagination';
   import { goto } from '$app/navigation';
@@ -209,13 +210,12 @@
 />
 
 <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-8">
-  <div class="mb-8">
-    <h1 class="page-title">
-      <span class="page-title-icon">
+  <div class="mb-4 sm:mb-8">
+    <CatalogHeading title={messages.searchPage.title}>
+      {#snippet icon()}
         <HugeiconsIcon icon={Search01Icon} strokeWidth={2} />
-      </span>
-      {messages.searchPage.title}
-    </h1>
+      {/snippet}
+    </CatalogHeading>
     <div class="max-w-xl mt-4">
       <SearchBox
         bind:value={searchValue}
@@ -236,8 +236,8 @@
         </div>
       {/if}
 
-      <div class="summary-row mb-8 text-fg-muted">
-        <span>
+      <div class="summary-row mb-4 sm:mb-8 text-fg-muted">
+        <span class="hidden sm:inline">
           {i18n.t(messages.searchPage.summary, {
             skills: totalSkillCount,
             categories: localizedMatchedCategories.length,
@@ -246,7 +246,7 @@
         </span>
 
         {#if totalSkillCount > 0}
-          <span class="summary-divider" aria-hidden="true">•</span>
+          <span class="summary-divider hidden sm:inline" aria-hidden="true">•</span>
           <span>
             {i18n.t(messages.lists.showingRange, {
               start: pageRangeStart,
@@ -288,6 +288,7 @@
       {#if data.skills.length === 0 && data.matchedCategories.length === 0}
         <EmptyState
           title={messages.searchPage.noResultsTitle}
+          compactOnMobile
           description={i18n.t(messages.searchPage.noResultsDescription, { query: data.query })}
           actionText={messages.common.browseTrendingSkills}
           actionHref={i18n.href('/trending')}
@@ -322,53 +323,6 @@
 </div>
 
 <style>
-  .page-title {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    font-size: 1.875rem;
-    font-weight: 700;
-    color: var(--fg);
-  }
-
-  @media (min-width: 768px) {
-    .page-title {
-      font-size: 2.25rem;
-    }
-  }
-
-  .page-title-icon {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.75rem;
-    height: 2.75rem;
-    background: var(--primary-subtle);
-    border: 2px solid var(--primary);
-    border-radius: var(--radius-lg);
-    color: var(--primary);
-    flex-shrink: 0;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon {
-      width: 3rem;
-      height: 3rem;
-    }
-  }
-
-  .page-title-icon :global(svg) {
-    width: 1.25rem;
-    height: 1.25rem;
-  }
-
-  @media (min-width: 768px) {
-    .page-title-icon :global(svg) {
-      width: 1.5rem;
-      height: 1.5rem;
-    }
-  }
-
   .search-results-shell {
     position: relative;
     transition: opacity 0.18s ease;
@@ -402,10 +356,16 @@
   }
 
   .summary-row {
+    overflow-wrap: anywhere;
     display: flex;
     flex-wrap: wrap;
     gap: 0.375rem 0.625rem;
     align-items: center;
+  }
+
+  @media (max-width: 639px) {
+    .summary-row { font-size: 0.875rem; }
+    .summary-row:not(:has(.summary-divider)) { display: none; }
   }
 
   .summary-divider {

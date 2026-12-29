@@ -259,13 +259,13 @@
 {#if displayCategory}
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 category-page-container">
     <!-- Breadcrumb -->
-    <nav class="mb-6 text-sm">
-      <ol class="flex items-center gap-2 text-fg-muted">
+    <nav class="breadcrumbs mb-3 sm:mb-6 text-sm" aria-label={messages.categories.breadcrumbCategories}>
+      <ol class="flex flex-wrap items-center gap-2 text-fg-muted">
         <li><a href={i18n.href('/')} class="hover:text-primary transition-colors">{messages.categories.breadcrumbHome}</a></li>
-        <li>/</li>
+        <li aria-hidden="true">/</li>
         <li><a href={i18n.href('/categories')} class="hover:text-primary transition-colors">{messages.categories.breadcrumbCategories}</a></li>
-        <li>/</li>
-        <li class="text-fg font-medium">{displayCategory.name}</li>
+        <li aria-hidden="true">/</li>
+        <li class="text-fg font-medium" aria-current="page">{displayCategory.name}</li>
       </ol>
     </nav>
 
@@ -292,20 +292,20 @@
     </div>
 
     {#if guide.text && (data.pagination?.currentPage ?? 1) === 1}
-      <section class="mb-8 text-sm text-fg-muted leading-relaxed">
-        <h2 class="text-base font-semibold text-fg mb-2">{i18n.locale() === 'ca' ? 'Usos i criteris de selecció' : i18n.locale() === 'zh-CN' ? '用途与选择建议' : 'Uses and selection guide'}</h2>
+      <details class="category-guide text-sm text-fg-muted leading-relaxed">
+        <summary>{messages.categories.guideTitle}</summary>
         <p>{guide.text}</p>
-        <nav class="flex flex-wrap gap-3 mt-3" aria-label={i18n.locale() === 'ca' ? 'Categories relacionades' : i18n.locale() === 'zh-CN' ? '相关分类' : 'Related categories'}>
+        <nav class="flex flex-wrap gap-x-4" aria-label={messages.categories.related}>
           {#each guide.related as category}
-            <a class="text-primary hover:underline" href={i18n.href(`/category/${category.slug}`)}>{localizeCategory(category, i18n.locale()).name}</a>
+            <a href={i18n.href(`/category/${category.slug}`)}>{localizeCategory(category, i18n.locale()).name}</a>
           {/each}
         </nav>
-      </section>
+      </details>
     {/if}
 
     {#if data.skills.length > 0}
       <!-- Search -->
-      <div class="mb-8 max-w-md">
+      <div class="mb-4 sm:mb-8 max-w-md">
         <SearchBox
           placeholder={i18n.t(messages.categories.filterPlaceholder, { name: displayCategory.name })}
           bind:value={searchQuery}
@@ -316,7 +316,7 @@
       </div>
 
       <!-- Results count -->
-      <div class="mb-6 text-sm text-fg-muted">
+      <div class="mb-4 sm:mb-6 text-sm text-fg-muted">
         {#if searchQuery}
           {i18n.t(messages.lists.showingFilteredOnPage, { count: filteredSkills.length, pageCount: data.skills.length })}
         {:else if data.pagination}
@@ -389,9 +389,37 @@
     padding-top: 0.25rem;
   }
 
-  .category-header {
-    margin-bottom: 1.5rem;
+  .category-guide {
+    margin-bottom: 1rem;
+    overflow-wrap: anywhere;
   }
+
+  .breadcrumbs a, .category-guide a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+
+  .category-guide summary {
+    width: fit-content;
+    max-width: 100%;
+    min-height: 2.75rem;
+    padding-block: 0.625rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .category-guide a, .category-guide summary { color: var(--primary-text); }
+  .category-guide a:hover, .category-guide summary:hover { text-decoration: underline; }
+  .breadcrumbs { overflow-wrap: anywhere; }
+
+  .category-header {
+    margin-bottom: 0.75rem;
+  }
+
+  .category-header:has(+ .category-guide) { margin-bottom: 0.25rem; }
 
   .category-title-row {
     display: flex;
