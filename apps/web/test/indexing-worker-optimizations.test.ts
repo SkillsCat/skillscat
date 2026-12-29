@@ -1407,6 +1407,148 @@ describe('priority owner refresh', () => {
     expect(JSON.stringify([...state.shared.mock.calls, ...priority.mock.calls])).not.toContain('grant-');
   });
 
+  it('ignores x-ratelimit-reset on non-quota rejections while honoring it when the user quota is actually low', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cases = [
+      // 401 carries the Worker IP's anonymous 60/hr bucket (both near-zero reset and 58-min reset must stay 900s).
+      { status: 401, headers: { 'x-ratelimit-remaining': '10', 'x-ratelimit-reset': String(nowSec + 5) }, minTtl: 900, maxTtl: 900 },
+      { status: 401, headers: { 'x-ratelimit-remaining': '10', 'x-ratelimit-reset': String(nowSec + 3500) }, minTtl: 900, maxTtl: 900 },
+      // 403 org SAML / OAuth policy block with ample user quota remaining must default to 900s, not 60s.
+      { status: 403, headers: { 'x-ratelimit-remaining': '4990', 'x-ratelimit-reset': String(nowSec + 8) }, minTtl: 900, maxTtl: 900 },
+      // 403 secondary rate limit with explicit Retry-After must not be stretched by x-ratelimit-reset.
+      { status: 403, headers: { 'retry-after': '180', 'x-ratelimit-remaining': '4800', 'x-ratelimit-reset': String(nowSec + 3500) }, minTtl: 180, maxTtl: 180 },
+      // Over-scoped token with real GitHub rate-limit headers must still cool down for 900s.
+      { status: 200, headers: { 'x-oauth-scopes': 'read:org, repo', 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(nowSec + 5) }, minTtl: 900, maxTtl: 900 },
+      // Genuine low user quota uses x-ratelimit-reset window.
+      { status: 200, headers: { 'x-ratelimit-remaining': '50', 'x-ratelimit-reset': String(nowSec + 240) }, minTtl: 235, maxTtl: 242 },
+    ];
+
+    for (const { status, headers, minTtl, maxTtl } of cases) {
+      const { job, consume, state, priority } = priorityFixture();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({}, { status, headers }));
+      const [msg] = await consume([job]);
+      expect(msg.ack).toHaveBeenCalledOnce();
+      expect(priority).toHaveBeenCalledWith([{ body: { ...job, refreshWithGithub: false } }]);
+      const cooldownCall = state.shared.mock.calls.find(([url]) => url.endsWith('/kv/put'));
+      const payload = JSON.parse(String(cooldownCall?.[1].body)) as { key: string; expirationTtl: number };
+      expect(payload.key).toBe('github-refresh-cooldown:v1:alice');
+      expect(payload.expirationTtl).toBeGreaterThanOrEqual(minTtl);
+      expect(payload.expirationTtl).toBeLessThanOrEqual(maxTtl);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each([
+    { label: 'HTTP 502 on git tree', failTree: () => new Response('Bad Gateway', { status: 502 }) },
+    { label: 'HTTP 408 timeout on git tree', failTree: () => new Response('Request Timeout', { status: 408 }) },
+    { label: 'network rejection on git tree', failTree: () => Promise.reject(new TypeError('network timeout')) },
+  ])('falls back to platform and public ZIP snapshot on $label without penalizing the user grant', async ({ failTree }) => {
+    const { db, sqlite } = createMigratedDb();
+    const commitSha = 'e'.repeat(40);
+    const updatedMd = '---\nname: Refreshed Kit\ncategories: [security]\n---\n# Refreshed via platform ZIP fallback\n';
+    const repositoryHtml = `<script type="application/json" data-target="react-app.embeddedData">${JSON.stringify({
+      payload: {
+        codeViewRepoRoute: {
+          refInfo: { name: 'main', refType: 'branch', currentOid: commitSha },
+          tree: { items: [{ path: 'SKILL.md', contentType: 'file' }], totalCount: 1 },
+        },
+        codeViewLayoutRoute: {
+          repo: {
+            id: 201, name: 'Kit', ownerLogin: 'Alice', defaultBranch: 'main',
+            createdAt: '2026-01-01T00:00:00Z', private: false, public: true, isOrgOwned: false, isFork: false,
+          },
+        },
+        sidebarAbout: {
+          repoName: 'Kit', ownerLogin: 'Alice', stargazerCount: 7, forksCount: 1,
+          repo: { ownerId: 42, ownerAvatarUrl: 'https://avatars.example/42', isPrivate: false, isFork: false },
+        },
+      },
+    })}</script>`;
+    const archive = zipSync({ [`Kit-${commitSha}/SKILL.md`]: strToU8(updatedMd) });
+
+    seedGithubGrant(sqlite, 'alice', 42);
+    sqlite.prepare(`INSERT INTO skills (id, name, slug, source_type, repo_owner, repo_name, skill_path,
+      commit_sha, readme, github_owner_id, owner_id)
+      VALUES ('kit-1', 'Old Kit', 'alice/kit', 'github', 'Alice', 'Kit', '', ?, '# Old', 42, 'alice')`)
+      .run('a'.repeat(40));
+
+    const state = createRateLimitReservationNamespace({
+      allowed: true, status: 'allowed', remaining: 1000, required: 60,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600, retryAtEpochSec: null,
+    });
+    const priority = vi.fn();
+    const r2Store = new Map<string, string>();
+    const requestedUrls: string[] = [];
+    const api = 'https://api.github.com/repos/Alice/Kit';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      requestedUrls.push(url);
+      if (url === api) {
+        return Response.json({
+          id: 201, name: 'Kit', owner: { id: 42, login: 'Alice', avatar_url: '', type: 'User' },
+          html_url: 'https://github.com/Alice/Kit', created_at: '2026-01-01T00:00:00Z',
+          private: false, visibility: 'public', default_branch: 'main', fork: false, stargazers_count: 7, forks_count: 1,
+        });
+      }
+      if (url === `${api}/commits/main`) return Response.json({ sha: commitSha });
+      if (url === `${api}/git/trees/${commitSha}?recursive=1`) return failTree();
+      if (url.startsWith(`${api}/commits?`)) {
+        return Response.json([{ sha: commitSha, commit: { committer: { date: '2026-01-08T00:00:00Z' } } }]);
+      }
+      if (url.startsWith(`${api}/license`)) return new Response(null, { status: 404 });
+      if (url === 'https://github.com/Alice/Kit') return new Response(repositoryHtml, { status: 200 });
+      if (url === `https://codeload.github.com/Alice/Kit/zip/${commitSha}`) {
+        return new Response(Uint8Array.from(archive).buffer, { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const childJob: IndexingMessage = {
+      type: 'check_skill', repoOwner: 'Alice', repoName: 'Kit', skillPath: '', forceReindex: true,
+      refreshOwnerId: 42, refreshActorId: 'alice', refreshWithGithub: true,
+    };
+    const consume = async (body: IndexingMessage) => {
+      const msg = { id: 'm', timestamp: new Date(), body, ack: vi.fn(), retry: vi.fn() };
+      await indexingWorker.queue({ queue: 'skillscat-indexing-priority', messages: [msg] } as never, {
+        DB: db, KV: new MemoryKv(), STATE_DO: state.namespace, GITHUB_TOKEN: 'platform',
+        GITHUB_HTML_INDEXING_FALLBACK_ENABLED: '1',
+        PRIORITY_INDEXING_QUEUE: { sendBatch: priority }, INDEXING_QUEUE: { sendBatch: vi.fn() },
+        CLASSIFICATION_QUEUE: { send: vi.fn() }, SECURITY_ANALYSIS_QUEUE: { send: vi.fn() },
+        R2: {
+          head: async () => null,
+          get: async (key: string) => r2Store.has(key) ? { text: async () => r2Store.get(key)! } : null,
+          put: async (key: string, value: string) => { r2Store.set(key, value); },
+        },
+      } as never, { waitUntil: vi.fn() } as never);
+      return msg;
+    };
+
+    try {
+      const first = await consume(childJob);
+      expect(first.ack).toHaveBeenCalledOnce();
+      expect(first.retry).not.toHaveBeenCalled();
+      // Must abort immediately without wasting an extra /contents request on the user's grant
+      // and without putting the user's grant into cooldown.
+      expect(requestedUrls.some(url => url.includes('/contents/'))).toBe(false);
+      expect(state.shared.mock.calls.some(([url]) => url.endsWith('/kv/put'))).toBe(false);
+      expect(priority).toHaveBeenCalledExactlyOnceWith([{ body: { ...childJob, refreshWithGithub: false } }]);
+
+      const [{ body: fallbackJob }] = priority.mock.calls[0][0];
+      vi.useFakeTimers();
+      const pendingSecond = consume(fallbackJob);
+      await vi.runAllTimersAsync();
+      const second = await pendingSecond;
+      expect(second.ack).toHaveBeenCalledOnce();
+      expect(sqlite.prepare("SELECT name, commit_sha FROM skills WHERE id='kit-1'").get())
+        .toEqual({ name: 'Refreshed Kit', commit_sha: commitSha });
+      expect(r2Store.get(buildGithubSkillR2Key('Alice', 'Kit', '', 'SKILL.md'))).toBe(updatedMd);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
   it('keeps the priority and the platform credential for children after an OAuth rejection', async () => {
     const { job, consume, state, normal, priority, metadata } = priorityFixture();
     state.fetch.mockImplementation(async () => Response.json({ allowed: true, status: 'allowed' }));

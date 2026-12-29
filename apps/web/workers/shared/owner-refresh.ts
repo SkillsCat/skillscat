@@ -1,4 +1,3 @@
-import { parseRetryAfterSeconds } from '../../src/lib/server/github-client/core';
 import { LINKED_PUBLIC_GITHUB_SKILL_SQL } from '../../src/lib/server/skill/github-index-policy';
 import { createDurableObjectKvStore } from '../../src/lib/server/state/client';
 import type { IndexingEnv } from './types/env';
@@ -66,6 +65,15 @@ function hasPrivateRepoScope(scope: string | null) {
   return scope?.split(/[,\s]+/).includes('repo');
 }
 
+function parseExplicitRetryAfterSeconds(headers: Headers): number | null {
+  const retryAfter = headers.get('retry-after')?.trim();
+  if (!retryAfter) return null;
+  const asSeconds = Number(retryAfter);
+  if (Number.isFinite(asSeconds) && asSeconds >= 0) return Math.ceil(asSeconds);
+  const asDate = Date.parse(retryAfter);
+  return Number.isNaN(asDate) ? null : Math.max(0, Math.ceil((asDate - Date.now()) / 1000));
+}
+
 // Keep the bearer entirely inside a short-lived repository-specific transport.
 // Passing it as a pooled token would retain it in the isolate's token-ID cache.
 function createOwnerRefreshAuth(
@@ -93,20 +101,30 @@ function createOwnerRefreshAuth(
     }
     if (unavailable) throw new Error('GitHub authorization unavailable');
     headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(url.href, options);
-    const remaining = response.headers.get('x-ratelimit-remaining');
-    const lowBudget = remaining !== null && Number(remaining) <= USER_REST_RESERVE;
+    let response: Response;
+    try {
+      response = await fetch(url.href, options);
+    } catch (error) {
+      unavailable = true;
+      throw error;
+    }
+    const remaining = response.headers.get('x-ratelimit-remaining')?.trim() || null;
+    // A 401 reports the Worker egress IP's anonymous 60/hr bucket, not the user's OAuth quota.
+    const lowBudget = response.status !== 401 && remaining !== null && Number(remaining) <= USER_REST_RESERVE;
     const rejected = [401, 403, 429].includes(response.status)
       || hasPrivateRepoScope(response.headers.get('x-oauth-scopes'));
-    if (lowBudget || rejected || (response.status >= 300 && response.status < 400)
+    const upstreamFailure = response.status === 408 || response.status >= 500;
+    if (lowBudget || rejected || upstreamFailure || (response.status >= 300 && response.status < 400)
       || (response.status === 404 && url.pathname === root)) {
       unavailable = true;
       await response.body?.cancel().catch(() => undefined);
       if (lowBudget || rejected) {
-        const retryAfter = parseRetryAfterSeconds(response.headers);
+        const retryAfter = parseExplicitRetryAfterSeconds(response.headers);
         const reset = Number(response.headers.get('x-ratelimit-reset'));
-        const untilReset = lowBudget && Number.isFinite(reset) ? reset - Math.floor(Date.now() / 1000) : 0;
-        await cooldown(Math.max(60, retryAfter ?? 900, untilReset));
+        const untilReset = (lowBudget || response.status === 429) && Number.isFinite(reset) && reset > 0
+          ? Math.max(0, Math.ceil(reset - Date.now() / 1000))
+          : null;
+        await cooldown(Math.max(60, retryAfter ?? untilReset ?? 900, untilReset ?? 0));
       }
       throw new Error('GitHub authorization or quota unavailable');
     }

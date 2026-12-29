@@ -3567,6 +3567,7 @@ async function processMessage(
           latestCommit.sha
         );
       } catch (treeLoadError) {
+        if (env.ownerAuth?.unavailable()) throw treeLoadError;
         log.warn(`Tree lookup unavailable for ${canonicalRepoOwner}/${canonicalRepoName}; falling back to /contents`, treeLoadError);
         repositoryTree = null;
         repositoryTreeIndex = null;
