@@ -86,6 +86,13 @@ async function loadSkillFilePayload(
   for (const key of keys) {
     const r2Object = await readSkillObject(r2, key, skill.source_type, skill.id);
     if (!r2Object) continue;
+    // A refresh can remove a companion file. Do not serve an older revision
+    // still present under the canonical or a legacy R2 key.
+    const storedCommit = r2Object.customMetadata?.commitSha;
+    if (skill.source_type === 'github' && skill.commit_sha && storedCommit && skill.commit_sha !== storedCommit) {
+      await r2Object.body?.cancel().catch(() => undefined);
+      continue;
+    }
 
     return {
       path: filePath,
@@ -96,7 +103,9 @@ async function loadSkillFilePayload(
   if (skill.source_type === 'github' && skill.visibility === 'public' && skill.repo_owner && skill.repo_name) {
     try {
       const fullPath = skill.skill_path ? `${skill.skill_path}/${filePath}` : filePath;
-      const contentUrl = `https://api.github.com/repos/${skill.repo_owner}/${skill.repo_name}/contents/${fullPath}`;
+      const path = fullPath.split('/').map(encodeURIComponent).join('/');
+      const ref = skill.commit_sha ? `?ref=${encodeURIComponent(skill.commit_sha)}` : '';
+      const contentUrl = `https://api.github.com/repos/${skill.repo_owner}/${skill.repo_name}/contents/${path}${ref}`;
 
       const response = await githubRequest(contentUrl, {
         token: githubToken,
@@ -113,9 +122,12 @@ async function loadSkillFilePayload(
         }
 
         const content = decodeBase64ToUtf8(data.content);
+        // An older edge request can finish after a newer indexing job.
+        // Only the indexer may replace an existing canonical object.
         await r2.put(primaryKey, content, {
+          onlyIf: { etagDoesNotMatch: '*' },
           httpMetadata: { contentType: 'text/plain' },
-          customMetadata: { skillId: skill.id, sourceType: 'github' },
+          customMetadata: { skillId: skill.id, sourceType: 'github', commitSha: skill.commit_sha ?? '' },
         });
 
         return { path: filePath, content };

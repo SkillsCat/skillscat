@@ -13,6 +13,13 @@ export interface IndexingMessage {
   submittedAt?: string;
   submissionUserId?: string;
   forceReindex?: boolean;
+  /** Owner-requested sync of already linked public paths. An empty skillPath targets only the root. */
+  refreshOwnerId?: number;
+  refreshAfterPath?: string;
+  /** The signed-in user requesting this refresh, never a token or session identifier. */
+  refreshActorId?: string;
+  refreshOrgId?: string;
+  refreshWithGithub?: boolean;
   queuedAsPending?: boolean;
   /** Internal counter for bounded self-requeue backoff before native Queue retries take over. */
   rateLimitDeferrals?: number;

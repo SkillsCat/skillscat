@@ -1,4 +1,7 @@
-import { readSkillObject } from '../src/lib/server/skill/r2-object';
+import { matchesSkillObject, readSkillObject } from '../src/lib/server/skill/r2-object';
+import {
+  authorizeOwnerRefresh, PRIORITY_INDEXING_QUEUE, REFRESH_TARGET_SQL, refreshTargetBindings, type OwnerRefreshAuth,
+} from './shared/owner-refresh';
 import { buildProcessedCandidateKey } from './shared/indexing-candidate';
 import { fetchRawGitHubText } from '../src/lib/server/github-client/raw-file';
 import { getRepositoryExclusion, reopenPublicRepository, markRepositoryUnavailable, confirmMissingIndexedRepository } from './shared/repository-removal';
@@ -20,7 +23,7 @@ import { recordDiscoveryStats, reserveDiscoveryAllowance, releaseDiscoveryAllowa
  */
 
 import type {
-  IndexingEnv,
+  IndexingEnv as WorkerEnv,
   IndexingMessage,
   ClassificationMessage,
   GitHubRepo,
@@ -61,12 +64,18 @@ import {
   resolveGitHubTokenCandidates,
 } from '../src/lib/server/github-client/token-pool';
 import {
+  createDurableObjectKvStore,
   createMemoizedDurableObjectKvStore,
   isDurableObjectKvStore,
 } from '../src/lib/server/state/client';
-import { invalidateCache } from '../src/lib/server/cache';
+import { invalidateCache, setCacheVersion } from '../src/lib/server/cache';
 import { invalidateCategoryCaches } from '../src/lib/server/cache/categories';
 import {
+  getPublicSkillDownloadCacheKey,
+  getPublicSkillFileCacheKey,
+  getRegistryRepoCacheKey,
+  getRegistrySkillCacheInvalidationKeys,
+  getSkillFilesCacheKey,
   getSkillPageCacheInvalidationKeys,
   getSkillSourceCacheKey,
   PUBLIC_DISCOVERY_PAGE_INVALIDATION_KEYS,
@@ -135,6 +144,12 @@ import {
 
 const log = createLogger('Indexing');
 
+type IndexingEnv = WorkerEnv & { ownerAuth?: OwnerRefreshAuth };
+
+function getIndexingAuth(env: IndexingEnv) {
+  return env.ownerAuth?.options ?? getGitHubRequestAuthFromEnv(env);
+}
+
 function getIndexingStateStore(env: IndexingEnv): KVNamespace {
   return env.KV;
 }
@@ -146,7 +161,7 @@ function getIndexingStateStore(env: IndexingEnv): KVNamespace {
 const MAX_FILES = 50;              // 最大文件数
 const MAX_FILE_SIZE = 512 * 1024;  // 单文件最大 512KB
 const MAX_TOTAL_SIZE = 5 * 1024 * 1024; // 总大小最大 5MB
-const R2_CACHE_PUT_CONCURRENCY = 6;
+const R2_CACHE_CONCURRENCY = 6;
 const MAX_DISCOVERED_SKILLS_PER_REPO = 100;
 const INDEXING_PROCESSED_TTL_SECONDS = 30 * 24 * 60 * 60;
 const INDEXING_PENDING_TTL_SECONDS = 6 * 60 * 60;
@@ -268,7 +283,9 @@ async function invalidateSkillCaches(
   skillId: string,
   slug: string | null,
   env: IndexingEnv,
-  reason: string
+  owner: string,
+  repo: string,
+  reusedVersion: { updatedAt: number; paths: string[] } | null
 ): Promise<void> {
   const resolvedSlug = slug || await loadSkillSlugById(env.DB, skillId);
   if (!resolvedSlug) {
@@ -277,16 +294,28 @@ async function invalidateSkillCaches(
 
   try {
     const cacheKeys = new Set<string>([
+      getRegistryRepoCacheKey(owner, repo),
+      ...getRegistrySkillCacheInvalidationKeys(resolvedSlug),
       ...getSkillDetailCacheKeys(resolvedSlug),
+      getSkillFilesCacheKey(resolvedSlug),
       `api:skill-files:${resolvedSlug}`,
       `skill:${skillId}`,
       getSkillSourceCacheKey(resolvedSlug),
       ...getSkillPageCacheInvalidationKeys(resolvedSlug),
     ]);
 
+    // A resource-only update or a forced repair can reuse the SKILL.md timestamp.
+    // Other updates rotate these keys through the source metadata above.
+    if (reusedVersion) {
+      cacheKeys.add(getPublicSkillDownloadCacheKey(resolvedSlug, reusedVersion.updatedAt));
+      for (const path of reusedVersion.paths) {
+        cacheKeys.add(getPublicSkillFileCacheKey(resolvedSlug, path, reusedVersion.updatedAt));
+      }
+    }
+
     await Promise.all([...cacheKeys].map((cacheKey) => invalidateCache(cacheKey)));
   } catch (error) {
-    log.error(`Failed to invalidate skill caches after ${reason}`, error);
+    log.error(`Failed to invalidate skill caches after GitHub content update for ${resolvedSlug}`, error);
   }
 }
 
@@ -572,7 +601,7 @@ function getPublicRepositoryReader(
   batchContext: IndexingBatchContext,
   expectedHeadSha?: string
 ): PublicGitHubRepositoryReader | undefined {
-  if (!isGitHubPublicFallbackEnabled(env.GITHUB_HTML_INDEXING_FALLBACK_ENABLED)) {
+  if (env.ownerAuth || !isGitHubPublicFallbackEnabled(env.GITHUB_HTML_INDEXING_FALLBACK_ENABLED)) {
     return undefined;
   }
   if (expectedHeadSha && !/^[a-f0-9]{40,64}$/i.test(expectedHeadSha)) {
@@ -1036,7 +1065,7 @@ export async function getLatestCommitSha(
   try {
     const commitUrl = `https://api.github.com/repos/${owner}/${name}/commits/${encodeURIComponent(branch)}`;
     const commitInfo = await githubFetch<{ sha: string }>(commitUrl, {
-      ...getGitHubRequestAuthFromEnv(env),
+      ...getIndexingAuth(env),
       apiVersion: env.GITHUB_API_VERSION,
       userAgent: 'SkillsCat-Indexing-Worker/1.0',
     });
@@ -1065,15 +1094,17 @@ export async function getLatestCommitSha(
 }
 
 /**
- * Extract the "last" pagination URL from a GitHub Link header.
+ * Only carry the page number across pagination, never the authority or repository.
  */
-function extractLastLinkUrl(linkHeader: string | null): string | null {
+function extractLastLinkUrl(linkHeader: string | null, commitsUrl: string): string | null {
   if (!linkHeader) return null;
 
   for (const part of linkHeader.split(',')) {
     const match = part.match(/<([^>]+)>;\s*rel="last"/);
     if (match?.[1]) {
-      return match[1];
+      if (!URL.canParse(match[1])) continue;
+      const page = new URL(match[1]).searchParams.get('page');
+      if (page && /^[1-9]\d{0,8}$/.test(page)) return `${commitsUrl}&page=${page}`;
     }
   }
 
@@ -1130,7 +1161,7 @@ export async function getSkillCommitDates(
   let newestResponse: Response;
   try {
     newestResponse = await githubRequest(commitsUrl, {
-      ...getGitHubRequestAuthFromEnv(env),
+      ...getIndexingAuth(env),
       apiVersion: env.GITHUB_API_VERSION,
       userAgent: 'SkillsCat-Indexing-Worker/1.0',
     });
@@ -1166,10 +1197,10 @@ export async function getSkillCommitDates(
     ? null
     : (getGitHubPathCommitCreatedAt(newestCommits[0]) ?? lastCommitAt);
 
-  const lastPageUrl = options?.skipFirstCommit ? null : extractLastLinkUrl(newestResponse.headers.get('link'));
+  const lastPageUrl = options?.skipFirstCommit ? null : extractLastLinkUrl(newestResponse.headers.get('link'), commitsUrl);
   if (lastPageUrl) {
     const oldestResponse = await githubRequest(lastPageUrl, {
-      ...getGitHubRequestAuthFromEnv(env),
+      ...getIndexingAuth(env),
       apiVersion: env.GITHUB_API_VERSION,
       userAgent: 'SkillsCat-Indexing-Worker/1.0',
     });
@@ -1242,7 +1273,7 @@ export async function getRepositoryTree(
   try {
     const treeUrl = `https://api.github.com/repos/${owner}/${name}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`;
     const treeData = await githubFetch<GitHubTreeResponse>(treeUrl, {
-      ...getGitHubRequestAuthFromEnv(env),
+      ...getIndexingAuth(env),
       apiVersion: env.GITHUB_API_VERSION,
       userAgent: 'SkillsCat-Indexing-Worker/1.0',
     });
@@ -1457,7 +1488,8 @@ export async function getExistingSkillSnapshot(
   owner: string,
   name: string,
   skillPath: string | null,
-  env: IndexingEnv
+  env: IndexingEnv,
+  refresh?: IndexingMessage
 ): Promise<ExistingSkillSnapshot | null> {
   const normalizedPath = skillPath || '';
 
@@ -1482,9 +1514,10 @@ export async function getExistingSkillSnapshot(
       indexed_at AS indexedAt
     FROM skills
     WHERE repo_owner = ? AND repo_name = ? AND COALESCE(skill_path, '') = ?
+      ${refresh ? `AND ${REFRESH_TARGET_SQL}` : ''}
     LIMIT 1
   `)
-    .bind(owner, name, normalizedPath)
+    .bind(owner, name, normalizedPath, ...(refresh ? refreshTargetBindings(refresh) : []))
     .first<ExistingSkillSnapshot>();
 
   return result || null;
@@ -2349,7 +2382,8 @@ async function fetchDirectoryFiles(
   commitSha?: string,
   prefetchedSkillMd?: { path: string; content: string } | null,
   treeIndex?: RepositoryTreeIndex,
-  previousSkillId?: string
+  previousSkillId?: string,
+  verifyCachedBlobs = false
 ): Promise<{ files: DirectoryFile[]; textContents: Map<string, string> }> {
   const files: DirectoryFile[] = [];
   const textContents = new Map<string, string>();
@@ -2399,7 +2433,7 @@ async function fetchDirectoryFiles(
       for (const candidateKey of buildGithubSkillR2Keys(owner, name, skillPath, relativePath)) {
         const cachedObject = await readSkillObject(env.R2, candidateKey, 'github', previousSkillId);
         if (!cachedObject) continue;
-        if (cachedObject.customMetadata?.blobSha && cachedObject.customMetadata.blobSha !== fileSha) {
+        if ((verifyCachedBlobs || cachedObject.customMetadata?.blobSha) && cachedObject.customMetadata?.blobSha !== fileSha) {
           await cachedObject.body?.cancel().catch(() => {});
           continue;
         }
@@ -2493,12 +2527,12 @@ async function fetchDirectoryFiles(
 
       const blobUrl = `https://api.github.com/repos/${owner}/${name}/git/blobs/${fileSha}`;
       const blobData = await githubFetch<{ content: string; encoding: string }>(blobUrl, {
-        ...getGitHubRequestAuthFromEnv(env),
+        ...getIndexingAuth(env),
         apiVersion: env.GITHUB_API_VERSION,
         userAgent: 'SkillsCat-Indexing-Worker/1.0',
       });
 
-      if (blobData && blobData.content) {
+      if (typeof blobData?.content === 'string') {
         try {
           const content = decodeLimitedGitHubBase64Text(
             blobData.content,
@@ -2524,7 +2558,7 @@ async function fetchDirectoryFiles(
 /**
  * Cache directory files to R2 with bounded concurrency.
  */
-async function cacheDirectoryFiles(
+export async function cacheDirectoryFiles(
   skillId: string,
   owner: string,
   name: string,
@@ -2538,39 +2572,29 @@ async function cacheDirectoryFiles(
   if (!r2Prefix) {
     throw new Error(`Unable to build GitHub skill R2 prefix for ${owner}/${name}`);
   }
-  const entries = Array.from(textContents.entries());
-  if (entries.length === 0) {
-    log.log(`Cached 0 text files to R2 with prefix: ${r2Prefix}`);
-    return;
-  }
-
   const fileByPath = new Map(directoryFiles.map((file) => [file.path, file]));
   const indexedAt = new Date().toISOString();
-  let nextIndex = 0;
-  const workerCount = Math.min(R2_CACHE_PUT_CONCURRENCY, entries.length);
+  const put = async (path: string, content: string, source = path) => {
+    await env.R2.put(r2Prefix + path, content, {
+      httpMetadata: { contentType: 'text/plain' },
+      customMetadata: { skillId, commitSha, blobSha: fileByPath.get(source)?.sha || '', indexedAt },
+    });
+  };
 
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < entries.length) {
-        const currentIndex = nextIndex++;
-        const [relativePath, content] = entries[currentIndex];
-        const r2Path = `${r2Prefix}${relativePath}`;
-        const fileMeta = fileByPath.get(relativePath);
+  // The parent checks SKILL.md metadata to detect interrupted writes. Publish
+  // that object last, after every companion write has completed successfully.
+  // Drain pending writes on failure before the caller releases the repo lease.
+  const companions = [...textContents.entries()].filter(([path]) => path !== 'SKILL.md');
+  for (let i = 0; i < companions.length; i += R2_CACHE_CONCURRENCY) {
+    const writes = companions.slice(i, i + R2_CACHE_CONCURRENCY).map(([path, content]) => put(path, content));
+    const failed = (await Promise.allSettled(writes)).find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
 
-        await env.R2.put(r2Path, content, {
-          httpMetadata: {
-            contentType: 'text/plain',
-          },
-          customMetadata: {
-            skillId,
-            commitSha,
-            blobSha: fileMeta?.sha || '',
-            indexedAt,
-          },
-        });
-      }
-    })
-  );
+  const source = textContents.has('SKILL.md') ? 'SKILL.md'
+    : [...textContents.keys()].find(path => path.toLowerCase() === 'skill.md') ?? 'SKILL.md';
+  const markdown = textContents.get(source);
+  if (markdown !== undefined) await put('SKILL.md', markdown, source);
 
   log.log(`Cached ${textContents.size} text files to R2 with prefix: ${r2Prefix}`);
 }
@@ -2584,7 +2608,7 @@ async function getRepoInfo(
   try {
     return {
       repo: await githubFetch<GitHubRepo>(getRepoApiUrl(owner, name), {
-        ...getGitHubRequestAuthFromEnv(env),
+        ...getIndexingAuth(env),
         apiVersion: env.GITHUB_API_VERSION,
         userAgent: 'SkillsCat-Indexing-Worker/1.0',
       }),
@@ -2615,6 +2639,8 @@ async function getRepoInfoCached(
       const excluded = await getRepositoryExclusion(env.DB, owner, name);
       if (excluded && (excluded.reason !== 'upstream' || !await reopenPublicRepository(env.DB, owner, name))) return null;
       const { repo, markedUnavailable } = await getRepoInfo(owner, name, env, publicReader);
+      // A viewer-only response must never update public availability or expose private metadata.
+      if (env.ownerAuth && (repo?.private !== false || repo.visibility !== 'public')) return null;
       if (!repo) {
         if (!markedUnavailable) await confirmMissingIndexedRepository(env.DB, owner, name);
       } else if (repo.private === true || repo.visibility === 'private' || repo.visibility === 'internal') {
@@ -2703,7 +2729,7 @@ export async function getSkillMd(
       content = await githubFetch<GitHubContent>(
         `${getContentsApiUrl(owner, name, path)}?ref=${encodeURIComponent(commitSha)}`,
         {
-          ...getGitHubRequestAuthFromEnv(env),
+          ...getIndexingAuth(env),
           apiVersion: env.GITHUB_API_VERSION,
           userAgent: 'SkillsCat-Indexing-Worker/1.0',
         }
@@ -2949,18 +2975,23 @@ async function updateSkill(
   fileStructure: FileStructure,
   env: IndexingEnv,
   license: LicenseAssessment,
-  repository: string
+  repository: string,
+  refresh?: IndexingMessage
 ): Promise<string | null> {
   const now = Date.now();
   const updatedAt = persistenceMetadata.lastCommitAt ?? now;
   const serializedFileStructure = JSON.stringify(fileStructure);
 
-  const updateGuard = {
+  const updateGuard: { sql: string; values: (string | number | null)[] } = {
     sql: `source_type = 'github' AND github_hidden_visibility IS NULL
       AND NOT EXISTS (SELECT 1 FROM github_index_exclusions WHERE repository = ?)
       AND (? IN ('restricted', 'unavailable') OR ${GITHUB_LICENSE_GRANT_SQL})`,
     values: [repository, license.status, repository, commitSha],
   };
+  if (refresh) {
+    updateGuard.sql += ` AND ${REFRESH_TARGET_SQL}`;
+    updateGuard.values.push(...refreshTargetBindings(refresh));
+  }
 
   const update = env.DB.prepare(`
     UPDATE skills SET
@@ -2969,6 +3000,7 @@ async function updateSkill(
       quality_status = 'pending',
       license_status = ?, license_label = ?, license_source = ?, license_checked_at = ?, license_next_check_at = ?,
       license_checked_head = ?, license_checked_commit = ?,
+      readme = NULL,
       summary = CASE WHEN content_hash IS NOT ? THEN NULL ELSE summary END,
       content_updated_at = CASE WHEN content_hash IS NOT ? THEN ? ELSE content_updated_at END,
       content_hash = ?,
@@ -3081,6 +3113,10 @@ export function extractFrontmatterCategories(frontmatter: SkillFrontmatter | nul
 export function getMessageDedupKey(message: IndexingMessage): string {
   const owner = message.repoOwner.toLowerCase();
   const repo = message.repoName.toLowerCase();
+  if (message.refreshOwnerId !== undefined) {
+    const target = message.skillPath === undefined ? `page:${message.refreshAfterPath ?? ''}` : `path:${message.skillPath}`;
+    return `${owner}/${repo}:refresh:${message.refreshOwnerId}:${target}`;
+  }
   const path = (message.skillPath || '').toLowerCase();
   const submissionUserId = getUserSubmissionContext(message)?.userId;
   // Continuations enumerate a pinned tree. Different pages (or revisions) must
@@ -3095,7 +3131,7 @@ function shouldProcessDuplicateBatchMessage(
   currentMessage: IndexingMessage,
   existingState: { queuedAsPending: boolean } | undefined
 ): boolean {
-  if (!existingState || currentMessage.forceReindex) {
+  if (!existingState || (currentMessage.forceReindex && currentMessage.refreshOwnerId === undefined)) {
     return true;
   }
 
@@ -3238,15 +3274,55 @@ export async function queueDiscoveredSkillPaths(
   }
 }
 
+// Use the existing repo/path index and a stable cursor. Never let an owner
+// refresh turn into unrestricted discovery of newly added or hidden paths.
+async function queueLinkedRefreshPaths(message: IndexingMessage, headSha: string, env: IndexingEnv) {
+  const pageSize = 25;
+  const { repoOwner, repoName, refreshOwnerId, refreshAfterPath } = message;
+  const page = await env.DB.prepare(`
+    SELECT id, COALESCE(skill_path, '') AS path, (commit_sha IS ? AND readme IS NULL) AS checkCache
+    FROM skills WHERE repo_owner = ? AND repo_name = ? AND ${REFRESH_TARGET_SQL}
+      ${refreshAfterPath === undefined ? '' : "AND COALESCE(skill_path, '') > ?"}
+    ORDER BY COALESCE(skill_path, '') LIMIT ?
+  `).bind(headSha, repoOwner, repoName, ...refreshTargetBindings(message),
+    ...(refreshAfterPath === undefined ? [] : [refreshAfterPath]), pageSize + 1)
+    .all<{ id: string; path: string; checkCache: number }>();
+
+  // D1 may be ahead of R2 after an interrupted write. Check only metadata
+  // for unchanged skills, in bounded groups, and leave healthy rows alone.
+  const jobs: IndexingMessage[] = [];
+  const refreshWithGithub = Boolean(env.ownerAuth);
+  const rows = page.results.slice(0, pageSize);
+  for (let i = 0; i < rows.length; i += R2_CACHE_CONCURRENCY) {
+    const group = rows.slice(i, i + R2_CACHE_CONCURRENCY);
+    const current = await Promise.all(group.map(async row => {
+      if (!row.checkCache) return false;
+      const stored = await env.R2.head(buildGithubSkillR2Key(repoOwner, repoName, row.path, 'SKILL.md'));
+      return stored?.customMetadata?.commitSha === headSha && matchesSkillObject(stored, 'github', row.id);
+    }));
+    group.forEach(({ path }, index) => {
+      if (!current[index]) jobs.push({
+        type: 'check_skill', repoOwner, repoName, refreshOwnerId, skillPath: path, forceReindex: true,
+        refreshActorId: message.refreshActorId, refreshOrgId: message.refreshOrgId, refreshWithGithub,
+      });
+    });
+  }
+  if (page.results.length > pageSize) {
+    jobs.push({ ...message, refreshWithGithub, refreshAfterPath: page.results[pageSize - 1].path });
+  }
+  if (jobs.length) await env.INDEXING_QUEUE.sendBatch(jobs.map(body => ({ body })));
+}
+
 async function processMessage(
   message: IndexingMessage,
   env: IndexingEnv,
   batchContext: IndexingBatchContext
 ): Promise<void> {
   const { repoOwner, repoName, skillPath, forceReindex } = message;
-  const source = message.submittedBy ? 'user-submit' : (message.discoverySource || 'github-events');
+  const ownerRefresh = message.refreshOwnerId !== undefined;
+  const source = ownerRefresh ? 'owner-refresh' : message.submittedBy ? 'user-submit' : (message.discoverySource || 'github-events');
 
-  log.log(`Processing repo: ${repoOwner}/${repoName} (source: ${source}, skillPath: ${skillPath || 'root'})`, JSON.stringify(message));
+  log.log(`Processing repo: ${repoOwner}/${repoName} (source: ${source}, skillPath: ${skillPath || 'root'})`, ownerRefresh ? '' : JSON.stringify(message));
 
   // Step 1: Get repository info. The public reader is request-scoped and is
   // only used when the authenticated GitHub path is unavailable.
@@ -3273,8 +3349,13 @@ async function processMessage(
     return;
   }
 
-  const canonicalRepoOwner = repo.owner?.login || repoOwner;
-  const canonicalRepoName = repo.name || repoName;
+  // A repository may have been transferred or renamed while the job waited.
+  if (ownerRefresh && (repo.owner?.id !== message.refreshOwnerId
+    || repo.owner.login?.toLowerCase() !== repoOwner.toLowerCase()
+    || repo.name?.toLowerCase() !== repoName.toLowerCase())) return;
+  // Keep the exact D1/R2 identity after a case-only GitHub rename.
+  const canonicalRepoOwner = ownerRefresh ? repoOwner : repo.owner?.login || repoOwner;
+  const canonicalRepoName = ownerRefresh ? repoName : repo.name || repoName;
   const publicHeadReader = getPublicRepositoryReader(
     canonicalRepoOwner,
     canonicalRepoName,
@@ -3318,6 +3399,10 @@ async function processMessage(
   }
 
   log.log(`Latest commit: ${latestCommit.sha} (branch: ${latestCommit.branch})`);
+  if (ownerRefresh && skillPath === undefined) {
+    await queueLinkedRefreshPaths(message, latestCommit.sha, env);
+    return;
+  }
   const publicReader = getPublicRepositoryReader(
     canonicalRepoOwner,
     canonicalRepoName,
@@ -3362,7 +3447,7 @@ async function processMessage(
   const requestedRepoKey = getRepoCacheKey(repoOwner, repoName);
 
   try {
-    if (!skillPath) {
+    if (!skillPath && !ownerRefresh) {
       try {
         repositoryTree = await getRepositoryTreeCached(
           canonicalRepoOwner,
@@ -3424,10 +3509,14 @@ async function processMessage(
       canonicalRepoOwner,
       canonicalRepoName,
       skillPath || null,
-      env
+      env,
+      ownerRefresh ? message : undefined
     );
     // OpenClaw uploads can occupy the same repository/path uniqueness key.
     if (existingSkill?.sourceType === 'upload') return;
+    // The parent checks both commit and cache freshness. A child retry must repair
+    // R2 or invalidate caches if the previous attempt already committed to D1.
+    if (ownerRefresh && !existingSkill) return;
     const storedCommitSha = getStoredSourceCommitSha(existingSource) || existingSkill?.commitSha || null;
     const shouldFetchContent = forceReindex
       || !storedCommitSha
@@ -3511,7 +3600,7 @@ async function processMessage(
         publicReader,
         discoveredSkillFilePath
       );
-      if (!restSkillMd && !skillPath) {
+      if (!restSkillMd && !skillPath && !ownerRefresh) {
         const repositorySkillPaths = discoveredRepositorySkillPaths || await scanRepositorySkillPaths(
           canonicalRepoOwner,
           canonicalRepoName,
@@ -3579,6 +3668,12 @@ async function processMessage(
       )
       : undefined;
 
+    if (ownerRefresh) {
+      // Do not re-use a stale legacy object when the D1 blob SHA has already advanced.
+      previousFileShas?.delete('SKILL.md');
+      previousFileShas?.delete('skill.md');
+    }
+
     try {
       const treeForDirectory = repositoryTree || await getRepositoryTreeCached(
         canonicalRepoOwner,
@@ -3622,7 +3717,8 @@ async function processMessage(
         latestCommit.sha,
         prefetchedSkillMd,
         repositoryTreeIndex,
-        existingSkill?.id
+        existingSkill?.id,
+        ownerRefresh
       );
       directoryFiles = result.files;
       textContents = result.textContents;
@@ -3633,6 +3729,9 @@ async function processMessage(
         }
       }
     } catch (err) {
+      // A transient upstream error must not replace a complete linked bundle
+      // with only its markdown or mark the failed refresh as complete.
+      if (ownerRefresh) throw err;
       log.error(`Failed to fetch directory files: ${canonicalRepoOwner}/${canonicalRepoName}`, err);
       // Fallback: just use SKILL.md content
       let skillMdContent = '';
@@ -3679,7 +3778,7 @@ async function processMessage(
           const blobData = await githubFetch<{ content: string; encoding: string }>(
             `https://api.github.com/repos/${canonicalRepoOwner}/${canonicalRepoName}/git/blobs/${encodeURIComponent(skillMd.sha)}`,
             {
-              ...getGitHubRequestAuthFromEnv(env),
+              ...getIndexingAuth(env),
               apiVersion: env.GITHUB_API_VERSION,
               userAgent: 'SkillsCat-Indexing-Worker/1.0',
             }
@@ -3712,8 +3811,13 @@ async function processMessage(
       }];
     }
 
-    // Get SKILL.md content for parsing
-    const skillMdContent = textContents.get('SKILL.md') || textContents.get('skill.md') || '';
+    if (ownerRefresh && directoryFiles.some(file => file.type === 'text' && !textContents.has(file.path))) {
+      throw new Error('Incomplete GitHub refresh bundle');
+    }
+
+    // Match the spelling selected by the Git tree, including mixed-case entry files.
+    const markdownPath = skillMd.path.split('/').at(-1) || 'SKILL.md';
+    const skillMdContent = textContents.get(markdownPath) || textContents.get('SKILL.md') || textContents.get('skill.md') || '';
     if (!skillMdContent) {
       log.error('SKILL.md content not found in fetched files');
       shouldMarkProcessed = true;
@@ -3873,7 +3977,7 @@ async function processMessage(
     const repoKey = getRepoCacheKey(canonicalRepoOwner, canonicalRepoName);
     let reader = batchContext.licenseReaders.get(repoKey);
     if (!reader) {
-      reader = new GithubLicenseReader(canonicalRepoOwner, canonicalRepoName, { ...getGitHubRequestAuthFromEnv(env), maxRetries: 0 });
+      reader = new GithubLicenseReader(canonicalRepoOwner, canonicalRepoName, { ...getIndexingAuth(env), maxRetries: 0 });
       batchContext.licenseReaders.set(repoKey, reader);
     }
     const licenseTree = repositoryTree?.publicSnapshot ? null : repositoryTree;
@@ -3881,10 +3985,12 @@ async function processMessage(
     const license = await reader.review(latestCommit.sha, skillPath || '', licenseTree ? {
       tree: licenseTree, treeIndex: licenseTreeIndex, markdown: skillMdContent, contents: textContents,
     } : undefined).catch((error): LicenseAssessment => {
+      if (env.ownerAuth?.unavailable()) throw error;
       log.warn(`License review deferred for ${repoKey}`, error);
       return { status: 'pending', label: null, source: 'github_unavailable' };
     });
 
+    if (env.ownerAuth?.unavailable()) throw new Error('GitHub refresh authorization unavailable');
     if (license.status !== 'pending') {
       await reader.observeCurrentRoot(
         env.DB,
@@ -3908,7 +4014,7 @@ async function processMessage(
         mergedPersistenceMetadata,
         latestCommit.sha,
         fileStructure,
-        env, license, repoKey
+        env, license, repoKey, ownerRefresh ? message : undefined
       );
       if (!updatedId) {
         const excluded = await getRepositoryExclusion(env.DB, canonicalRepoOwner, canonicalRepoName);
@@ -4152,11 +4258,23 @@ async function processMessage(
       );
     }
 
+    const version = mergedPersistenceMetadata.lastCommitAt;
     await invalidateSkillCaches(
       skillId,
       skillSlug,
       env,
-      `github content update ${canonicalRepoOwner}/${canonicalRepoName}${skillPath ? `/${skillPath}` : ''}`
+      canonicalRepoOwner,
+      canonicalRepoName,
+      version !== null && version === existingSkill?.lastCommitAt ? {
+        updatedAt: version,
+        paths: [
+          'SKILL.md',
+          ...(forceReindex && previousFileShas ? previousFileShas.keys() : []),
+          ...directoryFiles
+            .filter(file => file.type === 'text' && (forceReindex || previousFileShas?.get(file.path) !== file.sha))
+            .map(file => file.path),
+        ],
+      } : null
     );
 
     if (isIndexNowEnabled(env)) {
@@ -4244,126 +4362,228 @@ async function processMessage(
 export default {
   async queue(
     batch: MessageBatch<IndexingMessage>,
-    env: IndexingEnv,
+    env: WorkerEnv,
     ctx: ExecutionContext
   ): Promise<void> {
-    log.log(`Processing batch of ${batch.messages.length} messages`);
-    const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
-    const runtimeEnv = withGitHubRateLimitKVOverride(
-      env,
-      isDurableObjectKvStore(sharedRateLimitKV)
-        ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
-        : sharedRateLimitKV
-    );
-    const seenInBatch = new Map<string, { queuedAsPending: boolean }>();
-    const messagesToProcess: Message<IndexingMessage>[] = [];
-    const duplicateCompletions = new Map<string, number>();
+    setCacheVersion(env.CACHE_VERSION);
+    if (batch.queue !== PRIORITY_INDEXING_QUEUE) {
+      // A misrouted refresh must never bypass the owner's authorization check.
+      const messages = batch.messages.filter(message => {
+        if (message.body.refreshOwnerId === undefined && message.body.refreshActorId === undefined) return true;
+        log.error('Owner refresh received outside priority queue');
+        message.ack();
+        return false;
+      });
+      if (messages.length) await runIndexingBatch({ messages }, env, ctx);
+      return;
+    }
 
+    // Only the dedicated consumer may use a user's grant. Keep tree, license
+    // and metadata memoization scoped to the requester and repository.
+    const groups = new Map<string, Message<IndexingMessage>[]>();
     for (const message of batch.messages) {
-      const dedupKey = getMessageDedupKey(message.body);
-      const seenState = seenInBatch.get(dedupKey);
-
-      if (!shouldProcessDuplicateBatchMessage(message.body, seenState)) {
-        log.log(`Skipping duplicate message in batch: ${dedupKey}`);
-        if (message.body.discoverySource) duplicateCompletions.set(message.body.discoverySource, (duplicateCompletions.get(message.body.discoverySource) ?? 0) + 1);
+      const job = message.body;
+      if (!job.refreshActorId || !job.refreshOwnerId || job.type !== 'check_skill') {
         message.ack();
         continue;
       }
-
-      seenInBatch.set(dedupKey, {
-        queuedAsPending: Boolean(seenState?.queuedAsPending || message.body.queuedAsPending),
-      });
-      messagesToProcess.push(message);
+      const key = JSON.stringify([job.refreshActorId, job.refreshOrgId, job.refreshOwnerId, job.repoOwner, job.repoName, job.refreshWithGithub]);
+      const group = groups.get(key) ?? [];
+      group.push(message);
+      groups.set(key, group);
     }
-
-    for (const [source, completed] of duplicateCompletions) await recordDiscoveryStats(env.DB, source, { completed });
-    if (messagesToProcess.length === 0) {
-      return;
-    }
-
-    let admission: IndexingRateLimitAdmission;
-    try {
-      admission = await reserveIndexingRateLimitBudget(runtimeEnv, messagesToProcess.length);
-    } catch (error) {
-      log.warn('GitHub rate limit admission check failed; deferring the batch', error);
-      admission = {
-        allowed: false,
-        status: 'error',
-        remaining: null,
-        required: null,
-        resetAtEpochSec: null,
-        retryAtEpochSec: null,
-      };
-    }
-    if (!admission.allowed) {
-      const retryAtEpochSec = admission.status === 'insufficient'
-        ? admission.retryAtEpochSec
-        : null;
-      const delaySeconds = await deferIndexingMessagesForBudget(
-        messagesToProcess,
-        runtimeEnv,
-        retryAtEpochSec
-      );
-      log.warn(
-        `Deferring indexing batch for GitHub core budget: status=${admission.status}, remaining=${admission.remaining}, required=${admission.required}, retry_in=${delaySeconds}s`
-      );
-      return;
-    }
-
-    const batchContext = createIndexingBatchContext();
-    batchContext.waitUntil = ctx?.waitUntil?.bind(ctx);
-    for (const message of messagesToProcess) {
-      const repoKey = getRepoCacheKey(message.body.repoOwner, message.body.repoName);
-      batchContext.repoMessageCounts.set(repoKey, (batchContext.repoMessageCounts.get(repoKey) ?? 0) + 1);
-    }
-
-    const completedBySource = new Map<string, number>();
-    const failedBySource = new Map<string, number>();
-    for (const message of messagesToProcess) {
-      const dedupKey = getMessageDedupKey(message.body);
-
+    for (const messages of groups.values()) {
       try {
-        if (!message.body.forceReindex) {
-          log.log(`Processing deduped queue candidate: ${dedupKey}`);
+        const authorization = await authorizeOwnerRefresh(env, messages[0].body);
+        if (authorization === 'denied') {
+          for (const message of messages) message.ack();
+          continue;
         }
-        log.log(`Processing message ID: ${message.id}`);
-        await processMessage(message.body, runtimeEnv, batchContext);
-        message.ack();
-        if (message.body.discoverySource) completedBySource.set(message.body.discoverySource, (completedBySource.get(message.body.discoverySource) ?? 0) + 1);
-        log.log(`Message acknowledged: ${message.id}`);
-      } catch (error) {
-        if (message.body.discoverySource) failedBySource.set(message.body.discoverySource, (failedBySource.get(message.body.discoverySource) ?? 0) + 1);
-        log.error(`Error processing message ${message.id}:`, error);
-        const delaySeconds = error instanceof DiscoveryBudgetExhausted
-          ? Math.min(43200, Math.max(60, Math.ceil((86400000 - Date.now() % 86400000) / 1000)))
-          : getQueueRetryDelaySeconds(null);
-        message.retry({ delaySeconds });
-        log.log(`Message scheduled for retry in ${delaySeconds}s: ${message.id}`);
+        // Children, cursor continuations and quota deferrals stay on this queue.
+        await runIndexingBatch({ messages }, {
+          ...env,
+          INDEXING_QUEUE: env.PRIORITY_INDEXING_QUEUE,
+          ownerAuth: authorization === 'platform' ? undefined : authorization,
+          // The reserve held back from discovery is available to manual requests.
+          GITHUB_INDEXING_REST_RESERVE: '0',
+        }, ctx);
+      } catch {
+        log.error('Priority refresh group could not run');
+        for (const message of messages) message.retry({ delaySeconds: getQueueRetryDelaySeconds(null) });
       }
-    }
-
-    if (batchContext.pendingDiscoveryInvalidation) {
-      await invalidatePublicDiscoveryCaches(`indexing batch (${batch.messages.length} messages)`);
-    }
-    if (batchContext.affectedCategorySlugs.size > 0) {
-      try {
-        await invalidateCategoryCaches(batchContext.affectedCategorySlugs);
-      } catch (error) {
-        log.error('Failed to invalidate category caches after inline classification:', error);
-      }
-    }
-    if (batchContext.newSkillsBySource.size && env.R2) await env.R2.delete(TRENDING_SNAPSHOT_KEY);
-    for (const source of new Set([...completedBySource.keys(), ...failedBySource.keys(), ...batchContext.newSkillsBySource.keys()])) {
-      await recordDiscoveryStats(env.DB, source, { completed: completedBySource.get(source), failed: failedBySource.get(source), indexed: batchContext.newSkillsBySource.get(source) });
-    }
-    log.log(JSON.stringify({ event: 'indexing_yield', indexed: Object.fromEntries(batchContext.newSkillsBySource), completed: Object.fromEntries(completedBySource), failed: Object.fromEntries(failedBySource) }));
-    if (isIndexNowEnabled(env) && batchContext.indexNowUrls.size > 0) {
-      scheduleIndexNowSubmission({
-        env: runtimeEnv,
-        urls: [...batchContext.indexNowUrls],
-        source: `indexing:batch:${batch.messages.length}`,
-        waitUntil: ctx.waitUntil.bind(ctx),
-      });
     }
   },
 };
+
+async function runIndexingBatch(
+  batch: Pick<MessageBatch<IndexingMessage>, 'messages'>,
+  env: IndexingEnv,
+  ctx: ExecutionContext
+): Promise<void> {
+  log.log(`Processing batch of ${batch.messages.length} messages`);
+  const sharedRateLimitKV = getGitHubRateLimitKVFromEnv(env);
+  const runtimeEnv = withGitHubRateLimitKVOverride(
+    env,
+    isDurableObjectKvStore(sharedRateLimitKV)
+      ? createMemoizedDurableObjectKvStore(sharedRateLimitKV)
+      : sharedRateLimitKV
+  );
+  const seenInBatch = new Map<string, { queuedAsPending: boolean }>();
+  const messagesToProcess: Message<IndexingMessage>[] = [];
+  const duplicateCompletions = new Map<string, number>();
+
+  for (const message of batch.messages) {
+    const dedupKey = getMessageDedupKey(message.body);
+    const seenState = seenInBatch.get(dedupKey);
+
+    if (!shouldProcessDuplicateBatchMessage(message.body, seenState)) {
+      log.log(`Skipping duplicate message in batch: ${dedupKey}`);
+      if (message.body.discoverySource) duplicateCompletions.set(message.body.discoverySource, (duplicateCompletions.get(message.body.discoverySource) ?? 0) + 1);
+      message.ack();
+      continue;
+    }
+
+    seenInBatch.set(dedupKey, {
+      queuedAsPending: Boolean(seenState?.queuedAsPending || message.body.queuedAsPending),
+    });
+    messagesToProcess.push(message);
+  }
+
+  for (const [source, completed] of duplicateCompletions) await recordDiscoveryStats(env.DB, source, { completed });
+  if (messagesToProcess.length === 0) {
+    return;
+  }
+
+  const batchContext = createIndexingBatchContext();
+  batchContext.waitUntil = ctx?.waitUntil?.bind(ctx);
+  const byRepo = new Map<string, Message<IndexingMessage>[]>();
+  for (const message of messagesToProcess) {
+    const key = getRepoCacheKey(message.body.repoOwner, message.body.repoName);
+    const group = byRepo.get(key) ?? [];
+    group.push(message);
+    byRepo.set(key, group);
+    batchContext.repoMessageCounts.set(key, group.length);
+  }
+
+  // Hold only the repository currently being processed. Reserve platform
+  // quota after acquiring the lease so a competing consumer costs no budget.
+  // Cloudflare caps queue invocations at 15 minutes, shorter than the lease.
+  const leases = createDurableObjectKvStore(env.STATE_DO, { objectName: 'rate-limit-global' });
+  const leaseSeconds = 16 * 60;
+  const completedBySource = new Map<string, number>();
+  const failedBySource = new Map<string, number>();
+  const fallback: Message<IndexingMessage>[] = [];
+  for (const [repo, group] of byRepo) {
+    const leaseKey = 'indexing-lease:v1:' + repo;
+    if (leases) {
+      const lease = await leases.putIfChanged(leaseKey, JSON.stringify({ updatedAtEpochMs: Date.now() }), {
+        expirationTtl: leaseSeconds, noopWithinMs: leaseSeconds * 1000, ignoreFields: ['updatedAtEpochMs'],
+      }).catch(() => null);
+      if (!lease?.written) {
+        for (const message of group) {
+          const attempt = message.attempts ?? 1;
+          message.retry({ delaySeconds: attempt === 1 ? 5 : attempt === 2 ? 60 : leaseSeconds });
+        }
+        byRepo.delete(repo);
+        continue;
+      }
+    }
+    try {
+      if (!env.ownerAuth) {
+        let admission: IndexingRateLimitAdmission;
+        try {
+          admission = await reserveIndexingRateLimitBudget(runtimeEnv, group.length);
+        } catch (error) {
+          log.warn('GitHub rate limit admission check failed; deferring the batch', error);
+          admission = {
+            allowed: false,
+            status: 'error',
+            remaining: null,
+            required: null,
+            resetAtEpochSec: null,
+            retryAtEpochSec: null,
+          };
+        }
+        if (!admission.allowed) {
+          // Preserve per-message backoff in a single send for all remaining repositories.
+          const pending = [...byRepo.values()].flat();
+          const retryAt = admission.status === 'insufficient' ? admission.retryAtEpochSec : null;
+          const delay = await deferIndexingMessagesForBudget(pending, runtimeEnv, retryAt);
+          log.warn(`Deferring indexing for GitHub core budget: status=${admission.status}, remaining=${admission.remaining}, required=${admission.required}, retry_in=${delay}s`);
+          break;
+        }
+      }
+      for (const message of group) {
+        if (env.ownerAuth?.unavailable()) {
+          fallback.push(message);
+          continue;
+        }
+        try {
+          if (!message.body.forceReindex) {
+            log.log(`Processing deduped queue candidate: ${getMessageDedupKey(message.body)}`);
+          }
+          log.log(`Processing message ID: ${message.id}`);
+          await processMessage(message.body, runtimeEnv, batchContext);
+          if (env.ownerAuth?.unavailable()) {
+            fallback.push(message);
+            continue;
+          }
+          message.ack();
+          if (message.body.discoverySource) completedBySource.set(message.body.discoverySource, (completedBySource.get(message.body.discoverySource) ?? 0) + 1);
+          log.log(`Message acknowledged: ${message.id}`);
+        } catch (error) {
+          if (env.ownerAuth?.unavailable()) {
+            fallback.push(message);
+            continue;
+          }
+          if (message.body.discoverySource) failedBySource.set(message.body.discoverySource, (failedBySource.get(message.body.discoverySource) ?? 0) + 1);
+          log.error(`Error processing message ${message.id}:`, error);
+          const delaySeconds = error instanceof DiscoveryBudgetExhausted
+            ? Math.min(43200, Math.max(60, Math.ceil((86400000 - Date.now() % 86400000) / 1000)))
+            : getQueueRetryDelaySeconds(null);
+          message.retry({ delaySeconds });
+          log.log(`Message scheduled for retry in ${delaySeconds}s: ${message.id}`);
+        }
+      }
+    } finally {
+      byRepo.delete(repo);
+      if (leases) await leases.delete(leaseKey).catch(() => log.warn('Could not release indexing lease', repo));
+    }
+  }
+
+  if (fallback.length) {
+    // Switch only once. The new delivery will recheck ownership and use
+    // platform admission without hitting a revoked or rate-limited grant again.
+    try {
+      await env.PRIORITY_INDEXING_QUEUE.sendBatch(fallback.map(({ body }) => ({
+        body: { ...body, refreshWithGithub: false },
+      })));
+      for (const message of fallback) message.ack();
+    } catch {
+      for (const message of fallback) message.retry({ delaySeconds: getQueueRetryDelaySeconds(null) });
+    }
+  }
+  if (batchContext.pendingDiscoveryInvalidation) {
+    await invalidatePublicDiscoveryCaches(`indexing batch (${batch.messages.length} messages)`);
+  }
+  if (batchContext.affectedCategorySlugs.size > 0) {
+    try {
+      await invalidateCategoryCaches(batchContext.affectedCategorySlugs);
+    } catch (error) {
+      log.error('Failed to invalidate category caches after inline classification:', error);
+    }
+  }
+  if (batchContext.newSkillsBySource.size && env.R2) await env.R2.delete(TRENDING_SNAPSHOT_KEY);
+  for (const source of new Set([...completedBySource.keys(), ...failedBySource.keys(), ...batchContext.newSkillsBySource.keys()])) {
+    await recordDiscoveryStats(env.DB, source, { completed: completedBySource.get(source), failed: failedBySource.get(source), indexed: batchContext.newSkillsBySource.get(source) });
+  }
+  log.log(JSON.stringify({ event: 'indexing_yield', indexed: Object.fromEntries(batchContext.newSkillsBySource), completed: Object.fromEntries(completedBySource), failed: Object.fromEntries(failedBySource) }));
+  if (isIndexNowEnabled(env) && batchContext.indexNowUrls.size > 0) {
+    scheduleIndexNowSubmission({
+      env: runtimeEnv,
+      urls: [...batchContext.indexNowUrls],
+      source: `indexing:batch:${batch.messages.length}`,
+      waitUntil: ctx.waitUntil.bind(ctx),
+    });
+  }
+}

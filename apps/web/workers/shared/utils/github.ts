@@ -7,6 +7,7 @@ const GITHUB_API_BASE = 'https://api.github.com';
 
 export interface GitHubFetchOptions {
   fetch?: typeof fetch;
+  cache?: 'off' | 'auto';
   graphqlFallback?: 'off' | 'auto';
   token?: string | string[];
   apiVersion?: string;
@@ -41,6 +42,7 @@ export async function githubFetch<T>(
 
   const response = await githubRequest(url, {
     fetch: options.fetch,
+    cache: options.cache,
     graphqlFallback: options.graphqlFallback,
     token,
     apiVersion,

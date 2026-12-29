@@ -78,6 +78,17 @@ describe('chooseBestR2Bundle', () => {
     expect(result.files.map((file) => file.path)).toEqual(['SKILL.md']);
   });
 
+  it('only installs the canonical entry when indexing also stored a lowercase source', () => {
+    const result = chooseBestR2Bundle([{ index: 0, files: [
+      { path: 'skill.md', content: 'older' },
+      { path: 'SKILL.md', content: 'current' },
+      { path: 'child/skill.md', content: 'child' },
+    ] }], { structured: true, paths: ['SKILL.md', 'child/skill.md'] });
+    expect(result.files).toEqual([
+      { path: 'SKILL.md', content: 'current' }, { path: 'child/skill.md', content: 'child' },
+    ]);
+  });
+
   it('prefers the bundle with fewer unexpected files when structured paths match', () => {
     const result = chooseBestR2Bundle([
       {

@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 
 import { strToU8, zipSync } from 'fflate';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   default as indexingWorker,
+  cacheDirectoryFiles,
   computeIndexingRateLimitAdmission,
   determineSkillVersionRelationType,
   extractStoredFileShas,
@@ -24,6 +25,22 @@ import {
 import { buildRepositoryTreeIndex } from '../workers/shared/github-license';
 import type { GitHubTreeResponse, IndexingMessage } from '../workers/shared/types';
 import { PublicGitHubRepositoryReader } from '../src/lib/server/github-client/public-web';
+import { setCacheVersion } from '../src/lib/server/cache';
+import {
+  getPublicSkillDownloadCacheKey,
+  getPublicSkillFileCacheKey,
+  getRegistryRepoCacheKey,
+  getRegistrySecurityCacheKey,
+  getSkillFilesCacheKey,
+  getSkillHtmlCacheKey,
+  getSkillSourceCacheKey,
+} from '../src/lib/server/cache/keys';
+import { buildGithubSkillR2Key } from '../src/lib/skill-path';
+import { GET as readSingleFile } from '../src/routes/api/skills/[slug]/file/+server';
+import { GET as readRegistrySkill } from '../src/routes/registry/skill/[owner]/[...name]/+server';
+import { load as loadSkillPage } from '../src/routes/skills/[owner]/[...name]/+page.server';
+import { SkillscatStateDurableObject } from '../src/lib/server/state/durable-object';
+import { authorizeOwnerRefresh } from '../workers/shared/owner-refresh';
 import { createMigratedDb } from './helpers/migrated-db';
 
 afterEach(() => {
@@ -91,11 +108,18 @@ function createRateLimitReservationNamespace(result: {
     status: 200,
     headers: { 'content-type': 'application/json' },
   }));
+  const values = new Map<string, unknown>();
+  const state = new SkillscatStateDurableObject({ storage: {
+    get: (key: string) => values.get(key),
+    put: (key: string, value: unknown) => values.set(key, value),
+    delete: (key: string) => values.delete(key),
+  } } as never);
+  const shared = vi.fn((url: string, init: RequestInit) => state.fetch(new Request(url, init)));
   const namespace = {
-    idFromName: vi.fn(() => ({ name: 'github-rate-limit' })),
-    get: vi.fn(() => ({ fetch })),
+    idFromName: vi.fn((name: string) => ({ name })),
+    get: vi.fn(({ name }: { name: string }) => ({ fetch: name === 'rate-limit-global' ? shared : fetch })),
   };
-  return { namespace, fetch };
+  return { namespace, fetch, shared, values };
 }
 
 function createIndexingMessage(): IndexingMessage {
@@ -312,6 +336,7 @@ describe('indexing worker snapshot lookup', () => {
     sqlite.exec(`
       CREATE TABLE skills (
         license_status TEXT, license_source TEXT, tier TEXT,
+        github_hidden_visibility TEXT, github_owner_id INTEGER, owner_id TEXT, org_id TEXT,
         id TEXT PRIMARY KEY NOT NULL,
         slug TEXT NOT NULL,
         source_type TEXT NOT NULL,
@@ -1210,6 +1235,486 @@ async function computeGitBlobShaHex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-1', payload);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
+
+function seedGithubGrant(sqlite: DatabaseSync, user: string, githubId: number) {
+  sqlite.prepare('INSERT INTO user(id,name,email,email_verified,created_at,updated_at) VALUES (?,?,?,1,0,0)')
+    .run(user, user, user + '@example.test');
+  sqlite.prepare(`INSERT INTO account(id,user_id,provider_id,account_id,access_token,scope,created_at,updated_at)
+    VALUES (?,?,'github',?,?,'read:org',0,0)`).run(user, user, String(githubId), 'grant-' + user);
+}
+
+function priorityFixture() {
+  const { db, sqlite, queries } = createMigratedDb();
+  onTestFinished(() => sqlite.close());
+  seedGithubGrant(sqlite, 'alice', 42);
+  seedGithubGrant(sqlite, 'bob', 43);
+  sqlite.exec(`INSERT INTO organizations(id,name,slug,owner_id,github_org_id,verified_at)
+      VALUES ('org','Studio','studio','alice',200,1);
+    INSERT INTO org_members(org_id,user_id,role) VALUES ('org','alice','owner'),('org','bob','owner');
+    INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,org_id,github_owner_id)
+      VALUES ('one','one','studio/kit','github','Studio','Kit',NULL,'org',200)`);
+  const job: IndexingMessage = {
+    type: 'check_skill', repoOwner: 'Studio', repoName: 'Kit', refreshOwnerId: 200, refreshOrgId: 'org',
+    refreshActorId: 'alice', refreshWithGithub: true,
+  };
+  const state = createRateLimitReservationNamespace({
+    allowed: false, status: 'insufficient', remaining: 0, required: 60,
+    resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600, retryAtEpochSec: null,
+  });
+  const priority = vi.fn();
+  const normal = vi.fn();
+  const env = {
+    DB: db, KV: new MemoryKv(), STATE_DO: state.namespace, GITHUB_TOKEN: 'platform',
+    PRIORITY_INDEXING_QUEUE: { sendBatch: priority }, INDEXING_QUEUE: { sendBatch: normal },
+  };
+  const consume = async (jobs: IndexingMessage[], queue = 'skillscat-indexing-priority') => {
+    const messages = jobs.map((body, i) => ({ id: String(i), timestamp: new Date(), body, ack: vi.fn(), retry: vi.fn() }));
+    await indexingWorker.queue({ queue, messages } as never, env as never, { waitUntil: vi.fn() } as never);
+    return messages;
+  };
+  const api = 'https://api.github.com/repos/Studio/Kit';
+  const metadata = { owner: { id: 200, login: 'Studio', type: 'Organization' }, name: 'Kit',
+    private: false, visibility: 'public', default_branch: 'main', fork: false };
+  return { db, sqlite, queries, job, state, priority, normal, env, consume, api, metadata };
+}
+
+describe('priority owner refresh', () => {
+  it('never serves a deleted companion from an older R2 revision after a refresh', async () => {
+    const { db, sqlite, api } = priorityFixture();
+    const head = 'f'.repeat(40);
+    sqlite.prepare('UPDATE skills SET commit_sha = ?').run(head);
+    const readOldText = vi.fn(async () => 'obsolete');
+    const r2 = { get: async () => ({ customMetadata: { skillId: 'one', commitSha: 'a'.repeat(40) }, text: readOldText }) };
+    const outbound = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 404 }));
+    const url = new URL('https://skills.cat/api/skills/studio%2Fkit/file?path=old%23script.md');
+    await expect(readSingleFile({
+      params: { slug: 'studio/kit' }, platform: { env: { DB: db, R2: r2 } }, locals: {}, url, request: new Request(url),
+    } as never)).rejects.toMatchObject({ status: 404 });
+    expect(readOldText).not.toHaveBeenCalled();
+    expect(outbound).toHaveBeenCalledWith(api + '/contents/old%23script.md?ref=' + head, expect.anything());
+  });
+
+  it('does not overwrite a newer R2 object when a single-file fallback finishes late', async () => {
+    const { db, sqlite, api } = priorityFixture();
+    const head = 'c'.repeat(40);
+    sqlite.prepare('UPDATE skills SET commit_sha = ?').run(head);
+    const put = vi.fn(async () => null);
+    const outbound = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ content: btoa('old'), size: 3 }));
+    const url = new URL('https://skills.cat/api/skills/studio%2Fkit/file?path=notes.md');
+    await readSingleFile({
+      params: { slug: 'studio/kit' }, platform: { env: { DB: db, R2: { get: async () => null, put } } },
+      locals: {}, url, request: new Request(url),
+    } as never);
+    expect(outbound).toHaveBeenCalledWith(api + '/contents/notes.md?ref=' + head, expect.anything());
+    expect(put).toHaveBeenCalledWith(expect.any(String), 'old', expect.objectContaining({
+      onlyIf: { etagDoesNotMatch: '*' }, customMetadata: expect.objectContaining({ commitSha: head }),
+    }));
+  });
+
+  it('drains in-flight R2 writes on failure and publishes the refresh marker last', async () => {
+    const pending = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const files = new Map([['SKILL.md', 'markdown'], ['slow.md', 'slow'], ['fail.md', 'fails']]);
+    const order: string[] = [];
+    const put = vi.fn(async (key: string, value: string) => {
+      if (value === 'slow') await pending.promise;
+      if (value === 'fails') {
+        started.resolve();
+        throw new Error('interrupted upload');
+      }
+      order.push(key.split('/').at(-1)!);
+    });
+    const write = () => cacheDirectoryFiles('id', 'Alice', 'Kit', null, files, 'head', [], { R2: { put } } as never);
+    const finished = vi.fn();
+    const first = write().then(finished, finished);
+    await started.promise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(finished).not.toHaveBeenCalled();
+    expect(order).toEqual([]);
+    pending.resolve();
+    await first;
+    expect(finished).toHaveBeenCalledWith(expect.objectContaining({ message: 'interrupted upload' }));
+    expect(order).toEqual(['slow.md']);
+    files.delete('fail.md');
+    await write();
+    expect(order).toEqual(['slow.md', 'slow.md', 'SKILL.md']);
+  });
+
+  it('isolates two owners of the same organization in one batch and rechecks membership before each delivery', async () => {
+    const { job, sqlite, consume, api, metadata, state, normal, priority, queries } = priorityFixture();
+    const bob = { ...job, refreshActorId: 'bob' };
+    sqlite.exec(`INSERT INTO organizations(id,name,slug,owner_id,github_org_id,verified_at)
+      VALUES ('other','Former','former','charlie',200,1);
+      INSERT INTO skills(id,name,slug,repo_owner,repo_name,skill_path,org_id,github_owner_id)
+      VALUES ('two','two','former/kit','Studio','Kit','other','other',200)`);
+    await consume([{ ...job, refreshOrgId: 'other' }]);
+    expect(priority).not.toHaveBeenCalled();
+    const auth: (string | null)[] = [];
+    const outbound = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      auth.push(new Headers(init?.headers).get('Authorization'));
+      if (String(input) === api) return Response.json(metadata);
+      if (String(input) === api + '/commits/main') return Response.json({ sha: 'd'.repeat(40) });
+      throw new Error('Unexpected request');
+    });
+    const messages = await consume([job, bob]);
+    for (const msg of messages) expect(msg.ack).toHaveBeenCalledOnce();
+    expect(auth).toEqual(['Bearer grant-alice', 'Bearer grant-alice', 'Bearer grant-bob', 'Bearer grant-bob']);
+    expect(priority.mock.calls.map(([entries]) => entries)).toEqual([job, bob].map(body => [
+      { body: { ...body, skillPath: '', forceReindex: true } },
+    ]));
+    const check = queries.find(q => q.sql.includes('FROM account a WHERE a.user_id'))!;
+    const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + check.sql).all(...check.params);
+    expect(plan.some(row => String(row.detail).includes('account_user_idx'))).toBe(true);
+    expect(plan.some(row => String(row.detail).includes('SCAN skills'))).toBe(false);
+    sqlite.exec("UPDATE org_members SET role='member' WHERE user_id='bob'");
+    await consume([bob, { ...job, refreshOwnerId: 201 }, { ...job, refreshActorId: undefined }]);
+    sqlite.exec("UPDATE organizations SET verified_at=NULL");
+    await consume([job]);
+    expect(outbound).toHaveBeenCalledTimes(4);
+    expect(state.fetch).not.toHaveBeenCalled();
+    expect(normal).not.toHaveBeenCalled();
+    expect(JSON.stringify([...state.shared.mock.calls, ...priority.mock.calls])).not.toContain('grant-');
+  });
+
+  it.each([
+    [401, {}], [403, { 'retry-after': '180' }], [429, { 'retry-after': '180' }],
+    [200, { 'x-ratelimit-remaining': '50' }], [200, { 'x-oauth-scopes': 'read:org, repo' }],
+  ] as const)('switches to the priority platform path only once on %i %j and cools down later batches', async (status, headers) => {
+    const { job, consume, state, normal, priority, metadata } = priorityFixture();
+    const outbound = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(metadata))
+      .mockResolvedValueOnce(Response.json({}, { status, headers }));
+    const child = { ...job, skillPath: '', forceReindex: true };
+    const messages = await consume([job, child]);
+    for (const msg of messages) expect(msg.ack).toHaveBeenCalledOnce();
+    expect(state.fetch).not.toHaveBeenCalled();
+    const fallback = [job, child].map(body => ({ ...body, refreshWithGithub: false }));
+    expect(priority).toHaveBeenCalledWith(fallback.map(body => ({ body })));
+    const cooldown = state.shared.mock.calls.find(([url]) => url.endsWith('/kv/put'));
+    expect(JSON.parse(String(cooldown?.[1].body))).toMatchObject({
+      key: 'github-refresh-cooldown:v1:alice', value: '1', expirationTtl: 'retry-after' in headers ? 180 : 900,
+    });
+    await consume(fallback);
+    const reservation = state.fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(reservation[1].body))).toMatchObject({ reservePerToken: 0, requestCost: 120 });
+    expect(priority).toHaveBeenLastCalledWith(fallback.map(body => ({
+      body: { ...body, rateLimitDeferrals: 1 }, delaySeconds: expect.any(Number),
+    })));
+    await consume([{ ...job, refreshAfterPath: 'more' }]);
+    expect(state.fetch).toHaveBeenCalledTimes(2);
+    expect(outbound).toHaveBeenCalledTimes(2);
+    expect(normal).not.toHaveBeenCalled();
+    expect(JSON.stringify([...state.shared.mock.calls, ...priority.mock.calls])).not.toContain('grant-');
+  });
+
+  it('keeps the priority and the platform credential for children after an OAuth rejection', async () => {
+    const { job, consume, state, normal, priority, metadata } = priorityFixture();
+    state.fetch.mockImplementation(async () => Response.json({ allowed: true, status: 'allowed' }));
+    const outbound = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json(metadata))
+      .mockResolvedValueOnce(Response.json({ sha: 'a'.repeat(40) }));
+    const [original] = await consume([job]);
+    expect(original.ack).toHaveBeenCalledOnce();
+    const [{ body }] = priority.mock.calls[0][0];
+    const [fallback] = await consume([body]);
+    expect(fallback.ack).toHaveBeenCalledOnce();
+    expect(priority).toHaveBeenLastCalledWith([{ body: {
+      ...job, refreshWithGithub: false, skillPath: '', forceReindex: true,
+    } }]);
+    expect(outbound.mock.calls.map(([, init]) => new Headers(init?.headers).get('authorization')))
+      .toEqual(['Bearer grant-alice', 'Bearer platform', 'Bearer platform']);
+    expect(normal).not.toHaveBeenCalled();
+  });
+
+  it('does not acknowledge a rejected request if requeueing the fallback fails', async () => {
+    const { job, consume, priority } = priorityFixture();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 401 }));
+    priority.mockRejectedValueOnce(new Error('delivery unavailable'));
+    const [message] = await consume([job]);
+    expect(message.ack).not.toHaveBeenCalled();
+    expect(message.retry).toHaveBeenCalledOnce();
+  });
+
+  it('does not use missing, expired or over-scoped grants, or read them from automatic traffic', async () => {
+    const { job, sqlite, consume, priority, state, normal, queries } = priorityFixture();
+    const outbound = vi.spyOn(globalThis, 'fetch');
+    const [misrouted] = await consume([job], 'skillscat-indexing');
+    expect(misrouted.ack).toHaveBeenCalledOnce();
+    expect(normal).not.toHaveBeenCalled();
+    expect(state.fetch).not.toHaveBeenCalled();
+    expect(queries.some(q => q.sql.includes('a.access_token'))).toBe(false);
+    await consume([{ ...job, refreshWithGithub: false }]);
+    for (const column of ["scope='repo, read:org'", 'access_token_expires_at=1', 'access_token=NULL']) {
+      sqlite.exec(`SAVEPOINT change; UPDATE account SET ${column}`);
+      await consume([job]);
+      sqlite.exec('ROLLBACK TO change; RELEASE change');
+    }
+    expect(priority).toHaveBeenCalledTimes(4);
+    expect(state.fetch).toHaveBeenCalledTimes(4);
+    expect(outbound).not.toHaveBeenCalled();
+  });
+
+  it('restricts the grant to read-only repository endpoints and never forwards it across redirects', async () => {
+    const { job, env, api } = priorityFixture();
+    const auth = await authorizeOwnerRefresh(env as never, job);
+    if (typeof auth === 'string') throw new Error('Expected a scoped grant');
+    const request = auth.options.fetch!;
+    const outbound = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('public'))
+      .mockResolvedValueOnce(Response.redirect('https://elsewhere.test/', 302));
+    await expect(request(api + '/issues')).rejects.toThrow();
+    await expect(request(api + 'Extra/commits')).rejects.toThrow();
+    await expect(request('https://elsewhere.test/repos/Studio/Kit')).rejects.toThrow();
+    await expect(request(new Request(api, { method: 'POST' }))).rejects.toThrow();
+    await request('https://raw.githubusercontent.com/Studio/Kit/main/LICENSE');
+    await expect(request(api)).rejects.toThrow();
+    expect(outbound).toHaveBeenCalledTimes(2);
+    expect(new Headers(outbound.mock.calls[0][1]?.headers).has('authorization')).toBe(false);
+    expect(outbound.mock.calls[1][1]?.redirect).toBe('manual');
+    expect(auth.unavailable()).toBe(true);
+  });
+
+  it('does not publish a private response or change repository availability based on a viewer', async () => {
+    const { job, sqlite, consume, metadata, priority } = priorityFixture();
+    const outbound = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+      ...metadata, private: true, visibility: 'private',
+    }));
+    await consume([job]);
+    expect(outbound).toHaveBeenCalledOnce();
+    expect(priority).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT visibility FROM skills').get()?.visibility).toBe('public');
+    expect(sqlite.prepare('SELECT 1 FROM github_index_exclusions').get()).toBeUndefined();
+  });
+
+  it('retries an overlapping consumer before resolving a competing HEAD and releases the lease on completion', async () => {
+    const { job, consume, state, metadata, priority } = priorityFixture();
+    state.fetch.mockImplementation(async () => Response.json({ allowed: true, status: 'allowed' }));
+    const regular = { type: 'check_skill' as const, repoOwner: 'studio', repoName: 'kit' };
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<Response>();
+    const outbound = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(() => {
+      entered.resolve();
+      return resume.promise;
+    }).mockResolvedValueOnce(Response.json(metadata)).mockResolvedValueOnce(Response.json({ sha: 'f'.repeat(40) }));
+    const running = consume([regular], 'skillscat-indexing');
+    await entered.promise;
+    try {
+      const [waiting] = await consume([job]);
+      expect(waiting.retry).toHaveBeenCalledWith({ delaySeconds: 5 });
+      expect(outbound).toHaveBeenCalledOnce();
+    } finally {
+      resume.resolve(Response.json({ ...metadata, fork: true }));
+      await running;
+    }
+    const [completed] = await consume([job]);
+    expect(completed.ack).toHaveBeenCalledOnce();
+    expect(priority).toHaveBeenCalledOnce();
+    expect(state.values.size).toBe(0);
+  });
+
+  it('paginates only outdated linked public skills and never expands an owner refresh into discovery', async () => {
+    const { db, sqlite, queries } = createMigratedDb();
+    const head = 'c'.repeat(40);
+    const ownerJob: IndexingMessage = {
+      type: 'check_skill', repoOwner: 'Alice', repoName: 'Kit', refreshOwnerId: 42, refreshActorId: 'alice', refreshWithGithub: true,
+    };
+    const jobs: IndexingMessage[] = [];
+    const sendBatch = vi.fn(async (entries: { body: IndexingMessage }[]) => {
+      jobs.push(...entries.map(entry => entry.body));
+    });
+    const { namespace } = createRateLimitReservationNamespace({
+      allowed: false, status: 'insufficient', remaining: 0, required: 560,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600, retryAtEpochSec: null,
+    });
+    let githubId = 42;
+    const api = 'https://api.github.com/repos/Alice/Kit';
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === api) return Response.json({
+        owner: { id: githubId, login: 'Alice', type: 'User' }, name: 'Kit',
+        private: false, visibility: 'public', default_branch: 'main', fork: false, stargazers_count: 0, forks_count: 0,
+      });
+      if (url === api + '/commits/main') return Response.json({ sha: head });
+      throw new Error('Unexpected tree or file request');
+    });
+    const consume = async (body: IndexingMessage) => {
+      const ack = vi.fn();
+      await indexingWorker.queue({
+        queue: 'skillscat-indexing-priority', messages: [{ id: 'owner', body, timestamp: new Date(), ack, retry: vi.fn() }],
+      } as never, {
+        DB: db, KV: new MemoryKv(), GITHUB_TOKEN: 'token-a', STATE_DO: namespace,
+        PRIORITY_INDEXING_QUEUE: { sendBatch },
+        R2: { head: async (key: string) => key === buildGithubSkillR2Key('Alice', 'Kit', 'current', 'SKILL.md')
+          ? { customMetadata: { commitSha: head, skillId: 'id-current' } } : null },
+      } as never, { waitUntil: vi.fn() } as never);
+      expect(ack).toHaveBeenCalledOnce();
+    };
+    try {
+      seedGithubGrant(sqlite, 'alice', 42);
+      const paths = ['', ...Array.from({ length: 26 }, (_, i) => 'skills/' + String(i).padStart(2, '0'))];
+      const insert = sqlite.prepare(`INSERT INTO skills
+        (id, name, slug, source_type, repo_owner, repo_name, skill_path, owner_id, github_owner_id)
+        VALUES (?, 'sample', ?, 'github', 'Alice', 'Kit', ?, 'alice', 42)`);
+      for (const path of [...paths, 'private', 'hidden', 'upload', 'unlinked', 'other', 'current', 'archived']) {
+        insert.run('id-' + path, 'alice/kit/' + path, path || null);
+      }
+      sqlite.exec(`UPDATE skills SET visibility='private' WHERE skill_path='private';
+        UPDATE skills SET tier='archived' WHERE skill_path='archived';
+        UPDATE skills SET github_hidden_visibility='public' WHERE skill_path='hidden';
+        UPDATE skills SET source_type='upload' WHERE skill_path='upload';
+        UPDATE skills SET owner_id=NULL WHERE skill_path='unlinked';
+        UPDATE skills SET github_owner_id=99 WHERE skill_path='other';
+        UPDATE skills SET commit_sha='${head}' WHERE skill_path='current'`);
+      await consume(ownerJob);
+      expect(jobs).toHaveLength(25);
+      const continuation = jobs.pop()!;
+      expect(continuation).toEqual({ ...ownerJob, refreshAfterPath: paths[23] });
+      await consume(continuation);
+      expect(jobs).toEqual(paths.map(skillPath => ({ ...ownerJob, skillPath, forceReindex: true })));
+      const page = queries.find(q => q.sql.includes('ORDER BY COALESCE(skill_path'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + page.sql).all(...page.params);
+      expect(plan.some(row => String(row.detail).includes('skills_repo_path_unique'))).toBe(true);
+      expect(plan.some(row => String(row.detail).includes('TEMP B-TREE'))).toBe(false);
+      sqlite.exec("UPDATE skills SET visibility='private' WHERE skill_path IS NULL");
+      await consume(jobs[0]);
+      githubId = 123;
+      await consume(ownerJob);
+      await consume(jobs[1]);
+      expect(fetcher).toHaveBeenCalledTimes(8);
+      expect(sendBatch).toHaveBeenCalledTimes(2);
+      expect(namespace.idFromName).not.toHaveBeenCalledWith('github-rate-limit');
+      expect(JSON.stringify(jobs)).not.toContain('grant-alice');
+    } finally { sqlite.close(); }
+  });
+
+  it('invalidates Registry, files and HTML after a forced update with an unchanged SKILL.md timestamp', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const owner = 'Acme';
+    const repo = 'Toolkit';
+    const skillPath = 'skills/old-name';
+    const slug = 'acme/toolkit/published-name';
+    const commitSha = 'a'.repeat(40);
+    const updatedAt = Date.parse('2026-01-06T00:00:00Z');
+    const markdown = '---\nname: Published Name\ncategories: [security]\n---\n# Updated guidance\n';
+    const blobSha = await computeGitBlobShaHex(markdown);
+    const api = `https://api.github.com/repos/${owner}/${repo}`;
+    const raw = `https://raw.githubusercontent.com/${owner}/${repo}/${commitSha}/${skillPath}/SKILL.md`;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === api) return Response.json({
+        id: 12, name: repo.toLowerCase(), owner: { id: 45, login: owner.toLowerCase(), type: 'User' },
+        private: false, visibility: 'public', default_branch: 'main', stargazers_count: 4, forks_count: 0, fork: false,
+      });
+      if (url === `${api}/commits/main`) return Response.json({ sha: commitSha });
+      if (url.startsWith(`${api}/git/trees/`)) return Response.json({ truncated: false, tree: [
+        { path: `${skillPath}/SKILL.md`, type: 'blob', sha: blobSha, mode: '100644', size: markdown.length },
+      ] });
+      if (url.startsWith(`${api}/commits?`)) return Response.json([
+        { sha: commitSha, commit: { committer: { date: new Date(updatedAt).toISOString() } } },
+      ]);
+      if (url.startsWith(`${api}/license`)) return new Response(null, { status: 404 });
+      if (url === raw) return new Response(markdown);
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    const { namespace } = createRateLimitReservationNamespace({
+      allowed: false, status: 'insufficient', remaining: 0, required: 560,
+      resetAtEpochSec: Math.floor(Date.now() / 1000) + 3600, retryAtEpochSec: null,
+    });
+    const storage = new Map([[buildGithubSkillR2Key(owner, repo, skillPath, 'SKILL.md'), '# Old guidance']]);
+    const metadata = new Map<string, Record<string, string>>();
+    const r2 = {
+      head: async (key: string) => storage.has(key) ? { customMetadata: metadata.get(key) } : null,
+      get: async (key: string) => storage.has(key) ? { text: async () => storage.get(key) } : null,
+      put: async (key: string, text: string, options: { customMetadata: Record<string, string> }) => {
+        storage.set(key, text);
+        metadata.set(key, options.customMetadata);
+      },
+    };
+    const registry = () => readRegistrySkill({
+      params: { owner: 'acme', name: 'toolkit/published-name' },
+      platform: { env: { DB: db, R2: r2 } }, locals: {},
+      request: new Request(`https://skills.cat/registry/skill/${slug}`),
+    } as never);
+    const page = () => loadSkillPage({
+      params: { owner: 'acme', name: 'toolkit/published-name' },
+      platform: { env: { DB: db, R2: r2 } }, locals: { locale: 'en' },
+      request: new Request(`https://skills.cat/skills/${slug}`), isDataRequest: false, setHeaders: vi.fn(),
+    } as never);
+    const url = (key: string) => `https://skills.cat/cache/v/refresh-test/${key}`;
+    const staleKeys = [
+      getRegistryRepoCacheKey(owner, repo), getRegistrySecurityCacheKey(slug),
+      getSkillFilesCacheKey(slug), getSkillSourceCacheKey(slug), getSkillHtmlCacheKey('en', slug),
+      getPublicSkillDownloadCacheKey(slug, updatedAt), getPublicSkillFileCacheKey(slug, 'SKILL.md', updatedAt),
+    ];
+    const untouched = [getSkillFilesCacheKey('acme/toolkit/sibling'), getPublicSkillDownloadCacheKey(slug, updatedAt + 1)];
+    const cache = new Map<string, Response>();
+    for (const key of [...staleKeys, ...untouched]) cache.set(url(key), new Response('old'));
+    vi.stubGlobal('caches', { default: {
+      match: async (request: Request) => cache.get(request.url)?.clone(),
+      put: async (request: Request, response: Response) => { cache.set(request.url, response.clone()); },
+      delete: async (request: Request) => cache.delete(request.url),
+    } });
+    try {
+      seedGithubGrant(sqlite, 'acme', 45);
+      sqlite.prepare(`INSERT INTO skills (id, name, slug, source_type, repo_owner, repo_name, skill_path,
+          commit_sha, last_commit_at, updated_at, readme, github_owner_id, owner_id)
+          VALUES ('known', 'Old name', ?, 'github', ?, ?, ?, ?, ?, ?, '# Old guidance', 45, 'acme')`)
+        .run(slug, owner, repo, skillPath, commitSha, updatedAt, updatedAt);
+      setCacheVersion('refresh-test');
+      expect(await page()).toMatchObject({ readme: { html: expect.stringContaining('Old guidance') } });
+      expect(await (await registry()).json()).toMatchObject({ content: '# Old guidance' });
+      expect((await registry()).headers.get('X-Cache')).toBe('HIT');
+      setCacheVersion(undefined);
+      const request: IndexingMessage = {
+        type: 'check_skill', repoOwner: owner, repoName: repo, refreshOwnerId: 45,
+        refreshActorId: 'acme', refreshWithGithub: true,
+      };
+      const sendBatch = vi.fn();
+      const consume = async (...jobs: IndexingMessage[]) => {
+        const ack = vi.fn();
+        await indexingWorker.queue({
+          queue: 'skillscat-indexing-priority',
+          messages: jobs.map((body, i) => ({ id: String(i), timestamp: new Date(), ack, retry: vi.fn(), body })),
+        } as never, {
+          DB: db, KV: new MemoryKv(), R2: r2, PRIORITY_INDEXING_QUEUE: { sendBatch },
+          GITHUB_TOKEN: 'token-a', STATE_DO: namespace, CACHE_VERSION: 'refresh-test',
+          CLASSIFICATION_QUEUE: { send: vi.fn() }, SECURITY_ANALYSIS_QUEUE: { send: vi.fn() },
+        } as never, { waitUntil: vi.fn() } as never);
+        expect(ack).toHaveBeenCalledTimes(jobs.length);
+      };
+      // Simulate an interrupted write with a current D1 manifest and an old, untagged R2 object.
+      sqlite.prepare("UPDATE skills SET readme=NULL, file_structure=? WHERE id='known'")
+        .run(JSON.stringify({ files: [{ path: 'SKILL.md', sha: blobSha }] }));
+      await consume(request);
+      expect(sendBatch).toHaveBeenCalledWith([{ body: { ...request, skillPath, forceReindex: true } }]);
+      const [{ body }] = sendBatch.mock.calls[0][0];
+      sqlite.exec("UPDATE skills SET readme='# Old guidance' WHERE id='known'");
+      await consume(body, body);
+      await consume(request);
+      expect(sendBatch).toHaveBeenCalledOnce();
+      expect(namespace.idFromName).not.toHaveBeenCalledWith('github-rate-limit');
+      for (const [input, options] of vi.mocked(fetch).mock.calls) {
+        const auth = new Headers(options?.headers).get('Authorization');
+        if (String(input).startsWith(api)) {
+          expect(auth).toBe('Bearer grant-acme');
+          expect(options).toMatchObject({ redirect: 'manual', cache: 'no-store' });
+        } else expect(auth).toBeNull();
+      }
+      expect(vi.mocked(fetch).mock.calls.filter(([input]) => String(input) === raw)).toHaveLength(1);
+      expect(sqlite.prepare("SELECT readme FROM skills WHERE id='known'").get()?.readme).toBeNull();
+      for (const key of staleKeys) expect(cache.has(url(key)), key).toBe(false);
+      for (const key of untouched) expect(cache.has(url(key)), key).toBe(true);
+      const refreshed = await registry();
+      expect(refreshed.headers.get('X-Cache')).toBe('MISS');
+      expect(await refreshed.json()).toMatchObject({ slug, content: markdown });
+      expect(await page()).toMatchObject({ readme: { html: expect.stringContaining('Updated guidance') } });
+    } finally {
+      vi.unstubAllGlobals();
+      setCacheVersion(undefined);
+      sqlite.close();
+    }
+  });
+});
 
 describe('single-pass RepositoryTreeIndex & inline deterministic classification', () => {
   it('indexes SKILL.md paths, license files, and prefix-scoped directory blobs in one pass without prefix leakage', () => {

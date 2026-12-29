@@ -12,6 +12,7 @@ export interface ScheduledController {
 export interface Message<T> {
   readonly id: string;
   readonly timestamp: Date;
+  readonly attempts?: number;
   readonly body: T;
   ack(): void;
   retry(options?: { delaySeconds?: number }): void;

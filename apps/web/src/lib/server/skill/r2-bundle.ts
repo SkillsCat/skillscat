@@ -203,11 +203,16 @@ export function chooseBestR2Bundle<TFile extends { path: string }>(
     }
   }
 
+  // Indexing publishes SKILL.md for detail readers even when GitHub uses a
+  // different spelling. Do not install both names on case-insensitive disks.
+  const hasCanonical = best.files.some(file => file.path === 'SKILL.md');
   return {
-    // A legacy prefix can also contain a previous version or a nested skill.
-    files: expectation.structured
-      ? best.files.filter((file) => expectedPaths.includes(normalizeBundlePath(file.path)))
-      : best.files,
+    files: best.files.filter(file => {
+      const path = normalizeBundlePath(file.path);
+      if (hasCanonical && path === 'SKILL.md' && file.path !== path) return false;
+      // A legacy prefix can also contain a previous version or a nested skill.
+      return !expectation.structured || expectedPaths.includes(path);
+    }),
     complete: bestComplete || (effectiveExpectedCount === 0 && bestHasSkillMd),
   };
 }

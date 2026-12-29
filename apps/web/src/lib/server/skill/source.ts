@@ -15,6 +15,7 @@ export interface SkillSourceInfo {
   slug: string;
   source_type: string;
   file_structure?: string | null;
+  commit_sha?: string | null;
   repo_owner: string | null;
   repo_name: string | null;
   skill_path: string | null;
@@ -50,6 +51,7 @@ async function fetchSkillSourceInfo(db: D1Database, slug: string): Promise<Skill
       slug,
       source_type,
       CASE WHEN source_type = 'upload' THEN file_structure END AS file_structure,
+      commit_sha,
       repo_owner,
       repo_name,
       skill_path,

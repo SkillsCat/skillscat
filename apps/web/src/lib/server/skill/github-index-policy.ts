@@ -17,6 +17,12 @@ export const ACTIVE_GITHUB_SOURCE_SQL = `github_hidden_visibility IS NULL AND (
   )
 )`;
 
+// Archived rows must go through restoration first so their monthly snapshot
+// and its recorded content hash stay in sync.
+export const LINKED_PUBLIC_GITHUB_SKILL_SQL = `source_type = 'github'
+  AND visibility = 'public' AND github_hidden_visibility IS NULL AND tier <> 'archived'
+  AND (owner_id IS NOT NULL OR org_id IS NOT NULL)`;
+
 // The calling update has already verified write access. Only persist the choice
 // for a source owned by the linked GitHub identity, including pre-migration rows.
 export function saveSkillVisibilityPreference(db: D1Database, skillId: string) {
