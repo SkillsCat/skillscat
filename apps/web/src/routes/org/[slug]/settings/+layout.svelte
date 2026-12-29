@@ -157,10 +157,6 @@
     overflow-wrap: anywhere;
   }
 
-  .settings-content :global(.btn-danger) {
-    background: oklch(50% 0.18 25);
-  }
-
   @media (max-width: 768px) {
     .settings-layout {
       grid-template-columns: minmax(0, 1fr);

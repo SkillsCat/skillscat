@@ -89,6 +89,7 @@
   --primary-text: oklch(44% 0.12 50);
   --on-orange: oklch(20% 0.03 50);
   --destructive-text: oklch(49% 0.18 25);
+  --success-text: oklch(43% 0.11 150);
   --primary-foreground: oklch(99% 0.005 85);
   --primary-hover: oklch(67% 0.20 55);
   --primary-active: oklch(62% 0.22 55);
@@ -210,6 +211,7 @@
   --primary: oklch(75% 0.16 55);
   --primary-text: oklch(84% 0.115 58);
   --destructive-text: oklch(80% 0.12 25);
+  --success-text: oklch(82% 0.14 150);
   --primary-foreground: oklch(15% 0.015 85);
   --primary-hover: oklch(80% 0.17 55);
   --primary-active: oklch(85% 0.18 55);
@@ -498,7 +500,7 @@ html {
   --btn-shadow-color: oklch(45% 0.20 25);
 
   position: relative;
-  background-color: var(--destructive);
+  background-color: oklch(50% 0.18 25);
   color: #ffffff;
   border: none;
   border-radius: var(--radius-full);
@@ -512,7 +514,7 @@ html {
 
 .btn-danger:hover:not(:disabled) {
   --btn-shadow-offset: 6px;
-  background-color: oklch(55% 0.22 25);
+  background-color: oklch(46% 0.18 25);
   transform: translateY(-2px);
 }
 

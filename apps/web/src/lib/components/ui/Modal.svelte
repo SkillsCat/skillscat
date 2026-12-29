@@ -27,9 +27,17 @@
 
   onMount(() => {
     const element = dialog;
+    const trigger = document.activeElement;
+    // A long confirmation can opt into starting at its heading. Let the
+    // browser focus it instead of opening a keyboard over the warning.
+    const title = document.getElementById(titleId);
+    if (title?.hasAttribute('tabindex') && element.contains(title)) title.autofocus = true;
     const closed = () => onClose();
     element.addEventListener('close', closed);
     element.showModal();
+    if (title?.autofocus && element.contains(title) && title !== document.activeElement) {
+      title.focus();
+    }
 
     // Older browsers support showModal and Escape but lack light dismiss.
     // Both ends must be on the backdrop, including for text-selection drags.
@@ -55,6 +63,10 @@
       element.removeEventListener('pointerdown', start);
       element.removeEventListener('pointerup', finish);
       if (element.open) element.close();
+      // Svelte can detach the dialog before close() restores focus on Cancel.
+      if (document.activeElement === document.body && trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
     };
   });
 </script>
@@ -106,8 +118,6 @@
     outline: 2px solid var(--foreground);
     outline-offset: 2px;
   }
-
-  dialog :global(button.btn-danger) { background-color: oklch(50% 0.18 25); }
 
   dialog :global(button) {
     min-height: 2.75rem;
