@@ -83,6 +83,7 @@ export interface GithubEventsEnv extends BaseEnv {
 export interface IndexingEnv extends BaseEnv {
   DISCOVERY_MAX_QUEUED_PER_DAY?: string;
   INDEXING_QUEUE: Queue<IndexingMessage>;
+  PRIORITY_INDEXING_QUEUE: Queue<IndexingMessage>;
   CLASSIFICATION_QUEUE: Queue<ClassificationMessage>;
   SECURITY_ANALYSIS_QUEUE?: Queue<SecurityAnalysisMessage>;
   GITHUB_API_VERSION?: string;

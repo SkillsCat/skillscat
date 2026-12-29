@@ -132,6 +132,8 @@ const QUEUE_REQUIRED_WORKERS = new Set([
   'trending',
 ]);
 
+const PRIORITY_INDEXING_QUEUE = 'skillscat-indexing-priority';
+
 const REQUIRED_SECRETS_BY_WORKER = {
   preview: ['BETTER_AUTH_SECRET', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'GITHUB_TOKEN'],
   state: [],
@@ -383,8 +385,15 @@ function getRequiredResources(selectedWorkerKeys) {
   const needsR2 = workerKeys.some((key) => R2_REQUIRED_WORKERS.has(key));
   const needsKV = workerKeys.some((key) => KV_REQUIRED_WORKERS.has(key));
   const needsQueues = workerKeys.some((key) => QUEUE_REQUIRED_WORKERS.has(key));
-
-  return { needsD1, needsR2, needsKV, needsQueues };
+  const queues = needsQueues ? [
+    'skillscat-indexing',
+    'skillscat-classification',
+    'skillscat-security-analysis',
+    'skillscat-metrics',
+  ] : [];
+  if (workerKeys.includes('preview') || workerKeys.includes('indexing')) queues.push(PRIORITY_INDEXING_QUEUE);
+  const queueNames = [...queues, ...queues.map((queue) => `${queue}-dlq`)];
+  return { needsD1, needsR2, needsKV, queueNames };
 }
 
 function getSecretRequirements(selectedWorkerKeys) {
@@ -1233,6 +1242,49 @@ function ensureProductionEnvSection(configFile) {
   return { exists: true, added: true };
 }
 
+// Existing checkouts keep their local TOML. Add only missing queue tables,
+// including when the production section has just been generated above.
+function ensurePriorityQueueBindings(configFile) {
+  if (configFile !== 'wrangler.preview.toml' && configFile !== 'wrangler.indexing.toml') return;
+  const path = resolve(WEB_DIR, configFile);
+  if (!existsSync(path)) return;
+  const content = readFileSync(path, 'utf8');
+  const tables = content.split(/(?=^[ \t]*\[)/m).map((part) => part.trim());
+  const queueName = (table) => table.match(/^\s*queue\s*=\s*["']([^"']+)["']/m)?.[1];
+  const additions = [];
+  for (const prefix of ['', 'env.production.']) {
+    if (prefix && !content.includes('[env.production]')) continue;
+    const producers = `[[${prefix}queues.producers]]`;
+    const consumers = `[[${prefix}queues.consumers]]`;
+    const bindings = tables.filter((table) => table.startsWith(producers)
+      && /^\s*binding\s*=\s*["']PRIORITY_INDEXING_QUEUE["']/m.test(table));
+    // The worker dispatches on the literal batch.queue before loading a user's grant.
+    if (bindings.some((table) => queueName(table) !== PRIORITY_INDEXING_QUEUE)) {
+      throw new Error(`${configFile} ${producers}: PRIORITY_INDEXING_QUEUE must target "${PRIORITY_INDEXING_QUEUE}"`);
+    }
+    if (!bindings.length) {
+      additions.push(`${producers}\nbinding = "PRIORITY_INDEXING_QUEUE"\nqueue = "${PRIORITY_INDEXING_QUEUE}"`);
+    }
+    if (configFile !== 'wrangler.indexing.toml') continue;
+    if (!tables.some((table) => table.startsWith(consumers) && queueName(table) === PRIORITY_INDEXING_QUEUE)) {
+      additions.push(`${consumers}
+queue = "${PRIORITY_INDEXING_QUEUE}"
+max_batch_size = 10
+max_batch_timeout = 1
+max_retries = 3
+max_concurrency = 1
+dead_letter_queue = "${PRIORITY_INDEXING_QUEUE}-dlq"`);
+    }
+  }
+  if (!additions.length) return;
+  if (DRY_RUN) {
+    logDryRun(`Would add priority indexing queue bindings to ${configFile}`);
+    return;
+  }
+  writeFileSync(path, `${content.trimEnd()}\n\n${additions.join('\n\n')}\n`);
+  logSuccess(`Added priority indexing queue bindings to ${configFile}`);
+}
+
 function ensureProductionWorkerName(configFile) {
   const expectedName = PRODUCTION_WORKER_NAMES[configFile];
   if (!expectedName) return { exists: false, updated: false };
@@ -1892,16 +1944,14 @@ function checkR2BucketExists(name) {
 }
 
 function checkQueueExists(name) {
-  const result = runWrangler('queues list', { silent: true, stdio: 'pipe' });
+  // A paginated list and substring matching confuse indexing with its priority
+  // queue or DLQ. Ask Wrangler for the exact resource, preserving auth errors.
+  const result = runWrangler(`queues info ${name}`, { silent: true, stdio: 'pipe' });
   if (!result.success) {
+    if (result.error.includes(`Queue "${name}" does not exist`)) return { success: true, exists: false };
     return { success: false, error: result.error };
   }
-
-  const exists = result.output
-    .split('\n')
-    .some((line) => line.trim() && line.includes(name));
-
-  return { success: true, exists };
+  return { success: true, exists: true };
 }
 
 /**
@@ -2342,8 +2392,8 @@ ${colors.cyan}╔═════════════════════
       if (requiredResources.needsKV) {
         logInfo('- KV: skillscat-kv');
       }
-      if (requiredResources.needsQueues) {
-        logInfo('- Queues: skillscat-indexing, skillscat-classification, skillscat-security-analysis, skillscat-metrics, skillscat-indexing-dlq, skillscat-classification-dlq, skillscat-security-analysis-dlq, skillscat-metrics-dlq');
+      if (requiredResources.queueNames.length) {
+        logInfo(`- Queues: ${requiredResources.queueNames.join(', ')}`);
       }
 
       if (requiredResources.needsD1) {
@@ -2381,27 +2431,14 @@ ${colors.cyan}╔═════════════════════
         }
       }
 
-      if (requiredResources.needsQueues) {
-        const queues = [
-          'skillscat-indexing',
-          'skillscat-classification',
-          'skillscat-security-analysis',
-          'skillscat-metrics',
-          'skillscat-indexing-dlq',
-          'skillscat-classification-dlq',
-          'skillscat-security-analysis-dlq',
-          'skillscat-metrics-dlq',
-        ];
-
-        for (const queue of queues) {
-          const queueResult = await createQueue(queue);
-          if (queueResult.success) {
-            logSuccess(`Queue: ${queue}`);
-          } else {
-            const error = `Failed to create queue ${queue}: ${queueResult.error}`;
-            resourceErrors.push(error);
-            logError(error);
-          }
+      for (const queue of requiredResources.queueNames) {
+        const queueResult = await createQueue(queue);
+        if (queueResult.success) {
+          logSuccess(`Queue: ${queue}`);
+        } else {
+          const error = `Failed to create queue ${queue}: ${queueResult.error}`;
+          resourceErrors.push(error);
+          logError(error);
         }
       }
 
@@ -2494,6 +2531,8 @@ ${colors.cyan}╔═════════════════════
         }
       }
     }
+
+    for (const configFile of selectedConfigFiles) ensurePriorityQueueBindings(configFile);
 
     // 生产模式: 更新 env.production 中的资源 ID
     if (isProduction && (resourceIds.databaseId || resourceIds.kvId)) {
@@ -2922,39 +2961,13 @@ ${colors.cyan}╔═════════════════════
               }
             }
 
-            if (requiredResources.needsQueues) {
-              const indexingQueueResult = await createQueue('skillscat-indexing');
-              if (indexingQueueResult.success) {
-                logSuccess('Queue created: skillscat-indexing');
+            for (const queue of requiredResources.queueNames) {
+              const queueResult = await createQueue(queue);
+              if (queueResult.success) {
+                logSuccess(`Queue: ${queue}`);
               } else {
-                logError(`Failed to create indexing queue: ${indexingQueueResult.error}`);
+                logError(`Failed to create queue ${queue}: ${queueResult.error}`);
               }
-
-              const classificationQueueResult = await createQueue('skillscat-classification');
-              if (classificationQueueResult.success) {
-                logSuccess('Queue created: skillscat-classification');
-              } else {
-                logError(`Failed to create classification queue: ${classificationQueueResult.error}`);
-              }
-
-              const securityAnalysisQueueResult = await createQueue('skillscat-security-analysis');
-              if (securityAnalysisQueueResult.success) {
-                logSuccess('Queue created: skillscat-security-analysis');
-              } else {
-                logError(`Failed to create security analysis queue: ${securityAnalysisQueueResult.error}`);
-              }
-
-              const metricsQueueResult = await createQueue('skillscat-metrics');
-              if (metricsQueueResult.success) {
-                logSuccess('Queue created: skillscat-metrics');
-              } else {
-                logError(`Failed to create metrics queue: ${metricsQueueResult.error}`);
-              }
-
-              await createQueue('skillscat-indexing-dlq');
-              await createQueue('skillscat-classification-dlq');
-              await createQueue('skillscat-security-analysis-dlq');
-              await createQueue('skillscat-metrics-dlq');
             }
 
             // 更新 wrangler 配置文件

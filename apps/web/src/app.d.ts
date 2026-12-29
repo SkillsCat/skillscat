@@ -19,6 +19,7 @@ declare global {
         CLOUDFLARE_ACCESS_TEAM_DOMAIN?: string;
         CF_ACCESS_TEAM_DOMAIN?: string;
         INDEXING_QUEUE: Queue;
+        PRIORITY_INDEXING_QUEUE: Queue;
         CLASSIFICATION_QUEUE: Queue;
         CLASSIFICATION_ANALYTICS?: AnalyticsEngineDataset;
         SECURITY_ANALYSIS_QUEUE: Queue;

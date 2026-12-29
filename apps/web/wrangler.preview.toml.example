@@ -51,6 +51,10 @@ binding = "INDEXING_QUEUE"
 queue = "skillscat-indexing"
 
 [[queues.producers]]
+binding = "PRIORITY_INDEXING_QUEUE"
+queue = "skillscat-indexing-priority"
+
+[[queues.producers]]
 binding = "CLASSIFICATION_QUEUE"
 queue = "skillscat-classification"
 
@@ -115,6 +119,10 @@ script_name = "skillscat-state-production"
 [[env.production.queues.producers]]
 binding = "INDEXING_QUEUE"
 queue = "skillscat-indexing"
+
+[[env.production.queues.producers]]
+binding = "PRIORITY_INDEXING_QUEUE"
+queue = "skillscat-indexing-priority"
 
 [[env.production.queues.producers]]
 binding = "CLASSIFICATION_QUEUE"

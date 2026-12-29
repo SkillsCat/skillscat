@@ -46,7 +46,8 @@ const QUEUE_ALREADY_HAS_CONSUMER_PATTERNS = [
   /code:\s*11004/i
 ];
 const QUEUE_NOT_FOUND_PATTERNS = [
-  /queue .* not found/i
+  /queue .* not found/i,
+  /queue "[\w-]+" does not exist/i
 ];
 
 function printUsage() {
