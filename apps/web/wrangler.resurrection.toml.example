@@ -1,7 +1,7 @@
 # Resurrection Worker 配置
 # 复制此文件为 wrangler.resurrection.toml 并填入你的配置
 # GitHub API 鉴权请通过 wrangler secret 设置 `GITHUB_TOKEN` 或 `GITHUB_TOKENS`
-# 每季度检查归档 skills 是否需要复活
+# 每月检查归档 skills 是否需要复活
 
 name = "skillscat-resurrection"
 main = "workers/resurrection.ts"
@@ -15,10 +15,10 @@ preview_urls = false
 enabled = true
 head_sampling_rate = 1
 
-# Cron Trigger - 每季度1号凌晨5点运行 (1月、4月、7月、10月)
+# Cron Trigger - 每月1号凌晨5点运行
 
 [triggers]
-crons = ["0 5 1 1,4,7,10 *"]
+crons = ["0 5 1 * *"]
 
 # D1 Database
 [[d1_databases]]
@@ -49,7 +49,7 @@ dataset = "skillscat_resurrection_runs"
 name = "skillscat-resurrection-production"
 
 [env.production.triggers]
-crons = ["0 5 1 1,4,7,10 *"]
+crons = ["0 5 1 * *"]
 
 [[env.production.d1_databases]]
 binding = "DB"

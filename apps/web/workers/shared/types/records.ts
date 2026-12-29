@@ -28,6 +28,7 @@ export interface SkillRecord {
   owner_id: string | null;
   org_id: string | null;
   source_type: string;
+  commit_sha?: string | null;
   content_hash: string | null;
   verified_repo_url: string | null;
   tier: SkillTier;

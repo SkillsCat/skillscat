@@ -348,8 +348,8 @@ describe('repository availability in background workers', () => {
       expect(await markRepositoryUnavailable(db, 'OWNER', 'KIT')).toBe(0);
       expect(sqlite.prepare("SELECT COUNT(*) AS n FROM skills WHERE visibility='public'").get()?.n).toBe(0);
       const counts = [];
-      for (let i = 0; i < 8; i++) counts.push(await removeUnavailableSkills(env));
-      expect(counts).toEqual([12,12,12,12,12,12,12,1]);
+      for (let i = 0; i < 4; i++) counts.push(await removeUnavailableSkills(env));
+      expect(counts).toEqual([24, 24, 24, 13]);
       expect(sqlite.prepare('SELECT COUNT(*) AS n FROM skills').get()?.n).toBe(0);
     } finally { sqlite.close(); }
   });

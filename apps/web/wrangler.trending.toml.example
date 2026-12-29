@@ -46,6 +46,10 @@ binding = "WORKER_ANALYTICS"
 dataset = "skillscat_trending_runs"
 
 [[queues.producers]]
+binding = "INDEXING_QUEUE"
+queue = "skillscat-indexing"
+
+[[queues.producers]]
 binding = "CLASSIFICATION_QUEUE"
 queue = "skillscat-classification"
 
@@ -58,6 +62,8 @@ TRENDING_DECAY_HOURS = "72"
 TRENDING_STAR_WEIGHT = "1.0"
 TRENDING_FORK_WEIGHT = "2.0"
 TRENDING_VIEW_WEIGHT = "0.1"
+TRENDING_MAX_SKILLS_PER_RUN = "800"
+TRENDING_CONTENT_REFRESH_MAX_REPOS = "60"
 CACHE_VERSION = "v2"
 SECURITY_PREMIUM_TOP_N = "50"
 
@@ -90,6 +96,10 @@ binding = "WORKER_ANALYTICS"
 dataset = "skillscat_trending_runs"
 
 [[env.production.queues.producers]]
+binding = "INDEXING_QUEUE"
+queue = "skillscat-indexing"
+
+[[env.production.queues.producers]]
 binding = "CLASSIFICATION_QUEUE"
 queue = "skillscat-classification"
 
@@ -102,5 +112,7 @@ TRENDING_DECAY_HOURS = "72"
 TRENDING_STAR_WEIGHT = "1.0"
 TRENDING_FORK_WEIGHT = "2.0"
 TRENDING_VIEW_WEIGHT = "0.1"
+TRENDING_MAX_SKILLS_PER_RUN = "800"
+TRENDING_CONTENT_REFRESH_MAX_REPOS = "60"
 CACHE_VERSION = "v2"
 SECURITY_PREMIUM_TOP_N = "50"

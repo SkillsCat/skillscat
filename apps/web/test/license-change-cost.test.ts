@@ -52,7 +52,7 @@ function githubEnv(db: D1Database) {
 }
 
 describe('license-only upstream changes and Cloudflare work', () => {
-  it('renews 16 unchanged proofs in one GitHub request, without reading files or reserving a REST budget', async () => {
+  it('renews unchanged proofs in one GitHub request, without reading files or reserving a REST budget', async () => {
     const { db, sqlite, queries } = createMigratedDb();
     try {
       const paths = Array.from({ length: LICENSE_AUDIT_BATCH }, (_, i) => 'p' + i);
@@ -62,7 +62,7 @@ describe('license-only upstream changes and Cloudflare work', () => {
       paths.forEach(path => insert.run(path, 'org/' + path, path));
       const reserve = vi.fn(async () => true);
       const audit = await auditSkillLicenses(githubEnv(db), 1000, reserve);
-      expect(audit).toMatchObject({ reviewed: 16, unchanged: 16, githubRequests: 1, eligibilityChanges: 0 });
+      expect(audit).toMatchObject({ reviewed: LICENSE_AUDIT_BATCH, unchanged: LICENSE_AUDIT_BATCH, githubRequests: 1, eligibilityChanges: 0 });
       expect(remote.calls).toEqual(['/graphql']);
       expect(reserve).not.toHaveBeenCalled();
       expect(queries.some(q => q.sql.includes('SET license_status'))).toBe(false);
@@ -154,7 +154,7 @@ describe('license-only upstream changes and Cloudflare work', () => {
   it('caps outbound fetches across a batch and resumes deferred work on later ticks', async () => {
     const { db, sqlite } = createMigratedDb();
     try {
-      const paths = Array.from({ length: 16 }, (_, i) => 'p' + i);
+      const paths = Array.from({ length: LICENSE_AUDIT_BATCH }, (_, i) => 'p' + i);
       const remote = upstream(paths);
       // Each entry has a different immutable indexed commit, so no historical
       // tree can be assumed equivalent even though the current head is shared.
@@ -170,7 +170,7 @@ describe('license-only upstream changes and Cloudflare work', () => {
         const result = await auditSkillLicenses(githubEnv(db), tick * 1000);
         expect(result.githubRequests).toBeLessThanOrEqual(LICENSE_AUDIT_GITHUB_REQUESTS);
       }
-      expect(sqlite.prepare("SELECT count(*) AS n FROM skills WHERE license_status='redistributable'").get()?.n).toBe(16);
+      expect(sqlite.prepare("SELECT count(*) AS n FROM skills WHERE license_status='redistributable'").get()?.n).toBe(LICENSE_AUDIT_BATCH);
     } finally { sqlite.close(); }
   });
 });

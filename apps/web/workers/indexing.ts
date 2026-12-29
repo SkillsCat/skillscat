@@ -174,7 +174,7 @@ const DEFAULT_INDEXING_RATE_LIMIT_MAX_AGE_SECONDS = 10 * 60;
 const DEFAULT_INDEXING_RETRY_DELAY_SECONDS = 60;
 const MAX_QUEUE_RETRY_DELAY_SECONDS = 12 * 60 * 60;
 const MAX_INDEXING_RATE_LIMIT_DEFERRALS = 12;
-const NON_USER_SUBMITTERS = new Set(['anonymous_cli', 'security-analysis-backfill']);
+const NON_USER_SUBMITTERS = new Set(['anonymous_cli', 'security-analysis-backfill', 'trending-content-refresh']);
 
 interface UserSubmissionContext {
   userId: string;
@@ -3320,7 +3320,13 @@ async function processMessage(
 ): Promise<void> {
   const { repoOwner, repoName, skillPath, forceReindex } = message;
   const ownerRefresh = message.refreshOwnerId !== undefined;
-  const source = ownerRefresh ? 'owner-refresh' : message.submittedBy ? 'user-submit' : (message.discoverySource || 'github-events');
+  const source = ownerRefresh
+    ? 'owner-refresh'
+    : message.submittedBy === 'trending-content-refresh'
+      ? 'trending-content-refresh'
+      : message.submittedBy
+        ? 'user-submit'
+        : (message.discoverySource || 'github-events');
 
   log.log(`Processing repo: ${repoOwner}/${repoName} (source: ${source}, skillPath: ${skillPath || 'root'})`, ownerRefresh ? '' : JSON.stringify(message));
 
@@ -4085,7 +4091,7 @@ async function processMessage(
         skillSlug = createResult.existingSnapshot.slug;
       } else {
         isBrandNewSkillRow = true;
-        const source = message.discoverySource ?? 'user-submit';
+        const source = message.discoverySource ?? (message.submittedBy === 'trending-content-refresh' ? 'trending-content-refresh' : 'user-submit');
         batchContext.newSkillsBySource.set(source, (batchContext.newSkillsBySource.get(source) ?? 0) + 1);
         batchContext.pendingDiscoveryInvalidation = true;
       }

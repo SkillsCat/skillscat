@@ -336,5 +336,5 @@ export const GITHUB_LICENSE_GRANT_SQL = `NOT EXISTS (
 
 export function nextLicenseCheck(license: LicenseAssessment, source: 'github' | 'upload', now: number): number | null {
   if (license.status === 'pending') return now + 3_600_000;
-  return source === 'github' ? now + 30 * 86_400_000 : null;
+  return source === 'github' ? now + 14 * 86_400_000 : null;
 }

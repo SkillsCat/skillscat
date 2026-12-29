@@ -51,7 +51,7 @@ interface ArchivedSkill {
 const QUARTERLY_STAR_THRESHOLD = 50;
 const USER_ACCESS_STAR_THRESHOLD = 20;
 const RECENT_ACTIVITY_DAYS = 90;
-const RESURRECTION_BATCH_SIZE = 200;
+const RESURRECTION_BATCH_SIZE = 500;
 const RESURRECTION_CURSOR_KEY = 'resurrection:cursor';
 
 interface ResurrectionCursor {

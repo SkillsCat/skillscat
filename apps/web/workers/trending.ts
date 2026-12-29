@@ -15,13 +15,14 @@ import { invalidateCache } from '../src/lib/server/cache';
  * Trending Worker
  *
  * Cost-optimized trending score calculation with tiered updates:
- * - Hot tier (stars>=1000 or 7d access): every 6 hours
- * - Warm tier (stars>=100 or 30d access): every 24 hours
- * - Cool tier (stars>=10 or 90d access): every 7 days
+ * - Hot tier (stars>=1000 or 7d access): every 3 hours
+ * - Warm tier (stars>=100 or 30d access): every 12 hours
+ * - Cool tier (stars>=10 or 90d access): every 3 days
  * - Cold tier: only on user access
  * - Archived: never updated
  *
- * Uses GitHub GraphQL API for batch queries (50 repos per request)
+ * Uses GitHub GraphQL API for batch queries (50 repos per request) and
+ * enqueues upstream content refreshes when a repository's HEAD commit advances.
  */
 
 import type { D1Database } from '@cloudflare/workers-types';
@@ -35,7 +36,7 @@ import type {
   ClassificationMessage,
 } from './shared/types';
 import { TIER_CONFIG } from './shared/types';
-import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from './shared/trending/refresh';
+import { changedContentHead, changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from './shared/trending/refresh';
 import { buildGithubSkillR2Key } from '../src/lib/skill-path';
 import {
   loadPublicStatsLive,
@@ -68,7 +69,13 @@ import {
   isDurableObjectKvStore,
 } from '../src/lib/server/state/client';
 
-const MAX_SKILLS_PER_RUN = 500; // Limit per cron run to control costs
+const DEFAULT_MAX_SKILLS_PER_RUN = 800; // Limit per cron run to control D1/CPU costs
+const MAX_SKILLS_PER_RUN_CAP = 1500;
+const DEFAULT_CONTENT_REFRESH_MAX_REPOS = 60;
+const MAX_CONTENT_REFRESH_REPOS_PER_RUN = 200;
+const CONTENT_REFRESH_DEDUP_KEY_PREFIX = 'trending:content-refresh:';
+const CONTENT_REFRESH_DEDUP_TTL_SECONDS = 24 * 60 * 60;
+const MARKED_SKILLS_LIMIT = 200;
 const SKILL_REFRESH_SELECT_COLUMNS = getSkillRefreshSelectColumns();
 const DAILY_METRICS_RETENTION_DAYS = 95;
 const D1_SAFE_IN_CLAUSE_BATCH_SIZE = 90;
@@ -81,7 +88,7 @@ const D1_SKILL_UPDATE_BATCH_SIZE = 50;
 // Each repository contributes one UNION ALL branch to the sibling lookup.
 const D1_REPO_REFRESH_LOOKUP_BATCH_SIZE = 5;
 const MAX_SIBLINGS_PER_REPO = 100;
-const MAX_SIBLING_ROWS_SCANNED_PER_RUN = 500;
+const MAX_SIBLING_ROWS_SCANNED_PER_RUN = 800;
 const MAX_SECURITY_PREMIUM_TOP_N = 100;
 
 function getTrendingStateStore(env: TrendingEnv): KVNamespace {
@@ -240,7 +247,7 @@ async function batchFetchGitHubRepos(
       ...getGitHubRequestAuthFromEnv(env),
       userAgent: 'SkillsCat-Trending-Worker/2.0',
       includeExtendedMetadata: false, includePublicHead: true, includeLicenseHints: true,
-      onUnavailable: observeRepositoryAvailability(env.DB, undefined, { maxChecks: 25 }),
+      onUnavailable: observeRepositoryAvailability(env.DB, undefined, { maxChecks: 50 }),
       continueOnChunkError: true,
     });
     batch.forEach((value, key) => {
@@ -276,10 +283,83 @@ interface RepoMetricSync {
   pushedAt: string | null;
 }
 
+export interface ChangedContentRepo {
+  owner: string;
+  name: string;
+  headSha: string;
+}
+
 interface SkillRefreshRunResult {
   count: number;
   updatedIds: string[];
   githubApiCalls: number;
+  changedContentRepos: ChangedContentRepo[];
+}
+
+function collectChangedContentRepo(
+  target: Map<string, ChangedContentRepo>,
+  skill: SkillRecord,
+  ghData: GitHubGraphQLRepoData | undefined
+): void {
+  const headSha = changedContentHead(skill, ghData);
+  if (!headSha) return;
+  const key = getRepoMetricSyncKey(skill.repo_owner, skill.repo_name);
+  if (!target.has(key)) {
+    target.set(key, {
+      owner: skill.repo_owner,
+      name: skill.repo_name,
+      headSha,
+    });
+  }
+}
+
+export async function queueChangedContentRefreshes(
+  env: Pick<TrendingEnv, 'INDEXING_QUEUE' | 'KV' | 'TRENDING_CONTENT_REFRESH_MAX_REPOS'>,
+  repos: ChangedContentRepo[],
+  now = Date.now()
+): Promise<number> {
+  if (!env.INDEXING_QUEUE || repos.length === 0) {
+    return 0;
+  }
+
+  const maxRepos = Math.min(
+    parsePositiveInt(env.TRENDING_CONTENT_REFRESH_MAX_REPOS, DEFAULT_CONTENT_REFRESH_MAX_REPOS),
+    MAX_CONTENT_REFRESH_REPOS_PER_RUN
+  );
+  const submittedAt = new Date(now).toISOString();
+  const seen = new Set<string>();
+  let queued = 0;
+
+  for (const repo of repos) {
+    if (queued >= maxRepos) break;
+    const repoKey = getRepoMetricSyncKey(repo.owner, repo.name);
+    if (seen.has(repoKey)) continue;
+    seen.add(repoKey);
+
+    const dedupeKey = `${CONTENT_REFRESH_DEDUP_KEY_PREFIX}${repoKey}:${repo.headSha}`;
+    try {
+      if (await env.KV.get(dedupeKey)) {
+        continue;
+      }
+
+      await env.INDEXING_QUEUE.send({
+        type: 'check_skill',
+        repoOwner: repo.owner,
+        repoName: repo.name,
+        headSha: repo.headSha,
+        submittedBy: 'trending-content-refresh',
+        submittedAt,
+      });
+      await env.KV.put(dedupeKey, '1', {
+        expirationTtl: CONTENT_REFRESH_DEDUP_TTL_SECONDS,
+      });
+      queued += 1;
+    } catch (error) {
+      console.warn(`Failed to queue upstream content refresh for ${repo.owner}/${repo.name}:`, error);
+    }
+  }
+
+  return queued;
 }
 
 function getRepoMetricSyncKey(owner: string, name: string): string {
@@ -570,12 +650,12 @@ async function updateMarkedSkills(
     WHERE visibility = 'public' AND github_hidden_visibility IS NULL AND tier <> 'archived'
       AND next_update_at < 0
     ORDER BY next_update_at DESC
-    LIMIT 100
+    LIMIT ${MARKED_SKILLS_LIMIT}
   `)
     .all<SkillRecord>();
 
   if (skills.results.length === 0) {
-    return { count: 0, updatedIds: [], githubApiCalls: 0 };
+    return { count: 0, updatedIds: [], githubApiCalls: 0, changedContentRepos: [] };
   }
 
   // Batch fetch from GitHub
@@ -592,6 +672,7 @@ async function updateMarkedSkills(
 
   const updates: SkillRefreshUpdate[] = [];
   const repoMetricSyncs = new Map<string, RepoMetricSync>();
+  const changedContentRepos = new Map<string, ChangedContentRepo>();
 
   for (const skill of skills.results) {
     const ghData = githubData.get(skill.id);
@@ -603,6 +684,7 @@ async function updateMarkedSkills(
 
     updates.push(update);
     rememberRepoMetricSync(repoMetricSyncs, skill, ghData);
+    collectChangedContentRepo(changedContentRepos, skill, ghData);
   }
 
   const updatedIds = await applySkillRefreshUpdates(env, updates, Array.from(repoMetricSyncs.values()));
@@ -611,6 +693,7 @@ async function updateMarkedSkills(
     count: updatedIds.length,
     updatedIds,
     githubApiCalls,
+    changedContentRepos: Array.from(changedContentRepos.values()),
   };
 }
 
@@ -794,7 +877,7 @@ async function updateSkillsByTier(
   }
 
   if (selectedSkills.length === 0) {
-    return { count: 0, updatedIds: [], githubApiCalls: 0 };
+    return { count: 0, updatedIds: [], githubApiCalls: 0, changedContentRepos: [] };
   }
 
   console.log(`Processing ${selectedSkills.length} skills from tiers: ${tiers.join(', ')}`);
@@ -811,6 +894,7 @@ async function updateSkillsByTier(
     : 0;
   const updates: SkillRefreshUpdate[] = [];
   const repoMetricSyncs = new Map<string, RepoMetricSync>();
+  const changedContentRepos = new Map<string, ChangedContentRepo>();
 
   for (const skill of selectedSkills) {
     const ghData = githubData.get(skill.id);
@@ -822,11 +906,17 @@ async function updateSkillsByTier(
 
     updates.push(update);
     rememberRepoMetricSync(repoMetricSyncs, skill, ghData);
+    collectChangedContentRepo(changedContentRepos, skill, ghData);
   }
 
   const allUpdatedIds = await applySkillRefreshUpdates(env, updates, Array.from(repoMetricSyncs.values()));
 
-  return { count: allUpdatedIds.length, updatedIds: allUpdatedIds, githubApiCalls };
+  return {
+    count: allUpdatedIds.length,
+    updatedIds: allUpdatedIds,
+    githubApiCalls,
+    changedContentRepos: Array.from(changedContentRepos.values()),
+  };
 }
 
 /**
@@ -1327,27 +1417,43 @@ export default {
     // Collect all updated skill IDs for reclassification detection
     const allUpdatedIds: string[] = [];
 
+    const maxSkillsPerRun = Math.min(
+      parsePositiveInt(env.TRENDING_MAX_SKILLS_PER_RUN, DEFAULT_MAX_SKILLS_PER_RUN),
+      MAX_SKILLS_PER_RUN_CAP
+    );
+
     // 1. Process user-marked skills first (highest priority)
     const markedResult = await updateMarkedSkills(env);
     console.log(`Updated ${markedResult.count} marked skills`);
     allUpdatedIds.push(...markedResult.updatedIds);
 
-    // 2. Update hot tier skills (every 6 hours, but check every hour)
-    const hotResult = await updateSkillsByTier(env, ['hot'], MAX_SKILLS_PER_RUN);
+    // 2. Update hot tier skills (every 3 hours, checked every hour)
+    const hotResult = await updateSkillsByTier(env, ['hot'], maxSkillsPerRun);
     console.log(`Updated ${hotResult.count} hot tier skills`);
     allUpdatedIds.push(...hotResult.updatedIds);
 
-    // 3. Update warm tier skills (every 24 hours)
-    const warmResult = await updateSkillsByTier(env, ['warm'], MAX_SKILLS_PER_RUN);
+    // 3. Update warm tier skills (every 12 hours)
+    const warmResult = await updateSkillsByTier(env, ['warm'], maxSkillsPerRun);
     console.log(`Updated ${warmResult.count} warm tier skills`);
     allUpdatedIds.push(...warmResult.updatedIds);
 
-    // 4. Update cool tier skills (every 7 days, but process some each hour)
-    const coolResult = new Date().getUTCHours() % 6 === 0
-      ? await updateSkillsByTier(env, ['cool'], Math.floor(MAX_SKILLS_PER_RUN / 4))
-      : { count: 0, updatedIds: [], githubApiCalls: 0 };
+    // 4. Update cool tier skills (every 3 days, process every 2 hours)
+    const coolResult = new Date().getUTCHours() % 2 === 0
+      ? await updateSkillsByTier(env, ['cool'], Math.floor(maxSkillsPerRun / 2))
+      : { count: 0, updatedIds: [], githubApiCalls: 0, changedContentRepos: [] };
     console.log(`Updated ${coolResult.count} cool tier skills`);
     allUpdatedIds.push(...coolResult.updatedIds);
+
+    // 4b. Queue upstream content refreshes for repositories whose HEAD commit changed
+    const contentRefreshesQueued = await queueChangedContentRefreshes(env, [
+      ...markedResult.changedContentRepos,
+      ...hotResult.changedContentRepos,
+      ...warmResult.changedContentRepos,
+      ...coolResult.changedContentRepos,
+    ], startedAt);
+    if (contentRefreshesQueued > 0) {
+      console.log(`Queued ${contentRefreshesQueued} repositories for upstream content refresh`);
+    }
 
     const uniqueUpdatedIds = Array.from(new Set(allUpdatedIds));
 

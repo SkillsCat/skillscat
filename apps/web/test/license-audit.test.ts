@@ -28,7 +28,7 @@ describe('bounded license review using the migrated catalog', () => {
     const { sqlite, db } = createMigratedDb();
     const text = '---\nlicense: MIT\n---\nArchived skill';
     try {
-      sqlite.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20)
+      sqlite.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<36)
         INSERT INTO skills(id,slug,name,source_type) SELECT 'z'||i,'org/legacy-'||i,'Legacy','upload' FROM n`);
       sqlite.prepare(`INSERT INTO skills(id,slug,name,source_type,license_status,license_next_check_at,readme,file_structure)
         VALUES ('expiring','org/expiring','Expiring','upload','redistributable',100,?,?)`).run(text,
@@ -54,7 +54,7 @@ describe('bounded license review using the migrated catalog', () => {
           n === 1 ? '# No declaration' : '---\nname: tool\nlicense: MIT\n---\nInstructions');
       }
       const env = { DB: db, R2: bucket({ 'skills/org/skill-0/LICENSE': 'Proprietary' }) };
-      expect(sqlite.prepare("SELECT count(*) AS n FROM skills WHERE license_status='pending' AND license_next_check_at=0").get()?.n).toBe(19);
+      expect(sqlite.prepare("SELECT count(*) AS n FROM skills WHERE license_status='pending' AND license_next_check_at=0").get()?.n).toBe(LICENSE_AUDIT_BATCH + 3);
       const first = await auditSkillLicenses(env, 1000);
       expect(first.reviewed).toBe(LICENSE_AUDIT_BATCH);
       const read = queries.find(q => q.sql.includes('FROM skills INDEXED BY skills_license_review_idx'))!;
@@ -98,7 +98,7 @@ describe('bounded license review using the migrated catalog', () => {
       expect(sqlite.prepare("SELECT commit_sha, license_status, license_checked_at FROM skills WHERE id='race'").get())
         .toMatchObject({ commit_sha: 'new', license_status: 'restricted', license_checked_at: null });
       expect(await getLicenseDiscoveryRevision(db)).toBe(2);
-      expect(sqlite.prepare("SELECT license_next_check_at FROM skills WHERE id='allowed'").get()?.license_next_check_at).toBe(1000 + 30 * 86_400_000);
+      expect(sqlite.prepare("SELECT license_next_check_at FROM skills WHERE id='allowed'").get()?.license_next_check_at).toBe(1000 + 14 * 86_400_000);
       expect(sqlite.prepare("SELECT license_next_check_at FROM skills WHERE id='failure'").get()?.license_next_check_at).toBe(3_601_000);
     } finally { sqlite.close(); }
   });

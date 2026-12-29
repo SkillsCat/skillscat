@@ -5,7 +5,9 @@ import { deleteSkillArtifactsAndInvalidateCaches } from '../../../src/lib/server
 import type { TrendingEnv } from '../types';
 
 const CURSOR_KEY = 'github:visibility-sweep:v1';
-const PAGE_SIZE = 24;
+const PAGE_SIZE = 48;
+const VISIBILITY_CONCURRENCY = 6;
+const CLEANUP_PAGE_SIZE = 24;
 
 // Traverse the repository index even for archived skills with no recent traffic.
 // A cursor points past the entire repository, including its remaining siblings.
@@ -25,8 +27,8 @@ export async function reconcileRepositoryVisibility(env: TrendingEnv): Promise<n
   const repos = new Map(rows.results.map(row => [`${row.owner}/${row.repo}`.toLowerCase(), row]));
   let changed = 0;
   const batch = [...repos.values()];
-  for (let offset = 0; offset < batch.length; offset += 4) {
-    const counts = await Promise.all(batch.slice(offset, offset + 4).map(async ({ owner, repo }) => {
+  for (let offset = 0; offset < batch.length; offset += VISIBILITY_CONCURRENCY) {
+    const counts = await Promise.all(batch.slice(offset, offset + VISIBILITY_CONCURRENCY).map(async ({ owner, repo }) => {
       return await checkPublicRepository(owner, repo) === 'missing'
         ? markRepositoryUnavailable(env.DB, owner, repo) : 0;
     }));
@@ -48,7 +50,7 @@ export async function removeUnavailableSkills(env: TrendingEnv): Promise<number>
       skill_path AS skillPath, commit_sha AS commitSha
     FROM skills INDEXED BY skills_hidden_github_repo_idx WHERE github_hidden_visibility IS NOT NULL
       ${cursor ? `AND (${order}) > (?, ?, ?)` : ''}
-    ORDER BY ${order} LIMIT 12
+    ORDER BY ${order} LIMIT ${CLEANUP_PAGE_SIZE}
   `);
   const pending = await (cursor ? page.bind(...cursor) : page).all<{
     id: string; position: number; slug: string; sourceType: string; repoOwner: string; repoName: string;
@@ -69,7 +71,7 @@ export async function removeUnavailableSkills(env: TrendingEnv): Promise<number>
     }
   }
   const last = pending.results.at(-1);
-  if (last && pending.results.length === 12) {
+  if (last && pending.results.length === CLEANUP_PAGE_SIZE) {
     await env.KV.put(key, JSON.stringify([last.repoOwner, last.repoName, last.position]));
   } else if (cursor) {
     await env.KV.delete(key);

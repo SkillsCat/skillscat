@@ -18,8 +18,9 @@ import {
 import { GithubLicenseReader } from './github-license';
 import type { IndexingEnv } from './types';
 
-export const LICENSE_AUDIT_BATCH = 16;
-export const LICENSE_AUDIT_GITHUB_REQUESTS = 24;
+export const LICENSE_AUDIT_BATCH = 32;
+export const LICENSE_AUDIT_GITHUB_REQUESTS = 60;
+const LICENSE_AUDIT_RECHECK_RESERVE = 8;
 class LicenseBudgetExhausted extends Error {}
 
 interface AuditRow {
@@ -123,13 +124,13 @@ export async function auditSkillLicenses(
     ORDER BY license_next_check_at, repo_owner, repo_name, id LIMIT ?
   `).bind(now, LICENSE_AUDIT_BATCH).all<AuditRow>();
   let candidates = page.results;
-  // If initial reviews take the whole page, reserve four slots for rechecks.
-  if (candidates.length === LICENSE_AUDIT_BATCH && candidates[LICENSE_AUDIT_BATCH - 4].license_next_check_at === 0) {
+  // If initial reviews take the whole page, reserve slots for rechecks.
+  if (candidates.length === LICENSE_AUDIT_BATCH && candidates[LICENSE_AUDIT_BATCH - LICENSE_AUDIT_RECHECK_RESERVE].license_next_check_at === 0) {
     const due = await env.DB.prepare(`
       SELECT ${columns} FROM skills INDEXED BY skills_license_review_idx
       WHERE license_next_check_at > 0 AND license_next_check_at <= ? AND github_hidden_visibility IS NULL
-      ORDER BY license_next_check_at, repo_owner, repo_name, id LIMIT 4
-    `).bind(now).all<AuditRow>();
+      ORDER BY license_next_check_at, repo_owner, repo_name, id LIMIT ?
+    `).bind(now, LICENSE_AUDIT_RECHECK_RESERVE).all<AuditRow>();
     candidates = [...due.results, ...candidates.slice(0, LICENSE_AUDIT_BATCH - due.results.length)];
   }
   const counts = { reviewed: 0, redistributable: 0, restricted: 0, unavailable: 0, unknown: 0, pending: 0, deferred: 0,

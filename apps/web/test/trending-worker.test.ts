@@ -9,13 +9,14 @@ vi.mock('../src/lib/server/db/business/stats', () => ({
   syncCategoryPublicStats: syncCategoryPublicStatsMock,
 }));
 
-import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
+import { changedContentHead, changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
 import { reconcileRepositoryVisibility } from '../workers/shared/trending/repo-visibility';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import {
   calculateTrendingScore,
   detectReclassificationNeeded,
   loadRepoSiblingRefreshUpdates,
+  queueChangedContentRefreshes,
   queueTrendingHeadSecurityPremium,
   shouldRegenerateTrendingListCaches,
   syncUpdatedSkillCategoryStats,
@@ -61,8 +62,80 @@ describe('early license review on a metrics refresh', () => {
 });
 
 describe('getSkillRefreshSelectColumns', () => {
-  it('selects forks for refresh fallbacks', () => {
-    expect(getSkillRefreshSelectColumns()).toContain('forks');
+  it('selects forks and commit_sha for refresh fallbacks and upstream change checks', () => {
+    const cols = getSkillRefreshSelectColumns();
+    expect(cols).toContain('forks');
+    expect(cols).toContain('commit_sha');
+  });
+});
+
+describe('upstream content refresh detection and queueing', () => {
+  it('detects public GitHub repos whose default head moved past the indexed commit_sha', () => {
+    const skill = {
+      source_type: 'github',
+      repo_owner: 'org',
+      repo_name: 'repo',
+      commit_sha: 'old-sha',
+      license_status: 'redistributable',
+    };
+    const data = {
+      nameWithOwner: 'Org/Repo',
+      visibility: 'PUBLIC',
+      defaultBranchRef: { target: { oid: 'new-sha' } },
+    };
+
+    expect(changedContentHead(skill, data)).toBe('new-sha');
+    expect(changedContentHead({ ...skill, commit_sha: 'new-sha' }, data)).toBeUndefined();
+    expect(changedContentHead({ ...skill, commit_sha: null }, data)).toBeUndefined();
+    expect(changedContentHead({ ...skill, source_type: 'upload' }, data)).toBeUndefined();
+    expect(changedContentHead({ ...skill, license_status: 'restricted' }, data)).toBeUndefined();
+    expect(changedContentHead({ ...skill, license_status: 'unavailable' }, data)).toBeUndefined();
+    expect(changedContentHead(skill, { ...data, visibility: 'PRIVATE' })).toBeUndefined();
+    expect(changedContentHead(skill, { ...data, nameWithOwner: 'Org/Renamed' })).toBeUndefined();
+  });
+
+  it('deduplicates by repo@headSha across runs and enforces per-run cap', async () => {
+    const { kv } = createMemoryKv();
+    const sent: unknown[] = [];
+    const env = {
+      KV: kv,
+      INDEXING_QUEUE: { send: vi.fn(async (msg: unknown) => { sent.push(msg); }) } as never,
+      TRENDING_CONTENT_REFRESH_MAX_REPOS: '2',
+    };
+
+    const repos = [
+      { owner: 'Acme', name: 'One', headSha: 'sha-1' },
+      { owner: 'acme', name: 'one', headSha: 'sha-1' },
+      { owner: 'Acme', name: 'Two', headSha: 'sha-2' },
+      { owner: 'Acme', name: 'Three', headSha: 'sha-3' },
+    ];
+
+    const first = await queueChangedContentRefreshes(env, repos, 1_700_000_000_000);
+    expect(first).toBe(2);
+    expect(sent).toEqual([
+      {
+        type: 'check_skill',
+        repoOwner: 'Acme',
+        repoName: 'One',
+        headSha: 'sha-1',
+        submittedBy: 'trending-content-refresh',
+        submittedAt: new Date(1_700_000_000_000).toISOString(),
+      },
+      {
+        type: 'check_skill',
+        repoOwner: 'Acme',
+        repoName: 'Two',
+        headSha: 'sha-2',
+        submittedBy: 'trending-content-refresh',
+        submittedAt: new Date(1_700_000_000_000).toISOString(),
+      },
+    ]);
+
+    // Second run skips already-queued repo@headSha and picks up the capped third repo
+    const second = await queueChangedContentRefreshes(env, repos, 1_700_000_060_000);
+    expect(second).toBe(1);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toMatchObject({ repoOwner: 'Acme', repoName: 'Three', headSha: 'sha-3' });
   });
 });
 
@@ -139,6 +212,7 @@ function createRepoMetricsDb() {
       id TEXT PRIMARY KEY NOT NULL,
       repo_owner TEXT,
       repo_name TEXT,
+      commit_sha TEXT,
       stars INTEGER DEFAULT 0,
       forks INTEGER DEFAULT 0,
       star_snapshots TEXT,
@@ -681,7 +755,7 @@ describe('shouldRegenerateTrendingListCaches', () => {
 });
 
 describe('reconcileRepositoryVisibility', () => {
-  it('sweeps 24 distinct repositories per run even when a single monorepo contains 30 skills', async () => {
+  it('sweeps 48 distinct repositories per run even when a single monorepo contains 30 skills', async () => {
     const { db, sqlite } = createMigratedDb();
     const { kv, values } = createMemoryKv();
     const checkedUrls: string[] = [];
@@ -701,7 +775,7 @@ describe('reconcileRepositoryVisibility', () => {
       for (let i = 0; i < 30; i += 1) {
         insert.run(`mono-${i}`, `alice/monorepo/s${i}`, 'alice', 'monorepo', `skills/s${i}`);
       }
-      for (let i = 1; i <= 25; i += 1) {
+      for (let i = 1; i <= 50; i += 1) {
         const repoName = `repo-${String(i).padStart(2, '0')}`;
         insert.run(`other-${i}`, `bob/${repoName}`, 'bob', repoName, '');
       }
@@ -713,9 +787,9 @@ describe('reconcileRepositoryVisibility', () => {
       });
 
       expect(changed).toBe(0);
-      expect(checkedUrls).toHaveLength(24);
-      expect(new Set(checkedUrls).size).toBe(24);
-      expect(values.get('github:visibility-sweep:v1')).toBe('bob/repo-23');
+      expect(checkedUrls).toHaveLength(48);
+      expect(new Set(checkedUrls).size).toBe(48);
+      expect(values.get('github:visibility-sweep:v1')).toBe('bob/repo-47');
     } finally {
       fetchSpy.mockRestore();
       sqlite.close();

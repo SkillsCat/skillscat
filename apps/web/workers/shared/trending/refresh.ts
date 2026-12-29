@@ -1,7 +1,7 @@
 import type { GitHubGraphQLRepoData, SkillRecord } from '../types';
 
 const SKILL_REFRESH_SELECT_COLUMNS = `
-  id, source_type, repo_owner, repo_name, license_status, license_label, license_checked_at, license_checked_head, license_next_check_at, stars, forks, star_snapshots, indexed_at, first_published_at, created_at, last_commit_at,
+  id, source_type, repo_owner, repo_name, commit_sha, license_status, license_label, license_checked_at, license_checked_head, license_next_check_at, stars, forks, star_snapshots, indexed_at, first_published_at, created_at, last_commit_at,
   tier, last_accessed_at, access_count_7d, access_count_30d, download_count_7d, download_count_30d, download_count_90d, updated_at, next_update_at`;
 
 export function getSkillRefreshSelectColumns(): string {
@@ -68,5 +68,23 @@ export function changedLicenseHead(
   ) {
     return;
   }
+  return head;
+}
+
+/**
+ * Detect when a public GitHub repository's default branch HEAD has moved past
+ * the commit SHA indexed for this skill, so trending can enqueue an upstream
+ * content refresh without making any extra GitHub API calls.
+ */
+export function changedContentHead(
+  skill: Pick<SkillRecord, 'source_type' | 'repo_owner' | 'repo_name' | 'commit_sha' | 'license_status'>,
+  data?: Pick<GitHubGraphQLRepoData, 'nameWithOwner' | 'visibility' | 'defaultBranchRef'>
+): string | undefined {
+  if (skill.source_type && skill.source_type !== 'github') return;
+  if (skill.license_status === 'restricted' || skill.license_status === 'unavailable') return;
+  const head = data?.defaultBranchRef?.target?.oid;
+  if (!head || !skill.commit_sha || skill.commit_sha === head) return;
+  if (data?.visibility !== 'PUBLIC') return;
+  if (data.nameWithOwner?.toLowerCase() !== `${skill.repo_owner}/${skill.repo_name}`.toLowerCase()) return;
   return head;
 }

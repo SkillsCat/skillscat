@@ -107,6 +107,9 @@ export interface TrendingEnv extends BaseEnv {
   TRENDING_STAR_WEIGHT?: string;
   TRENDING_FORK_WEIGHT?: string;
   TRENDING_VIEW_WEIGHT?: string;
+  TRENDING_MAX_SKILLS_PER_RUN?: string;
+  TRENDING_CONTENT_REFRESH_MAX_REPOS?: string;
+  INDEXING_QUEUE?: Queue<IndexingMessage>;
   CLASSIFICATION_QUEUE?: Queue<ClassificationMessage>;
   SECURITY_ANALYSIS_QUEUE?: Queue<SecurityAnalysisMessage>;
   SECURITY_PREMIUM_TOP_N?: string;

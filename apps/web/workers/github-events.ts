@@ -38,15 +38,15 @@ import {
 } from '../src/lib/server/state/client';
 
 const DEFAULT_EVENTS_PER_PAGE = 100;
-const DEFAULT_EVENTS_PAGES = 1;
+const DEFAULT_EVENTS_PAGES = 3;
 const DEFAULT_EVENTS_KNOWN_REPOS_ONLY = true;
-const DEFAULT_EVENTS_MAX_QUEUED_REPOS = 20;
+const DEFAULT_EVENTS_MAX_QUEUED_REPOS = 40;
 const DEFAULT_EVENTS_MIN_REST_REMAINING = 1000;
 const DEFAULT_EVENTS_REST_RESERVE = 300;
 const DEFAULT_SEARCH_DISCOVERY_QUERY = 'filename:SKILL.md';
-const DEFAULT_SEARCH_DISCOVERY_PAGES = 3;
+const DEFAULT_SEARCH_DISCOVERY_PAGES = 6;
 const DEFAULT_SEARCH_DISCOVERY_PER_PAGE = 100;
-const DEFAULT_SEARCH_DISCOVERY_INTERVAL_SECONDS = 15 * 60;
+const DEFAULT_SEARCH_DISCOVERY_INTERVAL_SECONDS = 10 * 60;
 const DEFAULT_DISCOVERY_CRON_INTERVAL_SECONDS = 5 * 60;
 const DEFAULT_SEARCH_MIN_REMAINING = 2;
 const DEFAULT_SEARCH_RESERVE = 2;
@@ -66,11 +66,11 @@ const MAX_DISCOVERY_QUEUED_REPOS = 100;
 const MAX_DISCOVERY_INTERVAL_SECONDS = 24 * 60 * 60;
 const MAX_DISCOVERY_LOCK_TTL_SECONDS = 15 * 60;
 const MAX_QUEUE_DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
-const DEFAULT_SEARCH_BACKFILL_INTERVAL_SECONDS = 60 * 60;
+const DEFAULT_SEARCH_BACKFILL_INTERVAL_SECONDS = 30 * 60;
 const DEFAULT_SEARCH_BACKFILL_START_DATE = '2025-01-01';
 const DEFAULT_SEARCH_BACKFILL_MIN_REMAINING = 5;
 const DEFAULT_SEARCH_BACKFILL_RESERVE = 5;
-const DEFAULT_SEARCH_BACKFILL_MAX_PAGES = 3;
+const DEFAULT_SEARCH_BACKFILL_MAX_PAGES = 6;
 const DEFAULT_X_SEARCH_QUERY = '("SKILL.md" OR "agent skill") (github.com OR github) -is:retweet has:links';
 const DEFAULT_X_SEARCH_MAX_RESULTS = 50;
 const DEFAULT_X_SEARCH_MAX_TWEETS = 200;
@@ -2367,9 +2367,9 @@ export default {
         .all<{ source: string; queued: number; completed: number; indexed: number; queuedToday: number }>();
       const pending = stats.results.reduce((sum, row) => sum + row.queued - row.completed, 0);
       const todayQueued = stats.results.reduce((sum, row) => sum + row.queuedToday, 0);
-      const dailyMax = parseClampedPositiveInt(env.DISCOVERY_MAX_QUEUED_PER_DAY, 500, 5000);
-      const runMax = parseClampedPositiveInt(env.DISCOVERY_MAX_QUEUED_PER_RUN, 40, 100);
-      const pendingMax = parseClampedPositiveInt(env.DISCOVERY_MAX_PENDING, 100, 1000);
+      const dailyMax = parseClampedPositiveInt(env.DISCOVERY_MAX_QUEUED_PER_DAY, 1500, 5000);
+      const runMax = parseClampedPositiveInt(env.DISCOVERY_MAX_QUEUED_PER_RUN, 90, 200);
+      const pendingMax = parseClampedPositiveInt(env.DISCOVERY_MAX_PENDING, 250, 1000);
       const allowance = Math.max(0, Math.min(runMax, dailyMax - todayQueued, pendingMax - Math.max(0, pending)));
       if (!allowance) { console.log('Discovery skipped: daily or downstream queue budget exhausted'); return; }
       reserved = await reserveDiscoveryAllowance(env.DB, allowance, dailyMax, startedAt);
@@ -2377,13 +2377,14 @@ export default {
       const runtimeEnv = withDiscoveryQueueBudget(baseEnv, reserved, counts);
       dedupe = await readRepoQueueDedupeState(runtimeEnv, startedAt);
       try { channelStates = JSON.parse(await env.KV.get('discovery:channels:v2') ?? '{}'); } catch { channelStates = {}; }
+      const perChannelMax = Math.min(Math.max(20, Math.ceil(reserved / 2)), reserved);
       const runChannel = async (source: string, interval: number, action: (channelEnv: GithubEventsEnv) => Promise<{ queued: number; scanned?: number; skippedReason?: string }>) => {
         const previous = channelStates[source];
         if (previous?.nextRunAt > Date.now() || Date.now() - startedAt > 180000
           || [...counts.values()].reduce((a, b) => a + b, 0) >= reserved) return;
         if (!await renewDiscoveryRunLock(runtimeEnv, lockToken)) return;
         // A single channel cannot consume every slot on each tick.
-        const channelEnv = withDiscoveryQueueBudget(runtimeEnv, Math.min(20, reserved), new Map());
+        const channelEnv = withDiscoveryQueueBudget(runtimeEnv, perChannelMax, new Map());
         let failed = false;
         let lastRun: DiscoveryChannelState['lastRun'];
         const before = counts.get(source) ?? 0;
@@ -2404,21 +2405,31 @@ export default {
       };
       // Rotate independent free discovery sources; keep expensive historical work last.
       let searchBudget: GitHubRateLimitSnapshot | null = null;
+      const searchDiscoveryIntervalMs = getSearchDiscoveryConfig(baseEnv).intervalSeconds * 1000;
+      const searchBackfillIntervalMs = getSearchBackfillConfig(baseEnv).intervalSeconds * 1000;
+      const htmlSearchIntervalMs = getHtmlSearchDiscoveryConfig(baseEnv).intervalSeconds * 1000;
+      const topicsIntervalMs = getGithubTopicsDiscoveryConfig(baseEnv).intervalSeconds * 1000;
+      const awesomeIntervalMs = getAwesomeListsDiscoveryConfig(baseEnv).intervalSeconds * 1000;
+      const eventsIntervalMs = parseClampedPositiveInt(
+        baseEnv.GITHUB_DISCOVERY_CRON_INTERVAL_SECONDS,
+        DEFAULT_DISCOVERY_CRON_INTERVAL_SECONDS,
+        MAX_DISCOVERY_INTERVAL_SECONDS
+      ) * 1000;
       const newSources = [
-        () => runChannel('github-code-search', 900000, async (e) => {
+        () => runChannel('github-code-search', searchDiscoveryIntervalMs, async (e) => {
           searchBudget = await readGitHubRateLimitBudget(e, 'search', { includeStale: true });
           const result = await processCodeSearchDiscovery(e, dedupe!, searchBudget);
           if (searchBudget && result.remainingAfter !== undefined) searchBudget = { ...searchBudget, remaining: result.remainingAfter, updatedAtEpochMs: Date.now() };
           return result;
         }),
-        () => runChannel('github-repo-search-html', 900000, (e) => processHtmlRepoSearchDiscovery(e, dedupe!, ctx, lockToken)),
-        () => runChannel('github-topics', 3600000, (e) => processGithubTopicsDiscovery(e, dedupe!, lockToken)),
-        () => runChannel('awesome-lists', 86400000, (e) => processAwesomeListsDiscovery(e, dedupe!, lockToken)),
+        () => runChannel('github-repo-search-html', htmlSearchIntervalMs, (e) => processHtmlRepoSearchDiscovery(e, dedupe!, ctx, lockToken)),
+        () => runChannel('github-topics', topicsIntervalMs, (e) => processGithubTopicsDiscovery(e, dedupe!, lockToken)),
+        () => runChannel('awesome-lists', awesomeIntervalMs, (e) => processAwesomeListsDiscovery(e, dedupe!, lockToken)),
       ];
       const rotation = Math.floor(startedAt / 300000) % newSources.length;
       for (const source of [...newSources.slice(rotation), ...newSources.slice(0, rotation)]) await source();
-      await runChannel('github-events', 900000, async (e) => processEvents(e, await readOrRefreshRateLimitSnapshot(e, 'rest'), dedupe!, Date.now()));
-      await runChannel('github-repo-search', 3600000, async (e) => processCodeSearchBackfill(e, dedupe!, await readGitHubRateLimitBudget(e, 'repo_search', { includeStale: true })));
+      await runChannel('github-events', eventsIntervalMs, async (e) => processEvents(e, await readOrRefreshRateLimitSnapshot(e, 'rest'), dedupe!, Date.now()));
+      await runChannel('github-repo-search', searchBackfillIntervalMs, async (e) => processCodeSearchBackfill(e, dedupe!, await readGitHubRateLimitBudget(e, 'repo_search', { includeStale: true })));
       // Paid X and unauthenticated Bluesky discovery intentionally remain disabled.
       console.log(JSON.stringify({ event: 'discovery_run', allowance, pending, queued: Object.fromEntries(counts), elapsedMs: Date.now() - startedAt }));
     } finally {

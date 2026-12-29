@@ -141,7 +141,7 @@ describe('tier recalculation scheduling', () => {
     vi.setSystemTime(new Date('2026-04-11T00:00:00.000Z'));
 
     expect(resolveTierRecalcNextUpdateAt(null, 'warm')).toBe(
-      Date.parse('2026-04-12T00:00:00.000Z')
+      Date.parse('2026-04-11T12:00:00.000Z')
     );
 
     vi.useRealTimers();

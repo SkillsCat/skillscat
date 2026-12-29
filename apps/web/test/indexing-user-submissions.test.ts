@@ -139,6 +139,10 @@ describe('indexing user submission attribution', () => {
       submissionUserId: undefined,
       submittedBy: 'security-analysis-backfill',
     }))).toBeNull();
+    expect(getUserSubmissionContext(createMessage({
+      submissionUserId: undefined,
+      submittedBy: 'trending-content-refresh',
+    }))).toBeNull();
 
     expect(getMessageDedupKey(createMessage()))
       .not.toBe(getMessageDedupKey(createMessage({
