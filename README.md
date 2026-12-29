@@ -150,6 +150,8 @@ pnpm preview:web
 | `pnpm dev:web` | Run the SvelteKit web app locally |
 | `pnpm build` | Build the web app |
 | `pnpm build:cli` | Build the CLI package |
+| `pnpm clean:build --dry-run` | Preview local build outputs and Vite caches selected for cleanup |
+| `pnpm clean:build` | Remove those files after stopping dev and preview servers. Keeps local data, dependencies, release snapshots and reports. |
 | `pnpm typecheck` | Run TypeScript checks across the workspace |
 | `pnpm lint` | Run ESLint |
 | `pnpm db:generate` | Generate Drizzle migrations from schema changes |
