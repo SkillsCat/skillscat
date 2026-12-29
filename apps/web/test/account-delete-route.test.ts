@@ -131,13 +131,42 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+function confirmAccount(id?: string) {
+  return new Request('https://skills.cat/api/account', {
+    method: 'DELETE',
+    headers: id ? { 'X-SkillsCat-Account-Id': id } : {},
+  });
+}
+
 describe('account deletion organization ownership', () => {
+  it.each([undefined, 'another-user'])('rejects missing or stale confirmation before cleanup (%s)', async (id) => {
+    const { DELETE } = await import('../src/routes/api/account/+server');
+    const { db, runs } = createDb();
+    await expect(DELETE({
+      request: confirmAccount(id),
+      locals: { auth: async () => ({ user: { id: 'user-1' } }) },
+      platform: { env: { DB: db } },
+    } as never)).rejects.toMatchObject({ status: 409 });
+    expect(runs).toHaveLength(0);
+    expect(db.batch).not.toHaveBeenCalled();
+    expect(mocks.deleteSkillArtifactsAndInvalidateCaches).not.toHaveBeenCalled();
+  });
+
+  it('does not authorize a confirmation without a session', async () => {
+    const { DELETE } = await import('../src/routes/api/account/+server');
+    await expect(DELETE({
+      request: confirmAccount('user-1'),
+      locals: { auth: async () => null },
+    } as never)).rejects.toMatchObject({ status: 401 });
+  });
+
   it('preserves transferred org skills and fully cleans only deleted private skills', async () => {
     const { db, runs } = createDb();
     const r2 = { delete: vi.fn() };
     const { DELETE } = await import('../src/routes/api/account/+server');
 
     const response = await DELETE({
+      request: confirmAccount('user-1'),
       locals: { auth: vi.fn(async () => ({ user: { id: 'user-1' } })) },
       platform: { env: { DB: db, R2: r2 } },
     } as never);
@@ -186,6 +215,7 @@ describe('account deletion organization ownership', () => {
     const { DELETE } = await import('../src/routes/api/account/+server');
 
     await expect(DELETE({
+      request: confirmAccount('user-1'),
       locals: { auth: vi.fn(async () => ({ user: { id: 'user-1' } })) },
       platform: { env: { DB: db, R2: {} } },
     } as never)).rejects.toMatchObject({ status: 500 });

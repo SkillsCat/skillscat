@@ -1201,8 +1201,12 @@ const baseHandle: Handle = async ({ event, resolve }) => {
   let sessionDataPromise: Promise<Awaited<ReturnType<typeof auth.api.getSession>>> | null = null;
   const getSessionData = () => {
     if (!sessionDataPromise) {
+      // An account deletion must check the live session even inside the
+      // regular cookie cache window. Keep ordinary reads on the fast path.
+      const confirmAccount = event.route.id === '/api/account' && event.request.method === 'DELETE';
       sessionDataPromise = auth.api.getSession({
         headers: event.request.headers,
+        query: confirmAccount ? { disableCookieCache: true } : undefined,
       });
     }
     return sessionDataPromise;

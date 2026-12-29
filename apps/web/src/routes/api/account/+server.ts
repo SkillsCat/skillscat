@@ -150,10 +150,16 @@ async function loadOrganizationSkillsByOrg(
  *
  * When user logs in again with same GitHub account, public skills are re-linked.
  */
-export const DELETE: RequestHandler = async ({ locals, platform }) => {
+export const DELETE: RequestHandler = async ({ locals, platform, request }) => {
   const session = await locals.auth?.();
   if (!session?.user) {
     throw error(401, 'Authentication required');
+  }
+
+  // The cookie may have switched accounts in a different tab while the
+  // confirmation was open. Only the session determines who is authorized.
+  if (request.headers.get('X-SkillsCat-Account-Id') !== session.user.id) {
+    throw error(409, 'Account confirmation is out of date');
   }
 
   const db = platform?.env?.DB;

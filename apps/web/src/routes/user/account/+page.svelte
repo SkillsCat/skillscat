@@ -1,5 +1,6 @@
 <script lang="ts">
   import Button from '$lib/components/ui/Button.svelte';
+  import Modal, { dialogTrigger } from '$lib/components/ui/Modal.svelte';
   import Avatar from '$lib/components/common/Avatar.svelte';
   import { useSession, signOut } from '$lib/auth-client';
   import { useI18n } from '$lib/i18n/runtime';
@@ -12,26 +13,61 @@
   const copy = $derived(getSettingsCopy(i18n.locale()));
   const ui = $derived(getUiCopy(i18n.locale()));
 
-  let showDeleteConfirm = $state(false);
+  let target = $state<{ id: string; name: string } | null>(null);
   let deleteConfirmText = $state('');
   let deleting = $state(false);
+  let deleteError = $state<'sessionChanged' | 'deleteFailed' | null>(null);
+  const sameAccount = $derived(!!target && target.id === $session.data?.user?.id && target.name === $session.data.user.name);
+  const canDelete = $derived(sameAccount && !deleting && deleteError !== 'sessionChanged'
+    && !!target?.name && deleteConfirmText === target.name);
+
+  function closeDeleteDialog() {
+    target = null;
+    deleteConfirmText = '';
+    deleteError = null;
+  }
+
+  function openDeleteDialog() {
+    const user = $session.data?.user;
+    if (!user?.name || deleting) return;
+    closeDeleteDialog();
+    target = { id: user.id, name: user.name };
+  }
 
   async function handleDeleteAccount() {
-    if (!$session.data?.user?.name || deleteConfirmText !== $session.data.user.name) return;
-
+    if (!target || !canDelete) return;
     deleting = true;
+    deleteError = null;
+    deleteConfirmText = '';
     try {
-      const res = await fetch('/api/account', { method: 'DELETE' });
-      if (res.ok) {
-        signOut();
+      const res = await fetch('/api/account', {
+        method: 'DELETE',
+        headers: { 'X-SkillsCat-Account-Id': target.id },
+        redirect: 'error',
+      });
+      if (!res.ok) {
+        deleteError = [401, 409].includes(res.status) ? 'sessionChanged' : 'deleteFailed';
+        return;
       }
+      const result = await res.json();
+      if (!result || typeof result !== 'object' || !('success' in result) || result.success !== true) {
+        deleteError = 'deleteFailed';
+        return;
+      }
+      closeDeleteDialog();
+      // The endpoint has already removed the sessions. Leave the private
+      // page even if clearing the browser cookie fails.
+      await signOut().catch(() => undefined);
+      window.location.replace(i18n.href('/'));
     } catch {
-      // Handle error silently
+      deleteError = 'deleteFailed';
     } finally {
       deleting = false;
     }
   }
 </script>
+
+<svelte:window onpagehide={closeDeleteDialog} />
 
 <svelte:head>
   <title>{copy.account.title} - {messages.settingsLayout.title} - SkillsCat</title>
@@ -75,9 +111,6 @@
   <!-- Connected Accounts -->
   <section class="section">
     <h2>{copy.account.connectedAccounts}</h2>
-    <p class="section-description">
-      {copy.account.connectedAccountsDescription}
-    </p>
     <div class="connected-accounts">
       <div class="account-item">
         <div class="account-icon github">
@@ -86,8 +119,7 @@
           </svg>
         </div>
         <div class="account-info">
-          <h4>{ui.badges.github}</h4>
-          <p>{i18n.t(copy.account.connectedAs, { username: $session.data?.user?.name || '' })}</p>
+          <h3>{ui.badges.github}</h3>
         </div>
         <span class="account-status connected">{ui.badges.connected}</span>
       </div>
@@ -100,10 +132,11 @@
     <div class="danger-card">
       <div class="danger-content">
         <div>
-          <h4>{copy.account.deleteAccount}</h4>
+          <h3>{copy.account.deleteAccount}</h3>
           <p>{copy.account.deleteAccountDescription}</p>
         </div>
-        <Button variant="danger" size="sm" onclick={() => showDeleteConfirm = true}>
+        <Button variant="danger" size="sm" aria-haspopup="dialog" onclick={dialogTrigger(openDeleteDialog)}
+          disabled={!$session.data?.user?.name || deleting}>
           {copy.account.deleteAccount}
         </Button>
       </div>
@@ -111,52 +144,52 @@
   </section>
 </div>
 
-<!-- Delete Confirmation Dialog -->
-{#if showDeleteConfirm}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="dialog-overlay" role="presentation" onclick={() => showDeleteConfirm = false}>
-    <div class="dialog danger-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title" tabindex="-1" onclick={(e) => e.stopPropagation()}>
-      <h2 id="delete-dialog-title">{copy.account.deleteDialogTitle}</h2>
-      <p class="dialog-warning">
-        {copy.account.deleteDialogWarning}
-      </p>
+{#if target}
+  <Modal titleId="delete-dialog-title" onClose={closeDeleteDialog} busy={deleting} compact>
+    <div class="dialog">
+      <h2 id="delete-dialog-title" tabindex="-1">{copy.account.deleteDialogTitle}</h2>
+      <p class="dialog-warning">{copy.account.deleteDialogWarning}</p>
       <ul class="delete-list">
         <li>{copy.account.deleteSessions}</li>
         <li>{copy.account.deleteFavorites}</li>
         <li>{copy.account.deletePrivateSkills}</li>
         <li>{copy.account.deleteMemberships}</li>
       </ul>
-      <p class="dialog-note">
-        {copy.account.deleteNote}
-      </p>
-      <p class="dialog-confirm-text">
-        {i18n.t(copy.account.typeUsernameToConfirm, { username: $session.data?.user?.name || '' })}
-      </p>
+      <div class="dialog-note">
+        <p>{copy.account.deleteOrganizationImpact}</p>
+        <p>{copy.account.deleteNote}</p>
+      </div>
+      <label class="dialog-confirm-text" for="confirm-account">
+        {i18n.t(copy.account.typeUsernameToConfirm, { username: target.name })}
+      </label>
       <input
+        id="confirm-account"
         type="text"
         bind:value={deleteConfirmText}
-        placeholder={$session.data?.user?.name || ''}
+        autocomplete="off"
+        autocapitalize="none"
+        spellcheck={false}
         class="confirm-input"
-        disabled={deleting}
+        disabled={deleting || !sameAccount || deleteError === 'sessionChanged'}
       />
+      {#if !sameAccount || deleteError}
+        <p class="delete-error" role="alert">
+          {sameAccount && deleteError === 'deleteFailed' ? copy.account.deleteFailed : copy.account.sessionChanged}
+        </p>
+      {/if}
       <div class="dialog-actions">
-        <Button variant="ghost" onclick={() => { showDeleteConfirm = false; deleteConfirmText = ''; }} disabled={deleting}>
-          {messages.common.cancel}
-        </Button>
-        <button
-          class="delete-btn"
-          onclick={handleDeleteAccount}
-          disabled={deleting || deleteConfirmText !== $session.data?.user?.name}
-        >
+        <Button variant="ghost" onclick={closeDeleteDialog} disabled={deleting}>{messages.common.cancel}</Button>
+        <Button variant="danger" onclick={handleDeleteAccount} disabled={!canDelete}>
           {deleting ? messages.common.deleting : copy.account.deleteAccount}
-        </button>
+        </Button>
       </div>
     </div>
-  </div>
+  </Modal>
 {/if}
 
 <style>
   .account-page {
+    overflow-wrap: anywhere;
     max-width: 800px;
   }
 
@@ -187,12 +220,6 @@
     font-size: 1.125rem;
     font-weight: 600;
     margin-bottom: 0.5rem;
-  }
-
-  .section-description {
-    color: var(--muted-foreground);
-    font-size: 0.875rem;
-    margin-bottom: 1rem;
   }
 
   .profile-card {
@@ -251,18 +278,13 @@
   }
 
   .account-info {
+    min-width: 0;
     flex: 1;
   }
 
-  .account-info h4 {
+  .account-info h3 {
     font-size: 0.9375rem;
     font-weight: 600;
-    margin-bottom: 0.125rem;
-  }
-
-  .account-info p {
-    font-size: 0.8125rem;
-    color: var(--muted-foreground);
   }
 
   .account-status {
@@ -274,7 +296,7 @@
 
   .account-status.connected {
     background: rgba(34, 197, 94, 0.1);
-    color: #22c55e;
+    color: var(--success-text);
     border: 2px solid #22c55e;
     box-shadow: 2px 2px 0 0 oklch(55% 0.18 145);
   }
@@ -284,7 +306,7 @@
   }
 
   .danger-section h2 {
-    color: #ef4444;
+    color: var(--destructive-text);
   }
 
   .danger-card {
@@ -301,7 +323,7 @@
     gap: 1rem;
   }
 
-  .danger-content h4 {
+  .danger-content h3 {
     font-size: 0.9375rem;
     font-weight: 600;
     margin-bottom: 0.25rem;
@@ -313,35 +335,11 @@
   }
 
   /* Dialog */
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 100;
-    padding: 1rem;
-  }
-
-  .dialog {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 1.5rem;
-    width: 100%;
-    max-width: 400px;
-  }
-
-  .danger-dialog {
-    border-color: rgba(239, 68, 68, 0.3);
-  }
-
   .dialog h2 {
     font-size: 1.25rem;
     font-weight: 600;
     margin-bottom: 1rem;
-    color: #ef4444;
+    color: var(--destructive-text);
   }
 
   .dialog-warning {
@@ -369,7 +367,10 @@
     line-height: 1.5;
   }
 
+  .dialog-note p + p { margin-top: 0.5rem; }
+  .delete-error { color: var(--destructive-text); font-size: 0.875rem; margin-bottom: 0.875rem; }
   .dialog-confirm-text {
+    display: block;
     font-size: 0.875rem;
     margin-bottom: 0.5rem;
   }
@@ -381,7 +382,7 @@
     border-radius: var(--radius-md);
     background: var(--background);
     color: var(--foreground);
-    font-size: 0.9375rem;
+    font-size: 1rem;
     margin-bottom: 1rem;
     box-shadow: 0 3px 0 0 oklch(75% 0.02 85);
     transition: all 0.15s ease;
@@ -392,40 +393,27 @@
   }
 
   .confirm-input:focus {
-    outline: none;
-    border-color: #ef4444;
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
+    border-color: var(--destructive-text);
     box-shadow: 0 1px 0 0 #ef4444;
     transform: translateY(2px);
   }
 
+  .dialog-actions :global(.btn) { max-width: 100%; }
+  .dialog-actions :global(.btn-content) { min-width: 0; overflow-wrap: anywhere; }
+
   .dialog-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 0.75rem;
   }
 
-  .delete-btn {
-    padding: 0.625rem 1.25rem;
-    background: #ef4444;
-    color: white;
-    border: none;
-    border-radius: var(--radius-md);
-    font-size: 0.875rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.15s;
-  }
-
-  .delete-btn:hover:not(:disabled) {
-    background: #dc2626;
-  }
-
-  .delete-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
   @media (max-width: 640px) {
+    .page-header { margin-bottom: 1rem; }
+    .page-header .description { display: none; }
+
     h1 {
       font-size: 1.375rem;
     }
@@ -435,10 +423,27 @@
     }
 
     .profile-card {
-      flex-direction: column;
-      align-items: center;
-      text-align: center;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 0.75rem;
+      padding: 0;
+      background: transparent;
     }
+
+    .profile-card :global(.avatar-container) { max-width: 2.5rem; max-height: 2.5rem; }
+    .profile-card :global(.btn) {
+      grid-column: 1 / -1;
+      min-height: 2.75rem;
+      white-space: normal;
+    }
+
+    .account-item {
+      padding: 0;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      background: transparent;
+    }
+    .account-info { flex: 1 0 max-content; }
 
     .danger-content {
       flex-direction: column;
@@ -447,6 +452,7 @@
 
     .danger-content :global(button) {
       width: 100%;
+      min-height: 2.75rem;
     }
   }
 </style>

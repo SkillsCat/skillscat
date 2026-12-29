@@ -93,6 +93,27 @@ beforeEach(() => {
   mocks.runRequestSecurity.mockResolvedValue(null);
 });
 
+describe('account confirmation', () => {
+  it.each(['DELETE', 'GET'])('checks the live session only on DELETE (method %s)', async (method) => {
+    const getSession = vi.fn(async () => null);
+    mocks.createAuth.mockReturnValue({ api: { getSession } });
+    const { handle } = await import('../src/hooks.server');
+    const url = new URL('https://skills.cat/api/account');
+    const event = {
+      ...skillEvent(),
+      route: { id: '/api/account' },
+      url,
+      request: new Request(url, { method }),
+    };
+    await handle({ event, resolve: privateResolve() } as never);
+    expect(getSession).toHaveBeenCalledExactlyOnceWith({
+      headers: event.request.headers,
+      query: method === 'DELETE' ? { disableCookieCache: true } : undefined,
+    });
+    expect(mocks.putCachedResponse).not.toHaveBeenCalled();
+  });
+});
+
 describe('skill HTML cache visibility hint', () => {
   it.each([
     { 'Cache-Control': 'private, no-cache' },
