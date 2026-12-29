@@ -3,10 +3,16 @@ import { get } from 'svelte/store';
 
 const mocks = vi.hoisted(() => ({
   useSession: vi.fn(),
+  importError: null as TypeError | null,
 }));
 
 vi.mock('$lib/auth-client', () => ({
-  useSession: mocks.useSession,
+  // Keep one module instance. Replacing a cached dynamic import with doMock
+  // between tests can leave the next import using the previous factory.
+  get useSession() {
+    if (mocks.importError) throw mocks.importError;
+    return mocks.useSession;
+  },
 }));
 
 import { createLazyAuthSession, hasSessionCookieHint, reportSessionError, resolveSessionUser } from '../src/lib/auth-session';
@@ -109,8 +115,7 @@ describe('createLazyAuthSession', () => {
     const failure = new TypeError('Importing a module script failed');
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.useFakeTimers();
-    // Throw on the first module access so the mock factory itself can load.
-    vi.doMock('$lib/auth-client', () => ({ get useSession() { throw failure; } }));
+    mocks.importError = failure;
     const { session, start } = createLazyAuthSession(() => unloading);
     const stop = start(true);
     try {
@@ -123,7 +128,27 @@ describe('createLazyAuthSession', () => {
       stop();
       vi.useRealTimers();
       log.mockRestore();
-      vi.doMock('$lib/auth-client', () => ({ useSession: mocks.useSession }));
+      mocks.importError = null;
+    }
+  });
+
+  it('reports subscription errors even when the page is unloading', async () => {
+    const failure = new TypeError('Session unavailable');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers();
+    mocks.useSession.mockImplementationOnce(() => { throw failure; });
+    const { session, start } = createLazyAuthSession(() => true);
+    const stop = start(true);
+    try {
+      await vi.waitFor(() => expect(get(session).isPending).toBe(false));
+      expect(get(session).error).toBe(failure);
+      vi.runAllTimers();
+      expect(log).toHaveBeenCalledWith('Failed to load auth client:', failure);
+    } finally {
+      stop();
+      vi.useRealTimers();
+      log.mockRestore();
+      mocks.useSession.mockReset();
     }
   });
 
