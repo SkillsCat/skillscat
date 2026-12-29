@@ -1032,12 +1032,15 @@
       flex-shrink: 0;
     }
 
+    .tabs-row :global(.tabs) {
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
     .tabs-row :global(.tab) {
-      min-width: 0;
+      min-width: min-content;
       padding-inline: 0.5rem;
       gap: 0.375rem;
-      white-space: normal;
-      overflow-wrap: anywhere;
     }
 
     .tabs-row :global(.tab svg) { flex-shrink: 0; }
@@ -1101,5 +1104,9 @@
     .loading-state {
       padding: 2.5rem 1.5rem;
     }
+  }
+
+  @media (max-width: 24rem) {
+    .tabs-row :global(.tab svg) { display: none; }
   }
 </style>
