@@ -20,6 +20,8 @@
   let showDeleteConfirm = $state(false);
   let deleteConfirmText = $state('');
   let deleting = $state(false);
+  let deleteConflict = $state(false);
+  const deleteBlocked = $derived(org.hasSkills || deleteConflict);
   let deleteError = $state<string | null>(null);
   let connecting = $state(false);
   let connectError = $state<string | null>(null);
@@ -125,7 +127,7 @@
   }
 
   async function handleDeleteOrg() {
-    if (deleting || !org.primaryOwner || deleteConfirmText !== org.slug) return;
+    if (deleting || deleteBlocked || !org.primaryOwner || deleteConfirmText !== org.slug) return;
 
     deleting = true;
     deleteError = null;
@@ -135,7 +137,8 @@
         await goto(i18n.href('/user/organizations'), { invalidateAll: true, replaceState: true });
       } else {
         if (res.status === 409) {
-          deleteError = copy.orgProfile.deleteRequiresNoSkills;
+          deleteConflict = true;
+          deleteConfirmText = '';
           void invalidateAll().catch(() => {});
         } else {
           deleteError = organizationError(res.status, copy.orgProfile.deleteFailed);
@@ -250,15 +253,21 @@
       <div class="danger-card">
         <div class="danger-info">
           <h4>{copy.orgProfile.deleteOrganization}</h4>
-          <p>{copy.orgProfile.deleteOrganizationDescription}</p>
-          {#if org.hasSkills}
-            <p class="delete-blocked">{copy.orgProfile.deleteRequiresNoSkills}</p>
-          {/if}
+          <p id="org-delete-hint">
+            {org.hasSkills ? copy.orgProfile.deleteRequiresNoSkills : copy.orgProfile.deleteOrganizationDescription}
+          </p>
         </div>
         <Button
           variant="danger"
           size="sm"
-          aria-haspopup="dialog" onclick={dialogTrigger(() => { deleteError = null; deleteConfirmText = ''; showDeleteConfirm = true; })}
+          aria-haspopup="dialog"
+          aria-describedby="org-delete-hint"
+          onclick={dialogTrigger(() => {
+            deleteError = null;
+            deleteConflict = false;
+            deleteConfirmText = '';
+            showDeleteConfirm = true;
+          })}
           disabled={!ready || org.hasSkills}
         >
           {messages.common.delete}
@@ -353,10 +362,10 @@
         bind:value={deleteConfirmText}
         oninput={() => deleteError = null}
         class="confirm-input"
-        disabled={deleting}
+        disabled={deleting || deleteBlocked}
       />
-      {#if deleteError}
-        <p class="delete-error" role="alert">{deleteError}</p>
+      {#if deleteBlocked || deleteError}
+        <p class="delete-error" role="alert">{deleteBlocked ? copy.orgProfile.deleteRequiresNoSkills : deleteError}</p>
       {/if}
       <div class="dialog-actions">
         <Button variant="ghost" onclick={() => { showDeleteConfirm = false; deleteConfirmText = ''; }} disabled={deleting}>
@@ -365,7 +374,7 @@
         <button
           class="delete-btn"
           onclick={handleDeleteOrg}
-          disabled={deleting || deleteConfirmText !== org.slug}
+          disabled={deleting || deleteBlocked || !org.primaryOwner || deleteConfirmText !== org.slug}
         >
           {deleting ? messages.common.deleting : copy.orgProfile.deleteOrganization}
         </button>
@@ -544,7 +553,6 @@
     margin: 0;
   }
 
-  .delete-blocked,
   .delete-error {
     color: var(--destructive-text);
     margin-top: 0.5rem;
