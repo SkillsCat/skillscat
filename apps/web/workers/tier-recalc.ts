@@ -18,7 +18,7 @@ interface TierRecalcEnv extends BaseEnv {}
 
 const TIER_RECALC_BATCH_SIZE = 500;
 const TIER_RECALC_MAX_ROWS_PER_RUN = 10_000;
-export const TIER_RECALC_CURSOR_KEY = 'tier-recalc:cursor';
+const TIER_RECALC_CURSOR_KEY = 'tier-recalc:cursor';
 const TIER_RECALC_RESET_DATE_KEY = 'tier-recalc:last-reset-date';
 
 interface TierRecalcCursor {
@@ -98,48 +98,71 @@ export function resolveTierRecalcNextUpdateAt(
   return getNextUpdateTime(nextTier);
 }
 
-/**
- * Reset access counts for expired windows
- */
-async function resetAccessCounts(env: TierRecalcEnv): Promise<void> {
+// Keep the D1 writer free between pages. A full pass still uses the existing
+// partial index, but visits it once for both windows. Even if every page has
+// expired counters, this leaves room for the bounded tier updates below.
+const ACCESS_RESET_PAGE_SIZE = 512;
+const ACCESS_RESET_MAX_PAGES = 256;
+const EXPIRED_COUNTERS = `
+  (access_count_7d != 0 AND (last_accessed_at IS NULL OR last_accessed_at < ?))
+  OR (access_count_30d != 0 AND (last_accessed_at IS NULL OR last_accessed_at < ?))
+`;
+
+export async function resetAccessCountsIfDue(env: TierRecalcEnv): Promise<void> {
   const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const saved = await env.KV.get(TIER_RECALC_RESET_DATE_KEY);
+  if (saved === today) return;
+
   const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
   const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+  let cursor = saved?.startsWith('after:') ? saved.slice('after:'.length) : '';
+  let scanned = 0;
+  let changed = 0;
 
-  // Reset 7-day counts for skills not accessed in 7 days
-  await env.DB.prepare(`
-    UPDATE skills
-    SET access_count_7d = 0
-    WHERE access_count_7d != 0
-      AND (last_accessed_at IS NULL OR last_accessed_at < ?)
-  `)
-    .bind(sevenDaysAgo)
-    .run();
+  for (let page = 0; page < ACCESS_RESET_MAX_PAGES; page++) {
+    // Bound the index walk *before* filtering. On quiet days a LIMIT on
+    // matching rows alone could still scan the entire nonzero index.
+    const batch = await env.DB.prepare(`
+      SELECT max(id) AS last_id, count(*) AS scanned,
+        json_group_array(id) FILTER (WHERE ${EXPIRED_COUNTERS}) AS expired
+      FROM (
+        SELECT id, access_count_7d, access_count_30d, last_accessed_at
+        FROM skills INDEXED BY skills_nonzero_access_counts_idx
+        WHERE (access_count_7d != 0 OR access_count_30d != 0)
+          AND id ${cursor ? '>' : '>='} ?
+        ORDER BY id LIMIT ?
+      )
+    `).bind(sevenDaysAgo, thirtyDaysAgo, cursor, ACCESS_RESET_PAGE_SIZE)
+      .first<{ last_id: string | null; scanned: number; expired: string }>();
+    if (!batch) throw new Error('Missing access counter page');
+    scanned += batch.scanned;
 
-  // Reset 30-day counts for skills not accessed in 30 days
-  await env.DB.prepare(`
-    UPDATE skills
-    SET access_count_30d = 0
-    WHERE access_count_30d != 0
-      AND (last_accessed_at IS NULL OR last_accessed_at < ?)
-  `)
-    .bind(thirtyDaysAgo)
-    .run();
+    // A visit can refresh a counter after the SELECT. Check the current
+    // timestamps again at write time. Download windows belong to trending.
+    if (batch.expired !== '[]') {
+      const result = await env.DB.prepare(`
+        UPDATE skills SET access_count_7d = 0,
+          access_count_30d = CASE WHEN last_accessed_at IS NULL OR last_accessed_at < ?
+            THEN 0 ELSE access_count_30d END
+        WHERE id IN (SELECT value FROM json_each(?)) AND (${EXPIRED_COUNTERS})
+      `).bind(thirtyDaysAgo, batch.expired, sevenDaysAgo, thirtyDaysAgo).run();
+      changed += result.meta.changes;
+    }
 
-  // Note: download_count_7d and download_count_30d are computed as true rolling
-  // window sums by the trending worker's flushDownloadCounts() — no decay needed here.
-
-  console.log('Access counts reset completed');
-}
-
-async function resetAccessCountsIfDue(env: TierRecalcEnv): Promise<void> {
-  const today = new Date().toISOString().slice(0, 10);
-  if (await env.KV.get(TIER_RECALC_RESET_DATE_KEY) === today) {
-    return;
+    if (batch.scanned < ACCESS_RESET_PAGE_SIZE) {
+      await env.KV.put(TIER_RECALC_RESET_DATE_KEY, today, { expirationTtl: 172_800 });
+      console.log(`Access counts reset completed: scanned=${scanned}, changed=${changed}`);
+      return;
+    }
+    if (!batch.last_id || batch.last_id === cursor) throw new Error('Stalled access counter cursor');
+    cursor = batch.last_id;
   }
 
-  await resetAccessCounts(env);
-  await env.KV.put(TIER_RECALC_RESET_DATE_KEY, today, { expirationTtl: 172_800 });
+  // Resume even when the next run is on a different day. Do not mark a
+  // partial sweep as complete or compete with tier updates for the budget.
+  await env.KV.put(TIER_RECALC_RESET_DATE_KEY, `after:${cursor}`, { expirationTtl: 7 * 86400 });
+  console.log(`Access counts reset paused: scanned=${scanned}, changed=${changed}`);
 }
 
 /**
