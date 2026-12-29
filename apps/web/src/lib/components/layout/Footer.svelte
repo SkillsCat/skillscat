@@ -10,7 +10,9 @@
   const messages = $derived(i18n.messages());
 </script>
 
-<footer data-sveltekit-preload-code="hover" class="border-t border-border mt-8 md:mt-16 bg-bg-subtle/50">
+<!-- Content updates can move a footer link under a stationary pointer.
+     Use the site's tap preload instead of speculatively loading that route. -->
+<footer class="border-t border-border mt-8 md:mt-16 bg-bg-subtle/50">
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 md:py-12">
     <div class="grid grid-cols-1 md:grid-cols-4 gap-8">
       <!-- Brand -->
