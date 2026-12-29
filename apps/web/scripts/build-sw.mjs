@@ -23,6 +23,8 @@ async function build() {
       sourcemap: false,
       target: ['es2020'],
       format: 'esm',
+      // This standalone bundle is built before SvelteKit generates its tsconfig.
+      tsconfigRaw: {},
       define: {
         '__SW_VERSION__': JSON.stringify(version),
       },

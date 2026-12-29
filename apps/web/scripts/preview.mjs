@@ -79,6 +79,11 @@ const configs = [
   'wrangler.resurrection.toml',
 ];
 
+// Resolve the local state binding and metrics queue without changing remote previews.
+if (!useProdData && !hasExplicitEnv) {
+  configs.push('wrangler.state.toml', 'wrangler.metrics.toml');
+}
+
 // 检查配置文件是否存在
 const missingConfigs = configs.filter(
   (config) => !existsSync(resolve(webDir, config))
@@ -94,7 +99,7 @@ if (missingConfigs.length > 0) {
 // Step 1: 构建 SvelteKit 应用
 if (!skipBuild) {
   console.log('Building SvelteKit application...\n');
-  const buildResult = spawnSync(pnpmCmd, ['exec', 'vite', 'build'], {
+  const buildResult = spawnSync(pnpmCmd, ['run', 'build'], {
     cwd: webDir,
     stdio: 'inherit',
   });
