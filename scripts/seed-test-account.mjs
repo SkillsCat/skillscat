@@ -4,9 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, '..');
@@ -77,9 +74,6 @@ try {
   });
 
   // Seed R2 with SKILL.md content
-  const tmpFile = join(tmpdir(), `skillscat-seed-${Date.now()}.md`);
-  writeFileSync(tmpFile, publicSkillContent, 'utf-8');
-
   const r2Key = `skills/${publicSkillRepoOwner}/${publicSkillRepoName}/SKILL.md`;
   execFileSync('pnpm', [
     '--filter',
@@ -91,8 +85,7 @@ try {
     'put',
     `skillscat-storage/${r2Key}`,
     '--local',
-    '--file',
-    tmpFile,
+    '--pipe',
     '--content-type',
     'text/markdown',
     '-c',
@@ -100,11 +93,11 @@ try {
     ...persistArgs,
   ], {
     cwd: ROOT_DIR,
-    stdio: 'inherit',
+    input: publicSkillContent,
+    stdio: ['pipe', 'inherit', 'inherit'],
     env: process.env,
   });
 
-   
   console.log(`Seeded local test account: ${userName} (${userEmail})`);
 
   if (tokenProvidedByEnv) {

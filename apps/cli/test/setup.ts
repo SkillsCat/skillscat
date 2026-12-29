@@ -1,9 +1,8 @@
 import { mkdtempSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inject } from 'vitest';
 
-const existingHome = process.env.SKILLSCAT_TEST_HOME;
-const testHome = existingHome || mkdtempSync(join(tmpdir(), 'skillscat-cli-'));
+const testHome = process.env.SKILLSCAT_TEST_HOME || mkdtempSync(join(inject('cliTestRoot'), 'home-'));
 
 process.env.SKILLSCAT_TEST_HOME = testHome;
 process.env.HOME = testHome;

@@ -11,10 +11,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
-import { resolve, dirname, join } from 'node:path';
+import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -54,13 +52,11 @@ function queryJSON(sql) {
 }
 
 function putR2(key, content) {
-  const tmp = join(tmpdir(), `seed-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
-  writeFileSync(tmp, content, 'utf-8');
   execFileSync('npx', [
     'wrangler', 'r2', 'object', 'put', `skillscat-storage/${key}`,
-    '--local', '--file', tmp, '--content-type', 'text/markdown',
+    '--local', '--pipe', '--content-type', 'text/markdown',
     '-c', WRANGLER_CONFIG,
-  ], { cwd: ROOT_DIR, stdio: 'inherit', env: process.env });
+  ], { cwd: ROOT_DIR, input: content, stdio: ['pipe', 'inherit', 'inherit'], env: process.env });
 }
 
 const rl = createInterface({ input: process.stdin, output: process.stdout });
