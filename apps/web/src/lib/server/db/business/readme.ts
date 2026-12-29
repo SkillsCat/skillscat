@@ -6,8 +6,8 @@ import type { DbEnv } from '$lib/server/db/shared/types';
 
 export type SkillReadmeLookupInput = Pick<
   SkillDetail,
-  'slug' | 'name' | 'repoOwner' | 'repoName' | 'skillPath' | 'sourceType'
-> & { id?: string };
+  'slug' | 'name' | 'skillPath' | 'sourceType'
+> & { id?: string; repoOwner: string | null; repoName: string | null };
 
 export async function loadSkillReadmeFromR2(
   env: Pick<DbEnv, 'R2'>,
@@ -16,9 +16,16 @@ export async function loadSkillReadmeFromR2(
 ): Promise<string | null> {
   if (!env.R2) return null;
 
-  const paths = skill.sourceType === 'upload'
-    ? [buildUploadSkillR2Key(skill.slug, 'SKILL.md')].filter(Boolean)
-    : buildGithubSkillR2Keys(skill.repoOwner, skill.repoName, skill.skillPath, 'SKILL.md');
+  let paths: string[];
+  if (skill.sourceType === 'upload') {
+    paths = [buildUploadSkillR2Key(skill.slug, 'SKILL.md')].filter(Boolean);
+  } else {
+    // D1 allows missing repository metadata. Never infer a storage key from
+    // a display slug or look up an unrelated uploaded bundle.
+    if (!skill.repoOwner || !skill.repoName) return null;
+    paths = buildGithubSkillR2Keys(skill.repoOwner, skill.repoName, skill.skillPath, 'SKILL.md');
+  }
+
   for (const path of new Set(paths)) {
     const object = await readSkillObject(env.R2, path, skill.sourceType, skill.id);
     if (!object) continue;

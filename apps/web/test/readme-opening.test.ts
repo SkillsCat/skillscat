@@ -6,6 +6,28 @@ import { loadSkillReadmeFromR2 } from '$lib/server/db/business/readme';
 
 const tail = '\n\n## Details\n\nSee the detailed instructions.\n'.repeat(1500);
 
+describe('readme storage keys', () => {
+  it.each([[null, 'demo'], ['acme', null], [null, null], ['', 'demo'], ['acme', '  ']])(
+    'skips R2 when a GitHub source lacks a repository coordinate (%s, %s)', async (repoOwner, repoName) => {
+      const get = vi.fn();
+      const skill = {
+        slug: 'acme/demo', name: 'demo', repoOwner, repoName, skillPath: '', sourceType: 'github' as const,
+      };
+      await expect(loadSkillReadmeFromR2({ R2: { get } as never }, skill)).resolves.toBeNull();
+      expect(get).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still uses the upload key for skills with no GitHub repository', async () => {
+    const get = vi.fn().mockResolvedValue(null);
+    await expect(loadSkillReadmeFromR2({ R2: { get } as never }, {
+      id: 'upload', slug: 'acme/demo', name: 'demo', repoOwner: null, repoName: null, skillPath: '', sourceType: 'upload',
+    })).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get.mock.calls[0][0]).toContain('acme/demo');
+  });
+});
+
 describe('progressive long articles', () => {
   it.each([
     '# Title\n\nAn opening with **emphasis**.',
