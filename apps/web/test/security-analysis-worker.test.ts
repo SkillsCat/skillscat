@@ -18,8 +18,8 @@ import securityAnalysisWorker, {
   loadDueSecurityBatch,
   parseAiAssessment,
   queueSecurityReindexBackfill,
-  SECURITY_MISSING_SEED_CURSOR_KEY,
 } from '../workers/security-analysis';
+import { SECURITY_MISSING_SEED_CURSOR_KEY } from '../workers/shared/security';
 import { sha256Hex } from '../workers/shared/security/bundle';
 import { fetchGitHubBlobBytes, loadSkillTextFilesFromR2 } from '../workers/shared/security/skill';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';

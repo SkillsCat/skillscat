@@ -5,6 +5,7 @@ import {
   buildSkillBundleFiles,
   buildStoredZip,
   sha256Hex,
+  VT_CANDIDATE_WINDOW,
   type SecuritySkillRow,
 } from './shared/security';
 import {
@@ -24,7 +25,6 @@ const DEFAULT_DAILY_REQUEST_BUDGET = 300;
 const DEFAULT_MINUTE_REQUEST_BUDGET = 4;
 const DEFAULT_UPLOAD_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_VT_CLAIM_LEASE_MS = 10 * 60 * 1000;
-export const VT_CANDIDATE_WINDOW = 64;
 const VT_PROCESSING_LIMIT = 10;
 
 interface PendingVirusTotalRow extends SecuritySkillRow {

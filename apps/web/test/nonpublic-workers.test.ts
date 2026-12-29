@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeSha256Hex } from '../src/lib/server/skill/dedup';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import classification, { ensureSkillSummary } from '../workers/classification';
-import security, { SECURITY_MISSING_SEED_CURSOR_KEY } from '../workers/security-analysis';
+import security from '../workers/security-analysis';
+import { SECURITY_MISSING_SEED_CURSOR_KEY } from '../workers/shared/security';
 import virusTotal, { loadPendingSkills, tryClaimVirusTotalWork } from '../workers/virustotal';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });

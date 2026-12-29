@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { loadPendingSkills, tryClaimVirusTotalWork, VT_CANDIDATE_WINDOW } from '../workers/virustotal';
+import worker, { loadPendingSkills, tryClaimVirusTotalWork } from '../workers/virustotal';
+import { VT_CANDIDATE_WINDOW } from '../workers/shared/security';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 
 const databases: ReturnType<typeof createMigratedDb>[] = [];

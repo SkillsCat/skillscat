@@ -32,6 +32,7 @@ import {
   loadSecuritySkill,
   loadSecuritySkills,
   loadSkillTextFilesFromR2,
+  SECURITY_MISSING_SEED_CURSOR_KEY,
 } from './shared/security';
 import {
   buildSecurityContentFingerprint,
@@ -95,7 +96,6 @@ const SCHEDULED_REVIEW_BUDGET_MS = 10 * 60 * 1000;
 const SCHEDULED_BACKFILL_BUDGET_MS = 14 * 60 * 1000;
 const DEFAULT_REINDEX_BACKFILL_LIMIT = 25;
 const SECURITY_REINDEX_BACKFILL_TTL_SECONDS = 6 * 60 * 60;
-export const SECURITY_MISSING_SEED_CURSOR_KEY = 'security-analysis:missing-seed-cursor:v1';
 const SECURITY_MISSING_SEED_SCAN_LIMIT = 500;
 const SECURITY_MISSING_SEED_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const SECURITY_MISSING_SEED_CURSOR_TTL_SECONDS = 7 * 24 * 60 * 60;
