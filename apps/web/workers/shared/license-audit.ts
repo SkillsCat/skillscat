@@ -1,5 +1,6 @@
 import { readSkillObject } from '../../src/lib/server/skill/r2-object';
-import { observeRepositoryAvailability } from './repository-removal';
+import { getRepositoryExclusion, observeRepositoryAvailability } from './repository-removal';
+import { buildProcessedCandidateKey } from './indexing-candidate';
 import { licenseChangeStatements } from '../../src/lib/server/cache/license-discovery';
 import { buildUploadSkillR2Key, buildUploadSkillR2Prefix } from '../../src/lib/skill-path';
 import { PublicGitHubRepositoryReader } from '../../src/lib/server/github-client/public-web';
@@ -11,7 +12,7 @@ import { flattenFileTree } from '../../src/lib/server/skill/r2-bundle';
 import { computeSha256Hex } from '../../src/lib/server/skill/dedup';
 import type { FileNode } from '../../src/lib/types';
 import {
-  assessLicenseFile, assessSkillLicense, assessLicenseDeclaration, isDiscoverableLicenseStatus, isLicenseFile,
+  assessLicenseFile, assessSkillLicense, assessLicenseDeclaration, discoverableLicenseStatusSql, isDiscoverableLicenseStatus, isLicenseFile,
   LICENSE_TEXT_LIMIT, GITHUB_LICENSE_GRANT_SQL, nextLicenseCheck, unavailableLicense, unknownLicense,
   type LicenseAssessment,
 } from '../../src/lib/server/skill/license';
@@ -21,7 +22,107 @@ import type { IndexingEnv } from './types';
 export const LICENSE_AUDIT_BATCH = 32;
 export const LICENSE_AUDIT_GITHUB_REQUESTS = 60;
 const LICENSE_AUDIT_RECHECK_RESERVE = 8;
+const POLICY_BLOCK_RECHECK_KEY = 'license:policy-block-recheck:v2';
+const POLICY_BLOCK_RECHECK_PAGE = 16;
+const CONTENT_REFRESH_DEDUP_PREFIX = 'trending:content-refresh:';
+const CONTENT_REFRESH_DEDUP_TTL_SECONDS = 24 * 60 * 60;
 class LicenseBudgetExhausted extends Error {}
+
+type LicenseAuditEnv = Pick<IndexingEnv, 'DB' | 'R2' | 'GITHUB_TOKEN' | 'GITHUB_TOKENS' | 'KV' | 'STATE_DO'> & {
+  INDEXING_QUEUE?: IndexingEnv['INDEXING_QUEUE'];
+};
+
+async function schedulePolicyBlockRechecks(env: LicenseAuditEnv): Promise<void> {
+  if (!env.KV) return;
+  try {
+    const cursor = await env.KV.get(POLICY_BLOCK_RECHECK_KEY);
+    if (cursor === 'done') return;
+    const rows = await env.DB.prepare(`
+      SELECT repository FROM github_license_blocks
+      WHERE blocked = 1 AND repository > ?
+      ORDER BY repository ASC LIMIT ?
+    `).bind(cursor ?? '', POLICY_BLOCK_RECHECK_PAGE).all<{ repository: string }>();
+    const statements: D1PreparedStatement[] = [];
+    for (const { repository } of rows.results) {
+      const slash = repository.indexOf('/');
+      if (slash <= 0 || slash >= repository.length - 1) continue;
+      const owner = repository.slice(0, slash);
+      const name = repository.slice(slash + 1);
+      statements.push(
+        env.DB.prepare('DELETE FROM github_license_blocks WHERE repository = ? AND blocked = 1').bind(repository),
+        env.DB.prepare(`
+          UPDATE skills INDEXED BY skills_github_repo_metrics_idx
+          SET license_checked_head = NULL, license_checked_commit = NULL, license_next_check_at = 1
+          WHERE source_type = 'github'
+            AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE
+            AND github_hidden_visibility IS NULL
+            AND license_status = 'restricted'
+        `).bind(owner, name)
+      );
+    }
+    if (statements.length > 0) {
+      await env.DB.batch(statements);
+    }
+    const last = rows.results.at(-1)?.repository;
+    if (rows.results.length === POLICY_BLOCK_RECHECK_PAGE && last) {
+      await env.KV.put(POLICY_BLOCK_RECHECK_KEY, last, { expirationTtl: 30 * 86_400 });
+    } else {
+      await env.KV.put(POLICY_BLOCK_RECHECK_KEY, 'done', { expirationTtl: 30 * 86_400 });
+    }
+  } catch (error) {
+    console.warn('License policy block recheck sweep deferred', error);
+  }
+}
+
+async function maybeQueueRepoRefresh(
+  env: LicenseAuditEnv,
+  queuedInBatch: Set<string>,
+  owner: string,
+  name: string,
+  headSha: string | null,
+  now: number
+): Promise<{ queued: boolean; alreadyProcessed: boolean }> {
+  if (!env.INDEXING_QUEUE) return { queued: false, alreadyProcessed: false };
+  const repoKey = `${owner}/${name}`.toLowerCase();
+  const batchKey = `${repoKey}:${headSha ?? 'head'}`;
+  if (queuedInBatch.has(batchKey)) return { queued: true, alreadyProcessed: false };
+  try {
+    if (env.KV) {
+      if (headSha && await env.KV.get(buildProcessedCandidateKey(owner, name, null, headSha))) {
+        return { queued: false, alreadyProcessed: true };
+      }
+      const dedupeKey = `${CONTENT_REFRESH_DEDUP_PREFIX}${batchKey}`;
+      if (await env.KV.get(dedupeKey)) {
+        queuedInBatch.add(batchKey);
+        return { queued: true, alreadyProcessed: false };
+      }
+      await env.INDEXING_QUEUE.send({
+        type: 'check_skill',
+        repoOwner: owner,
+        repoName: name,
+        ...(headSha ? { headSha } : {}),
+        submittedBy: 'trending-content-refresh',
+        submittedAt: new Date(now).toISOString(),
+      });
+      await env.KV.put(dedupeKey, '1', { expirationTtl: CONTENT_REFRESH_DEDUP_TTL_SECONDS });
+      queuedInBatch.add(batchKey);
+      return { queued: true, alreadyProcessed: false };
+    }
+    await env.INDEXING_QUEUE.send({
+      type: 'check_skill',
+      repoOwner: owner,
+      repoName: name,
+      ...(headSha ? { headSha } : {}),
+      submittedBy: 'trending-content-refresh',
+      submittedAt: new Date(now).toISOString(),
+    });
+    queuedInBatch.add(batchKey);
+    return { queued: true, alreadyProcessed: false };
+  } catch (error) {
+    console.warn(`Failed to queue content refresh from license audit for ${owner}/${name}`, error);
+    return { queued: false, alreadyProcessed: false };
+  }
+}
 
 interface AuditRow {
   id: string; slug: string; source_type: 'github' | 'upload'; repo_owner: string | null; repo_name: string | null;
@@ -110,10 +211,11 @@ async function auditUpload(r2: R2Bucket, row: AuditRow): Promise<LicenseAssessme
 }
 
 export async function auditSkillLicenses(
-  env: Pick<IndexingEnv, 'DB' | 'R2' | 'GITHUB_TOKEN' | 'GITHUB_TOKENS' | 'KV' | 'STATE_DO'>,
+  env: LicenseAuditEnv,
   now = Date.now(),
   reserveRequests?: (maxRequests: number, fetchImpl: typeof fetch) => Promise<boolean>
 ) {
+  await schedulePolicyBlockRechecks(env);
   const columns = `id, slug, source_type, repo_owner, repo_name, skill_path, commit_sha, content_hash, last_commit_at,
       license_status, license_source, license_checked_at, license_checked_head, license_checked_commit, license_next_check_at,
       tier, updated_at, CASE WHEN source_type = 'upload' THEN substr(readme, 1, 16385) END AS readme,
@@ -172,6 +274,34 @@ export async function auditSkillLicenses(
   let repository: string | undefined;
   let reader: GithubLicenseReader | undefined;
   let publicReader: PublicGitHubRepositoryReader | undefined;
+  const queuedRefreshes = new Set<string>();
+  const canonicalTargetState = new Map<string, Promise<{ blockedOrExcluded: boolean; hasDiscoverableSkill: boolean }>>();
+  const loadCanonicalTargetState = (targetOwner: string, targetName: string) => {
+    const targetKey = `${targetOwner}/${targetName}`.toLowerCase();
+    let pending = canonicalTargetState.get(targetKey);
+    if (!pending) {
+      pending = (async () => {
+        const [excluded, blocked, discoverable] = await Promise.all([
+          getRepositoryExclusion(env.DB, targetOwner, targetName),
+          env.DB.prepare('SELECT 1 FROM github_license_blocks WHERE repository = ? AND blocked = 1 LIMIT 1').bind(targetKey).first(),
+          env.DB.prepare(`
+            SELECT 1 FROM skills INDEXED BY skills_github_repo_metrics_idx
+            WHERE source_type = 'github'
+              AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE
+              AND visibility = 'public' AND ${discoverableLicenseStatusSql()}
+              AND github_hidden_visibility IS NULL
+            LIMIT 1
+          `).bind(targetOwner, targetName).first(),
+        ]);
+        return {
+          blockedOrExcluded: Boolean(excluded || blocked),
+          hasDiscoverableSkill: Boolean(discoverable),
+        };
+      })();
+      canonicalTargetState.set(targetKey, pending);
+    }
+    return pending;
+  };
   const writes: D1PreparedStatement[] = [];
   const outcomes: Array<{ index: number; status: LicenseAssessment['status']; changed: boolean; renewal: boolean }> = [];
   for (const row of [...grouped.values()].flat()) {
@@ -195,6 +325,7 @@ export async function auditSkillLicenses(
         const publicRepo = await publicReader?.getMetadata();
         head = publicRepo?.headSha ?? meta?.defaultBranchRef?.target?.oid ?? null;
         const canonicalName = publicRepo ? publicRepo.ownerLogin + '/' + publicRepo.name : meta?.nameWithOwner;
+        const isPublicUpstream = Boolean(publicRepo || meta?.visibility === 'PUBLIC');
         if (!meta && !publicRepo) {
           // Never change a previously resolved skill status (either an existing
           // grant or a hidden restricted/unavailable state) on a transient GitHub
@@ -208,13 +339,34 @@ export async function auditSkillLicenses(
             continue;
           }
           license = { status: 'pending', label: null, source: 'github_unavailable' };
-        } else if (!reader || !row.repo_owner || !row.repo_name || (!publicRepo && meta?.visibility !== 'PUBLIC')
-          || canonicalName?.toLowerCase() !== key) {
+        } else if (!reader || !row.repo_owner || !row.repo_name || !isPublicUpstream || !canonicalName) {
+          license = unavailableLicense('source_unavailable');
+          head = null;
+        } else if (canonicalName.toLowerCase() !== key) {
+          const parts = canonicalName.split('/');
+          const [targetOwner, targetName] = parts.length === 2 ? parts : [];
+          if (targetOwner && targetName && env.INDEXING_QUEUE) {
+            const targetState = await loadCanonicalTargetState(targetOwner, targetName);
+            if (!targetState.blockedOrExcluded) {
+              const refresh = await maybeQueueRepoRefresh(env, queuedRefreshes, targetOwner, targetName, head, now);
+              if (!targetState.hasDiscoverableSkill && !refresh.alreadyProcessed && refresh.queued) {
+                counts.deferred++;
+                writes.push(env.DB.prepare(`
+                  UPDATE skills SET license_next_check_at = ?
+                  WHERE id = ? AND license_status = ? AND license_next_check_at = ? AND github_hidden_visibility IS NULL
+                `).bind(now + 3_600_000, row.id, row.license_status, row.license_next_check_at));
+                continue;
+              }
+            }
+          }
           license = unavailableLicense('source_unavailable');
           head = null;
         } else if (!head || !row.commit_sha) {
           license = unknownLicense('missing_revision');
         } else if (row.license_status !== 'pending' && head === row.license_checked_head && row.commit_sha === row.license_checked_commit) {
+          if (row.license_status === 'unavailable' && head !== row.commit_sha && row.license_source?.endsWith(':missing_skill')) {
+            await maybeQueueRepoRefresh(env, queuedRefreshes, row.repo_owner, row.repo_name, head, now);
+          }
           // Both proofs are immutable. Renew only the schedule, avoiding writes to
           // every partial discovery index that references license_status.
           outcomes.push({ index: writes.length, status: row.license_status, changed: false, renewal: true });
@@ -229,6 +381,9 @@ export async function auditSkillLicenses(
           if (counts.githubRequests >= LICENSE_AUDIT_GITHUB_REQUESTS || !await canReviewEvidence()) throw new LicenseBudgetExhausted();
           let reviewedRevision = head;
           license = await reader.review(head, row.skill_path || '');
+          if (license.status === 'unavailable' && license.source === 'missing_skill' && await reader.hasDiscoverableSkills(head)) {
+            await maybeQueueRepoRefresh(env, queuedRefreshes, row.repo_owner, row.repo_name, head, now);
+          }
           const root = await reader.observeCurrentRoot(env.DB, head, now, row.license_status === 'redistributable' ? row.license_source : null);
           counts.repositoryWithdrawals += root.withdrawn;
           if (root.coversPreviousGrant && isDiscoverableLicenseStatus(row.license_status)) continue;

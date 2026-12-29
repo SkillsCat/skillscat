@@ -1,13 +1,50 @@
 import { buildProcessedCandidateKey } from '../indexing-candidate';
-import { checkPublicRepository } from '../github-availability';
-import { markRepositoryUnavailable } from '../repository-removal';
+import { inspectPublicRepository } from '../github-availability';
+import { getRepositoryExclusion, markRepositoryUnavailable } from '../repository-removal';
 import { deleteSkillArtifactsAndInvalidateCaches } from '../../../src/lib/server/skill/delete';
 import type { TrendingEnv } from '../types';
 
 const CURSOR_KEY = 'github:visibility-sweep:v1';
+const RENAME_REFRESH_DEDUP_PREFIX = 'trending:rename-refresh:';
+const RENAME_REFRESH_DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60;
 const PAGE_SIZE = 48;
 const VISIBILITY_CONCURRENCY = 6;
 const CLEANUP_PAGE_SIZE = 24;
+
+async function handleRedirectedPublicRepository(
+  env: TrendingEnv,
+  oldOwner: string,
+  oldRepo: string,
+  newOwner: string,
+  newRepo: string
+): Promise<void> {
+  if (!env.INDEXING_QUEUE) return;
+  const targetKey = `${newOwner}/${newRepo}`.toLowerCase();
+  const dedupeKey = `${RENAME_REFRESH_DEDUP_PREFIX}${targetKey}`;
+  try {
+    if (await env.KV.get(dedupeKey)) return;
+    if (await getRepositoryExclusion(env.DB, newOwner, newRepo)) return;
+    const now = Date.now();
+    await env.INDEXING_QUEUE.send({
+      type: 'check_skill',
+      repoOwner: newOwner,
+      repoName: newRepo,
+      submittedBy: 'trending-content-refresh',
+      submittedAt: new Date(now).toISOString(),
+    });
+    await env.KV.put(dedupeKey, '1', { expirationTtl: RENAME_REFRESH_DEDUP_TTL_SECONDS });
+    await env.DB.prepare(`
+      UPDATE skills INDEXED BY skills_github_repo_metrics_idx
+      SET license_next_check_at = ?
+      WHERE source_type = 'github'
+        AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE
+        AND github_hidden_visibility IS NULL
+        AND (license_next_check_at IS NULL OR license_next_check_at > ?)
+    `).bind(now + 15 * 60_000, oldOwner, oldRepo, now + 15 * 60_000).run();
+  } catch (error) {
+    console.warn(`Failed to queue redirected repository ${oldOwner}/${oldRepo} -> ${newOwner}/${newRepo}:`, error);
+  }
+}
 
 // Traverse the repository index even for archived skills with no recent traffic.
 // A cursor points past the entire repository, including its remaining siblings.
@@ -29,8 +66,14 @@ export async function reconcileRepositoryVisibility(env: TrendingEnv): Promise<n
   const batch = [...repos.values()];
   for (let offset = 0; offset < batch.length; offset += VISIBILITY_CONCURRENCY) {
     const counts = await Promise.all(batch.slice(offset, offset + VISIBILITY_CONCURRENCY).map(async ({ owner, repo }) => {
-      return await checkPublicRepository(owner, repo) === 'missing'
-        ? markRepositoryUnavailable(env.DB, owner, repo) : 0;
+      const inspection = await inspectPublicRepository(owner, repo);
+      if (inspection.status === 'missing') {
+        return markRepositoryUnavailable(env.DB, owner, repo);
+      }
+      if (inspection.status === 'redirected') {
+        await handleRedirectedPublicRepository(env, owner, repo, inspection.owner, inspection.repo);
+      }
+      return 0;
     }));
     changed += counts.reduce((sum, count) => sum + count, 0);
   }

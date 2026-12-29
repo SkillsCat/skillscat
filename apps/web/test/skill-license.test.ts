@@ -20,9 +20,11 @@ describe('license evidence for public discovery', () => {
     ['MIT', 'redistributable'], ['MIT license', 'redistributable'], ['Apache 2.0', 'redistributable'],
     ['Unlicense', 'redistributable'], ['"Apache-2.0" # note', 'redistributable'],
     ['UNLICENSED', 'restricted'], ['LicenseRef-Proprietary', 'restricted'], ['CC-BY-NC-4.0', 'restricted'],
-    ['Commercial', 'restricted'], ['Enterprise', 'restricted'], ['BUSL-1.1', 'restricted'],
-    ['SSPL-1.0', 'restricted'], ['Elastic-2.0', 'restricted'], ['FSL-1.1-MIT', 'restricted'],
-    ['PolyForm-Noncommercial-1.0.0', 'restricted'], ['All rights reserved', 'restricted'],
+    ['Commercial', 'restricted'], ['Enterprise', 'restricted'], ['BUSL-1.1', 'unknown'],
+    ['SSPL-1.0', 'unknown'], ['Elastic-2.0', 'unknown'], ['FSL-1.1-MIT', 'unknown'],
+    ['PolyForm-Shield-1.0.0', 'unknown'], ['PolyForm-Small-Business-1.0.0', 'unknown'],
+    ['PolyForm-Noncommercial-1.0.0', 'restricted'], ['PolyForm-Strict-1.0.0', 'restricted'],
+    ['Commons-Clause', 'restricted'], ['All rights reserved', 'restricted'],
     ['BSL-1.0', 'redistributable'],
     ['MIT except for marketplaces', 'unknown'], ['NOASSERTION', 'unknown'], ['MIT OR LicenseRef-Custom', 'unknown'],
     ['(MIT OR Apache-2.0) AND BSD-2-Clause', 'redistributable'], ['MIT AND OR MIT', 'unknown'],
@@ -191,5 +193,81 @@ Redistribution and use in source and binary forms, with or without modification,
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
     expect(assessLicenseFile(bsdWithExtraClause, 'LICENSE')).toMatchObject({ status: 'unknown' });
+
+    // Source-available licenses that grant free copying/redistribution (ELv2, BUSL-1.1, PolyForm Shield,
+    // and Apache/GPL with SaaS or open-core directory carve-outs) resolve to 'unknown' (discoverable).
+    const elv2 = `Elastic License 2.0 (ELv2)
+The licensor grants you a non-exclusive, royalty-free, worldwide, non-sublicensable, non-transferable license to use, copy, distribute, make available, and prepare derivative works of the software.
+You may not provide the software to third parties as a hosted or managed service.`;
+    expect(assessLicenseFile(elv2, 'LICENSE')).toMatchObject({ status: 'unknown' });
+
+    const busl11 = `Business Source License 1.1
+The Licensor hereby grants You the right to copy, modify, create derivative works, redistribute, and make non-production use of the Licensed Work.
+If your use does not comply with the requirements, you must purchase a commercial license from the Licensor.`;
+    expect(assessLicenseFile(busl11, 'LICENSE')).toMatchObject({ status: 'unknown' });
+
+    const apacheSaasAddendum = `FastGPT Open Source License
+Copyright (c) 2026 Example. All rights reserved.
+The project is licensed under the Apache License 2.0, with the following additional conditions:
+Multi-tenant SaaS service: you must contact the producer to obtain a commercial license.
+Please contact hello@example.com by email to inquire about licensing matters.`;
+    expect(assessLicenseFile(apacheSaasAddendum, 'LICENSE', 'Apache-2.0')).toMatchObject({ status: 'unknown', label: null });
+
+    const gplWithSubdirBuslNote = `Except where a file states otherwise, this repository is licensed under the GNU General Public License v3.0 or later.
+The server directories each contain their own LICENSE file with the Business Source License 1.1, which requires a commercial license for production use.`;
+    expect(assessLicenseFile(gplWithSubdirBuslNote, 'LICENSE')).toMatchObject({ status: 'unknown' });
+  });
+
+  it('does not block open-core repositories where LICENSE/LICENSE-MIT coexists with LICENSE-ENTERPRISE', async () => {
+    const fetch = vi.mocked(githubFetch);
+    const enterpriseText = 'Enterprise License: requires a separate written commercial license. You may not redistribute the Enterprise Software.';
+    const mitText = 'SPDX-License-Identifier: MIT';
+
+    // Case 1: GitHub /license returns primary Apache-2.0 LICENSE alongside root LICENSE-ENTERPRISE
+    fetch.mockReset().mockImplementation(async (url) => {
+      if (url.endsWith('/license?ref=head')) {
+        return { ...githubFile('SPDX-License-Identifier: Apache-2.0'), path: 'LICENSE', sha: 'apache', license: { spdx_id: 'Apache-2.0' } };
+      }
+      if (url.endsWith('/git/blobs/ee')) return githubFile(enterpriseText);
+      if (url.endsWith('/git/blobs/local-mit')) return githubFile(mitText);
+      throw new Error('Unexpected ' + url);
+    });
+    const reader = new GithubLicenseReader('org', 'opencore', {});
+    const tree = {
+      sha: 'head',
+      truncated: false,
+      tree: [
+        blob('LICENSE', 'apache'),
+        blob('LICENSE-ENTERPRISE', 'ee'),
+        blob('.agents/skills/plain/SKILL.md', 'md1'),
+        blob('.agents/skills/local/SKILL.md', 'md2'),
+        blob('.agents/skills/local/LICENSE.txt', 'local-mit'),
+        blob('enterprise/skills/pro/SKILL.md', 'md3'),
+      ],
+    };
+    expect(await reader.review('head', '.agents/skills/plain', {
+      tree, markdown: '# Plain skill', contents: new Map(),
+    })).toMatchObject({ status: 'unknown', source: 'LICENSE-ENTERPRISE' });
+    expect(await reader.review('head', '.agents/skills/local', {
+      tree, markdown: '# Local MIT skill', contents: new Map([['LICENSE.txt', mitText]]),
+    })).toMatchObject({ status: 'redistributable', label: 'MIT', source: '.agents/skills/local/LICENSE.txt' });
+    expect(await reader.review('head', 'enterprise/skills/pro', {
+      tree, markdown: '# Enterprise skill', contents: new Map(),
+    })).toMatchObject({ status: 'restricted', source: 'LICENSE-ENTERPRISE' });
+
+    // Case 2: Root SKILL.md is not poisoned by a nested sibling skill's proprietary LICENSE
+    const multiSkillTree = {
+      sha: 'head',
+      truncated: false,
+      tree: [
+        blob('LICENSE', 'apache'),
+        blob('SKILL.md', 'root-md'),
+        blob('skills/pro/SKILL.md', 'pro-md'),
+        blob('skills/pro/LICENSE', 'ee'),
+      ],
+    };
+    expect(await reader.review('head', '', {
+      tree: multiSkillTree, markdown: '# Root skill', contents: new Map(),
+    })).toMatchObject({ status: 'redistributable', label: 'Apache-2.0', source: 'LICENSE' });
   });
 });

@@ -4,7 +4,7 @@ import { observeRootLicense, type ObserveRootLicenseResult } from './repository-
 import { decodeBase64ToUtf8 } from './utils/text';
 import type { GitHubTreeItem, GitHubTreeResponse } from './types';
 import {
-  assessLicenseFile, assessSkillLicense, isLicenseFile, LICENSE_TEXT_LIMIT, unavailableLicense, unknownLicense,
+  assessLicenseFile, assessSkillLicense, isLicenseFile, LICENSE_TEXT_LIMIT, RESTRICTIVE_FILENAME_PATTERN, unavailableLicense, unknownLicense,
   type LicenseAssessment,
 } from '../../src/lib/server/skill/license';
 
@@ -240,11 +240,32 @@ interface LicenseFile {
   content: string;
 }
 
-function inLicenseScope(path: string, skillPath: string): boolean {
+const ENTERPRISE_SUBDIR_PREFIX = /^(?:ee|enterprise|commercial|proprietary)\//i;
+
+function inLicenseScope(
+  path: string,
+  skillPath: string,
+  exactSkillMdByDir?: ReadonlyMap<string, GitHubTreeItem>
+): boolean {
   const lastSlash = path.lastIndexOf('/');
   const directory = lastSlash === -1 ? '' : path.slice(0, lastSlash);
-  return !directory || !skillPath || directory === skillPath
-    || skillPath.startsWith(directory + '/') || directory.startsWith(skillPath + '/');
+  if (!directory) return true;
+  if (!skillPath) {
+    if (ENTERPRISE_SUBDIR_PREFIX.test(path)) return false;
+    // Do not let a nested sibling skill's private/custom license file poison a root SKILL.md.
+    if (exactSkillMdByDir && exactSkillMdByDir.size > 1) {
+      let cursor = directory;
+      while (cursor) {
+        if (exactSkillMdByDir.has(cursor)) return false;
+        const slash = cursor.lastIndexOf('/');
+        cursor = slash === -1 ? '' : cursor.slice(0, slash);
+      }
+    }
+    return true;
+  }
+  return directory === skillPath
+    || skillPath.startsWith(directory + '/')
+    || directory.startsWith(skillPath + '/');
 }
 
 /** Cache by immutable revision/blob only for the current repository and worker batch. */
@@ -311,7 +332,15 @@ export class GithubLicenseReader {
     if (!evidence) return { withdrawn: 0, coversPreviousGrant: false };
     const root = await evidence;
     const primary = root ? this.assessRoot(root) : null;
-    const notice = this.blockingRootNotices.get(head) ?? primary;
+    // If the tree was validated and review() deliberately refrained from setting
+    // blockingRootNotices (e.g. LICENSE-MIT coexisting with LICENSE-ENTERPRISE),
+    // do not treat a supplementary primary response as a repo-wide block.
+    const effectivePrimary = primary?.status === 'restricted'
+      && this.validatedTrees.has(head)
+      && !this.blockingRootNotices.has(head)
+      ? unknownLicense(primary.source)
+      : primary;
+    const notice = this.blockingRootNotices.get(head) ?? effectivePrimary;
     if (this.revisionMismatchedRefs.has(head) && notice?.status !== 'restricted') {
       return { withdrawn: 0, coversPreviousGrant: false };
     }
@@ -357,7 +386,12 @@ export class GithubLicenseReader {
     }
     const root = await rootPromise;
     const rootDecision = root ? this.assessRoot(root) : null;
-    if (rootDecision?.status === 'restricted') return rootDecision;
+    // Keep the 1-request fast withdrawal when the primary LICENSE/COPYING itself is
+    // restricted, while inspecting the tree for supplementary files like LICENSE-ENTERPRISE
+    // that may coexist with LICENSE-MIT in open-core repositories.
+    if (rootDecision?.status === 'restricted' && (!root || !RESTRICTIVE_FILENAME_PATTERN.test(root.path))) {
+      return rootDecision;
+    }
     const knownBlock = this.blockingRootNotices.get(ref);
     if (knownBlock) return knownBlock;
 
@@ -398,7 +432,7 @@ export class GithubLicenseReader {
     const scoped: GitHubTreeItem[] = [];
     for (let i = 0; i < treeIndex.licenseBlobs.length; i++) {
       const entry = treeIndex.licenseBlobs[i];
-      if (entry.path !== root?.path && inLicenseScope(entry.path, skillPath)) {
+      if (entry.path !== root?.path && inLicenseScope(entry.path, skillPath, treeIndex.exactSkillMdByDir)) {
         scoped.push(entry);
         if (scoped.length > 4) {
           // Additional distinct notices over budget require review. Never silently drop the tail.
@@ -406,6 +440,11 @@ export class GithubLicenseReader {
         }
       }
     }
+    let firstRestrictedRoot: LicenseAssessment | null = rootDecision?.status === 'restricted' ? rootDecision : null;
+    let hasNonSupplementaryRestrictedRoot = Boolean(
+      rootDecision?.status === 'restricted' && (!root || !RESTRICTIVE_FILENAME_PATTERN.test(root.path))
+    );
+    let hasRedistributableRoot = rootDecision?.status === 'redistributable';
     for (const entry of scoped) {
       if (!REGULAR_BLOB_MODE.test(entry.mode) || (entry.size ?? Infinity) > LICENSE_TEXT_LIMIT) return unknownLicense(entry.path);
       if (rootDecision && entry.sha === root?.sha) {
@@ -417,11 +456,21 @@ export class GithubLicenseReader {
       const content = (insideSkill ? indexed?.contents.get(relative) : undefined) ?? await this.loadText(entry, LICENSE_TEXT_LIMIT, ref);
       const notice = assessLicenseFile(content, entry.path);
       notices.push(notice);
-      // GitHub's license endpoint may recognize just one of several root
-      // notices, or return 404 for a restrictive license visible in the Git tree.
-      if (!entry.path.includes('/') && notice.status === 'restricted') {
-        this.blockingRootNotices.set(ref, notice);
+      if (!entry.path.includes('/')) {
+        if (notice.status === 'redistributable') {
+          hasRedistributableRoot = true;
+        } else if (notice.status === 'restricted') {
+          firstRestrictedRoot ??= notice;
+          if (!RESTRICTIVE_FILENAME_PATTERN.test(entry.path)) {
+            hasNonSupplementaryRestrictedRoot = true;
+          }
+        }
       }
+    }
+    // Block the entire repository only when no verified open-source root license
+    // coexists with a supplementary open-core file (e.g. LICENSE + LICENSE-ENTERPRISE).
+    if (firstRestrictedRoot && (hasNonSupplementaryRestrictedRoot || !hasRedistributableRoot)) {
+      this.blockingRootNotices.set(ref, firstRestrictedRoot);
     }
     const inherited = notices.find(notice => {
       const slashIndex = notice.source.lastIndexOf('/');
@@ -429,5 +478,11 @@ export class GithubLicenseReader {
       return !directory || directory === skillPath || skillPath.startsWith(directory + '/');
     });
     return assessSkillLicense(markdown, notices, rootDecision ?? inherited, skillPath);
+  }
+
+  async hasDiscoverableSkills(ref: string): Promise<boolean> {
+    const tree = await this.trees.get(ref);
+    if (!tree) return false;
+    return getOrBuildRepositoryTreeIndex(tree).discoveredSkillPaths.length > 0;
   }
 }

@@ -5,7 +5,7 @@ import { GithubLicenseReader } from '../workers/shared/github-license';
 import { graphqlBatchRepoMetadata } from '../src/lib/server/github-client/queries';
 import { getLicenseDiscoveryRevision, readLicenseDiscoveryRevision } from '../src/lib/server/cache/license-discovery';
 import { computeSha256Hex } from '../src/lib/server/skill/dedup';
-import { createMigratedDb } from './helpers/migrated-db';
+import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 
 vi.mock('yaml', { spy: true });
 vi.mock('../src/lib/server/github-client/queries', () => ({ graphqlBatchRepoMetadata: vi.fn() }));
@@ -148,6 +148,77 @@ describe('bounded license review using the migrated catalog', () => {
       const result = await auditSkillLicenses({ DB: db, R2: bucket() }, 1_000);
       expect(result).toMatchObject({ reviewed: 2, redistributable: 1, unknown: 1 });
       expect(parseSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('queues canonical reindexing for renamed public repos and refactored skill paths, and rechecks policy-updated blocks', async () => {
+    const { sqlite, db } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    const queued: unknown[] = [];
+    const queue = { send: vi.fn(async (msg: unknown) => { queued.push(msg); }) } as never;
+    try {
+      // 1. Previously blocked open-core repo in github_license_blocks gets scheduled for recheck once
+      sqlite.prepare(`INSERT INTO github_license_blocks(repository, head, blocked, observed_at)
+        VALUES ('opencore/db', 'sha-oc', 1, 500)`).run();
+      sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,
+        license_status,license_label,license_source,license_checked_head,license_checked_commit,license_next_check_at)
+        VALUES ('oc','OpenCore','opencore/db/tool','github','OpenCore','db','skills/tool','sha-oc',
+          'restricted','Proprietary','sha-oc:LICENSE-ENTERPRISE','sha-oc','sha-oc',999_999)`).run();
+
+      // 2. Renamed public repo ('oldorg/oldrepo' -> 'neworg/newrepo') defers blackout while indexing runs
+      sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,
+        license_status,license_label,license_source,license_next_check_at)
+        VALUES ('ren','Renamed','oldorg/oldrepo','github','oldorg','oldrepo','','sha-ren','redistributable','MIT','LICENSE',1)`).run();
+
+      // 3. Refactored skill path ('moved/old' missing at sha-new, but repo still has skills) queues check_skill
+      sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,
+        license_status,license_next_check_at)
+        VALUES ('mov','Moved','mover/repo/old','github','mover','repo','moved/old','sha-old','redistributable',2)`).run();
+
+      vi.mocked(graphqlBatchRepoMetadata).mockImplementation(async (rows) => new Map(rows.map((row) => {
+        if (row.id === 'oc') {
+          return [row.id, { stargazerCount: 10, forkCount: 1, pushedAt: null, visibility: 'PUBLIC', nameWithOwner: 'OpenCore/db', defaultBranchRef: { target: { oid: 'sha-oc' } } }];
+        }
+        if (row.id === 'ren') {
+          return [row.id, { stargazerCount: 50, forkCount: 2, pushedAt: null, visibility: 'PUBLIC', nameWithOwner: 'NewOrg/NewRepo', defaultBranchRef: { target: { oid: 'sha-ren' } } }];
+        }
+        return [row.id, { stargazerCount: 20, forkCount: 1, pushedAt: null, visibility: 'PUBLIC', nameWithOwner: 'mover/repo', defaultBranchRef: { target: { oid: 'sha-new' } } }];
+      })));
+
+      vi.spyOn(GithubLicenseReader.prototype, 'review').mockImplementation(async (_ref, path) => {
+        if (path === 'skills/tool') return { status: 'unknown', label: null, source: 'LICENSE-ENTERPRISE' };
+        return { status: 'unavailable', label: null, source: 'missing_skill' };
+      });
+      vi.spyOn(GithubLicenseReader.prototype, 'observeCurrentRoot').mockResolvedValue({
+        withdrawn: 0,
+        coversPreviousGrant: false,
+      });
+      vi.spyOn(GithubLicenseReader.prototype, 'hasDiscoverableSkills').mockResolvedValue(true);
+
+      const env = { DB: db, R2: bucket(), KV: kv, INDEXING_QUEUE: queue, GITHUB_TOKEN: 'test-token' };
+      const first = await auditSkillLicenses(env, 2_000);
+      expect(first).toMatchObject({ reviewed: 2, unknown: 1, unavailable: 1, deferred: 1 });
+
+      // OpenCore skill recovered from restricted -> unknown
+      expect(sqlite.prepare("SELECT license_status FROM skills WHERE id='oc'").get()?.license_status).toBe('unknown');
+      // Renamed skill kept discoverable for 1h while NewOrg/NewRepo was queued
+      expect(sqlite.prepare("SELECT license_status, license_next_check_at FROM skills WHERE id='ren'").get())
+        .toEqual({ license_status: 'redistributable', license_next_check_at: 2_000 + 3_600_000 });
+      // Both NewOrg/NewRepo and mover/repo were queued for check_skill
+      expect(queued).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'check_skill', repoOwner: 'NewOrg', repoName: 'NewRepo', headSha: 'sha-ren' }),
+        expect.objectContaining({ type: 'check_skill', repoOwner: 'mover', repoName: 'repo', headSha: 'sha-new' }),
+      ]));
+
+      // Once NewOrg/NewRepo is indexed and discoverable, the next audit retires oldorg/oldrepo cleanly
+      sqlite.prepare(`INSERT INTO skills(id,name,slug,source_type,repo_owner,repo_name,skill_path,commit_sha,visibility,license_status)
+        VALUES ('new-ren','Renamed','neworg/newrepo','github','NewOrg','NewRepo','','sha-ren','public','redistributable')`).run();
+      const second = await auditSkillLicenses(env, 2_000 + 3_600_000);
+      expect(second).toMatchObject({ reviewed: 1, unavailable: 1 });
+      expect(sqlite.prepare("SELECT license_status, license_source FROM skills WHERE id='ren'").get())
+        .toEqual({ license_status: 'unavailable', license_source: 'source_unavailable' });
     } finally {
       sqlite.close();
     }

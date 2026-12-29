@@ -9,7 +9,7 @@ vi.mock('../src/lib/server/db/business/stats', () => ({
   syncCategoryPublicStats: syncCategoryPublicStatsMock,
 }));
 
-import { changedContentHead, changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from '../workers/shared/trending/refresh';
+import { changedContentHead, changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics, resolveUpstreamContentRefresh } from '../workers/shared/trending/refresh';
 import { reconcileRepositoryVisibility } from '../workers/shared/trending/repo-visibility';
 import { createMemoryKv, createMigratedDb } from './helpers/migrated-db';
 import {
@@ -89,9 +89,33 @@ describe('upstream content refresh detection and queueing', () => {
     expect(changedContentHead({ ...skill, commit_sha: null }, data)).toBeUndefined();
     expect(changedContentHead({ ...skill, source_type: 'upload' }, data)).toBeUndefined();
     expect(changedContentHead({ ...skill, license_status: 'restricted' }, data)).toBeUndefined();
-    expect(changedContentHead({ ...skill, license_status: 'unavailable' }, data)).toBeUndefined();
+    // An 'unavailable' skill whose commit_sha lags behind HEAD must still trigger a repo scan
+    // so moved SKILL.md paths can be discovered (processed-candidate KV markers stop loops).
+    expect(changedContentHead({ ...skill, license_status: 'unavailable' }, data)).toBe('new-sha');
     expect(changedContentHead(skill, { ...data, visibility: 'PRIVATE' })).toBeUndefined();
     expect(changedContentHead(skill, { ...data, nameWithOwner: 'Org/Renamed' })).toBeUndefined();
+    expect(resolveUpstreamContentRefresh(skill, { ...data, nameWithOwner: 'NewOrg/Renamed' })).toEqual({
+      owner: 'NewOrg',
+      name: 'Renamed',
+      headSha: 'new-sha',
+      renamedFrom: { owner: 'org', name: 'repo' },
+    });
+  });
+
+  it('skips queueing repos already marked processed at the target headSha in KV', async () => {
+    const { kv } = createMemoryKv();
+    await kv.put('indexing:processed:acme/done::sha-done', '1');
+    const sent: unknown[] = [];
+    const env = {
+      KV: kv,
+      INDEXING_QUEUE: { send: vi.fn(async (msg: unknown) => { sent.push(msg); }) } as never,
+    };
+    const queued = await queueChangedContentRefreshes(env, [
+      { owner: 'Acme', name: 'Done', headSha: 'sha-done' },
+      { owner: 'Acme', name: 'Fresh', headSha: 'sha-fresh' },
+    ], 1_700_000_000_000);
+    expect(queued).toBe(1);
+    expect(sent).toEqual([expect.objectContaining({ repoOwner: 'Acme', repoName: 'Fresh', headSha: 'sha-fresh' })]);
   });
 
   it('deduplicates by repo@headSha across runs and enforces per-run cap', async () => {

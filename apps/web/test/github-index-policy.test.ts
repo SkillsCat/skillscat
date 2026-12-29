@@ -434,4 +434,38 @@ describe('repository availability in background workers', () => {
       await expect(index(db,'future')).rejects.toThrow(/excluded/);
     } finally { sqlite.close(); }
   });
+
+  it('queues canonical reindexing on 301 repository redirects during the visibility sweep without hiding the source', async () => {
+    const { db, sqlite } = createMigratedDb();
+    const { kv } = createMemoryKv();
+    const queued: unknown[] = [];
+    const r2 = { head: async () => null, put: async () => ({ etag: 'lock' }),
+      delete: async () => {}, list: async () => ({ objects: [], truncated: false }) };
+    const env = {
+      DB: db,
+      KV: kv,
+      R2: r2,
+      INDEXING_QUEUE: { send: vi.fn(async (msg: unknown) => { queued.push(msg); }) },
+    } as unknown as Parameters<typeof reconcileRepositoryVisibility>[0];
+    try {
+      const created = await index(db, '');
+      sqlite.prepare('UPDATE skills SET license_next_check_at = ? WHERE id = ?').run(Date.now() + 14 * 86_400_000, created.id);
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(null, {
+        status: 301,
+        headers: { location: 'https://github.com/NewAlice/NewKit' },
+      })));
+      expect(await reconcileRepositoryVisibility(env)).toBe(0);
+      expect(await getRepositoryExclusion(db, 'Alice', 'Kit')).toBeNull();
+      expect(queued).toEqual([expect.objectContaining({
+        type: 'check_skill',
+        repoOwner: 'NewAlice',
+        repoName: 'NewKit',
+      })]);
+      // Second sweep deduplicates via KV
+      await reconcileRepositoryVisibility(env);
+      expect(queued).toHaveLength(1);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

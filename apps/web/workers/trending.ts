@@ -36,7 +36,8 @@ import type {
   ClassificationMessage,
 } from './shared/types';
 import { TIER_CONFIG } from './shared/types';
-import { changedContentHead, changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics } from './shared/trending/refresh';
+import { buildProcessedCandidateKey } from './shared/indexing-candidate';
+import { changedLicenseHead, getSkillRefreshSelectColumns, resolveRefreshRepoMetrics, resolveUpstreamContentRefresh } from './shared/trending/refresh';
 import { buildGithubSkillR2Key } from '../src/lib/skill-path';
 import {
   loadPublicStatsLive,
@@ -287,6 +288,7 @@ export interface ChangedContentRepo {
   owner: string;
   name: string;
   headSha: string;
+  renamedFrom?: { owner: string; name: string };
 }
 
 interface SkillRefreshRunResult {
@@ -301,20 +303,16 @@ function collectChangedContentRepo(
   skill: SkillRecord,
   ghData: GitHubGraphQLRepoData | undefined
 ): void {
-  const headSha = changedContentHead(skill, ghData);
-  if (!headSha) return;
-  const key = getRepoMetricSyncKey(skill.repo_owner, skill.repo_name);
+  const refreshTarget = resolveUpstreamContentRefresh(skill, ghData);
+  if (!refreshTarget) return;
+  const key = getRepoMetricSyncKey(refreshTarget.owner, refreshTarget.name);
   if (!target.has(key)) {
-    target.set(key, {
-      owner: skill.repo_owner,
-      name: skill.repo_name,
-      headSha,
-    });
+    target.set(key, refreshTarget);
   }
 }
 
 export async function queueChangedContentRefreshes(
-  env: Pick<TrendingEnv, 'INDEXING_QUEUE' | 'KV' | 'TRENDING_CONTENT_REFRESH_MAX_REPOS'>,
+  env: Pick<TrendingEnv, 'INDEXING_QUEUE' | 'KV' | 'TRENDING_CONTENT_REFRESH_MAX_REPOS'> & { DB?: D1Database },
   repos: ChangedContentRepo[],
   now = Date.now()
 ): Promise<number> {
@@ -337,8 +335,9 @@ export async function queueChangedContentRefreshes(
     seen.add(repoKey);
 
     const dedupeKey = `${CONTENT_REFRESH_DEDUP_KEY_PREFIX}${repoKey}:${repo.headSha}`;
+    const processedKey = buildProcessedCandidateKey(repo.owner, repo.name, null, repo.headSha);
     try {
-      if (await env.KV.get(dedupeKey)) {
+      if (await env.KV.get(dedupeKey) || await env.KV.get(processedKey)) {
         continue;
       }
 
@@ -353,6 +352,16 @@ export async function queueChangedContentRefreshes(
       await env.KV.put(dedupeKey, '1', {
         expirationTtl: CONTENT_REFRESH_DEDUP_TTL_SECONDS,
       });
+      if (repo.renamedFrom && env.DB) {
+        await env.DB.prepare(`
+          UPDATE skills INDEXED BY skills_github_repo_metrics_idx
+          SET license_next_check_at = ?
+          WHERE source_type = 'github'
+            AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE
+            AND github_hidden_visibility IS NULL
+            AND (license_next_check_at IS NULL OR license_next_check_at > ?)
+        `).bind(now + 15 * 60_000, repo.renamedFrom.owner, repo.renamedFrom.name, now + 15 * 60_000).run();
+      }
       queued += 1;
     } catch (error) {
       console.warn(`Failed to queue upstream content refresh for ${repo.owner}/${repo.name}:`, error);

@@ -71,6 +71,56 @@ export function changedLicenseHead(
   return head;
 }
 
+export interface UpstreamContentRefreshTarget {
+  owner: string;
+  name: string;
+  headSha: string;
+  renamedFrom?: { owner: string; name: string };
+}
+
+function parseNameWithOwner(nameWithOwner: string | null | undefined): { owner: string; name: string } | null {
+  if (!nameWithOwner) return null;
+  const parts = nameWithOwner.trim().split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  return { owner: parts[0], name: parts[1] };
+}
+
+/**
+ * Resolve upstream content refreshes for public GitHub repositories:
+ * - Same canonical repository whose HEAD moved past commit_sha (including rows
+ *   previously marked 'unavailable' after a SKILL.md directory refactor, so the
+ *   new path can be discovered; KV processed-candidate markers prevent loops).
+ * - Renamed or transferred public repositories (nameWithOwner !== repo_owner/repo_name),
+ *   returning the new canonical owner/name so indexing can ingest the renamed repo.
+ */
+export function resolveUpstreamContentRefresh(
+  skill: Pick<SkillRecord, 'source_type' | 'repo_owner' | 'repo_name' | 'commit_sha' | 'license_status'>,
+  data?: Pick<GitHubGraphQLRepoData, 'nameWithOwner' | 'visibility' | 'defaultBranchRef'>
+): UpstreamContentRefreshTarget | undefined {
+  if (skill.source_type && skill.source_type !== 'github') return;
+  if (skill.license_status === 'restricted') return;
+  if (!skill.repo_owner || !skill.repo_name) return;
+  const head = data?.defaultBranchRef?.target?.oid;
+  if (!head || data?.visibility !== 'PUBLIC') return;
+  const canonical = parseNameWithOwner(data.nameWithOwner);
+  if (!canonical) return;
+  const renamed = `${canonical.owner}/${canonical.name}`.toLowerCase() !== `${skill.repo_owner}/${skill.repo_name}`.toLowerCase();
+  if (renamed) {
+    return {
+      owner: canonical.owner,
+      name: canonical.name,
+      headSha: head,
+      renamedFrom: { owner: skill.repo_owner, name: skill.repo_name },
+    };
+  }
+  if (!skill.commit_sha || skill.commit_sha === head) return;
+  return {
+    owner: skill.repo_owner,
+    name: skill.repo_name,
+    headSha: head,
+  };
+}
+
 /**
  * Detect when a public GitHub repository's default branch HEAD has moved past
  * the commit SHA indexed for this skill, so trending can enqueue an upstream
@@ -80,11 +130,6 @@ export function changedContentHead(
   skill: Pick<SkillRecord, 'source_type' | 'repo_owner' | 'repo_name' | 'commit_sha' | 'license_status'>,
   data?: Pick<GitHubGraphQLRepoData, 'nameWithOwner' | 'visibility' | 'defaultBranchRef'>
 ): string | undefined {
-  if (skill.source_type && skill.source_type !== 'github') return;
-  if (skill.license_status === 'restricted' || skill.license_status === 'unavailable') return;
-  const head = data?.defaultBranchRef?.target?.oid;
-  if (!head || !skill.commit_sha || skill.commit_sha === head) return;
-  if (data?.visibility !== 'PUBLIC') return;
-  if (data.nameWithOwner?.toLowerCase() !== `${skill.repo_owner}/${skill.repo_name}`.toLowerCase()) return;
-  return head;
+  const target = resolveUpstreamContentRefresh(skill, data);
+  return target && !target.renamedFrom ? target.headSha : undefined;
 }
