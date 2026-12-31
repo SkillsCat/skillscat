@@ -2289,6 +2289,7 @@
   .action-btn {
     flex: 1 1 auto;
     min-width: 0;
+    font-family: var(--font-button);
     white-space: nowrap;
   }
 
@@ -2383,6 +2384,7 @@
     align-items: center;
     justify-content: center;
     padding: 0.3125rem 0.75rem;
+    font-family: var(--font-button);
     font-size: 0.75rem;
     font-weight: 600;
     color: var(--fg-muted);

@@ -368,6 +368,7 @@
     gap: 0.75rem;
     width: 100%;
     padding: 0.875rem 1.25rem;
+    font-family: var(--font-button);
     font-size: 0.9375rem;
     font-weight: 600;
     border-radius: 9999px;

@@ -79,9 +79,10 @@
     align-items: center;
     gap: 0.5rem;
     padding: 0.5rem 1rem;
+    font-family: var(--font-button);
     font-size: 0.875rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--primary-foreground);
     background-color: var(--primary);
     border: none;
     border-radius: var(--radius-full);

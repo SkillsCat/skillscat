@@ -579,9 +579,10 @@
     align-items: center;
     gap: 0.5rem;
     padding: 0.5rem 0.875rem;
+    font-family: var(--font-button);
     font-size: 0.875rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--primary-foreground);
     background-color: var(--primary);
     border: none;
     border-radius: var(--radius-full);
@@ -695,9 +696,10 @@
     width: 100%;
     padding: 0.625rem 1rem;
     min-height: 40px;
+    font-family: var(--font-button);
     font-size: 0.875rem;
     font-weight: 600;
-    color: #fff;
+    color: var(--primary-foreground);
     background: var(--primary);
     border: 2px solid var(--primary);
     border-radius: var(--radius-full);

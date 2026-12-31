@@ -38,6 +38,7 @@ export default defineConfig({
       },
       primary: {
         DEFAULT: 'var(--primary)',
+        foreground: 'var(--primary-foreground)',
         hover: 'var(--primary-hover)',
         active: 'var(--primary-active)',
         subtle: 'var(--primary-subtle)'
@@ -71,11 +72,11 @@ export default defineConfig({
   },
   shortcuts: {
     // 按钮基础
-    'btn': 'inline-flex items-center justify-center font-medium transition-all duration-150 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed',
+    'btn': 'inline-flex items-center justify-center font-semibold transition-all duration-150 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed',
     'btn-sm': 'h-8 px-3 text-sm',
     'btn-md': 'h-10 px-4 text-base',
     'btn-lg': 'h-12 px-6 text-lg',
-    'btn-primary': 'bg-primary text-fg-on-emphasis hover:bg-primary-hover active:bg-primary-active hover:-translate-y-0.5',
+    'btn-primary': 'bg-primary text-primary-foreground hover:bg-primary-hover active:bg-primary-active hover:-translate-y-0.5',
     'btn-secondary': 'bg-bg-subtle text-fg hover:bg-bg-muted border border-border',
     'btn-ghost': 'bg-transparent text-fg hover:bg-bg-muted',
 

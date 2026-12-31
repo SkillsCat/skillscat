@@ -149,7 +149,7 @@
     font-weight: 600;
     line-height: 20px;
     text-align: center;
-    color: white;
+    color: var(--primary-foreground);
     background: var(--primary);
     border-radius: 9999px;
   }

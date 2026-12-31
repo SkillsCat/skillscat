@@ -87,9 +87,10 @@
     display: inline-flex;
     align-items: center;
     gap: 0.375rem;
+    font-family: var(--font-button);
     font-size: 0.875rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--primary-foreground);
     text-decoration: none;
     padding: 0.5rem 1rem;
     background-color: var(--primary);
@@ -115,6 +116,5 @@
 
   :global(.dark) .view-all-link {
     --btn-shadow-color: oklch(40% 0.20 55);
-    color: #ffffff;
   }
 </style>

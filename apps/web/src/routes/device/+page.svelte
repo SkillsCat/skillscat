@@ -443,6 +443,7 @@
     gap: 0.75rem;
     width: 100%;
     padding: 0.875rem 1.25rem;
+    font-family: var(--font-button);
     font-size: 0.9375rem;
     font-weight: 600;
     border-radius: 9999px;
@@ -483,13 +484,14 @@
   .btn-verify {
     width: 100%;
     padding: 0.875rem 1.25rem;
+    font-family: var(--font-button);
     font-size: 0.9375rem;
     font-weight: 600;
     border-radius: 0.5rem;
     cursor: pointer;
     border: none;
     background: var(--primary);
-    color: white;
+    color: var(--primary-foreground);
     transition: opacity 0.15s ease;
   }
 

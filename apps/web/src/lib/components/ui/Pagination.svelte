@@ -231,7 +231,7 @@
     padding: 0.5rem 0.75rem;
     font-size: 0.875rem;
     font-weight: 600;
-    font-family: var(--font-sans);
+    font-family: var(--font-button);
     color: var(--fg);
     background: var(--bg-subtle);
     border: 2px solid var(--border);
@@ -343,7 +343,7 @@
     padding: 0.5rem 0.75rem;
     font-size: 0.875rem;
     font-weight: 600;
-    font-family: var(--font-sans);
+    font-family: var(--font-button);
     color: var(--on-orange);
     background: var(--primary);
     border: none;

@@ -183,8 +183,9 @@
     border: 1px solid var(--primary);
     border-radius: 999px;
     background: var(--primary);
-    color: #fff;
-    font-weight: 700;
+    color: var(--primary-foreground);
+    font-family: var(--font-button);
+    font-weight: 600;
     cursor: pointer;
     transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
   }

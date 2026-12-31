@@ -72,6 +72,7 @@
     display: inline-flex;
     align-items: center;
     gap: 0.5rem;
+    font-family: var(--font-button);
     font-weight: 600;
     background: var(--primary);
     color: var(--on-orange);

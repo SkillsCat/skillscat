@@ -343,6 +343,7 @@
     align-items: center;
     gap: 0.375rem;
     padding: 0.5rem 1rem;
+    font-family: var(--font-button);
     font-size: 0.875rem;
     font-weight: 600;
     color: var(--on-orange);

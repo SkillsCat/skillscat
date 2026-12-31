@@ -147,6 +147,7 @@
 
   /* ===== 字体 - Poppins ===== */
   --font-sans: 'Poppins', 'Poppins-fallback', ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-button: ui-rounded, 'Arial Rounded MT Bold', var(--font-sans);
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Menlo, Monaco, Consolas, monospace;
   --font-display: 'Poppins', 'Poppins-fallback', var(--font-sans);
 
@@ -210,9 +211,10 @@
   /* ===== 主题色 ===== */
   --primary: oklch(75% 0.16 55);
   --primary-text: oklch(84% 0.115 58);
+  --on-orange: #000;
   --destructive-text: oklch(80% 0.12 25);
   --success-text: oklch(82% 0.14 150);
-  --primary-foreground: oklch(15% 0.015 85);
+  --primary-foreground: var(--on-orange);
   --primary-hover: oklch(80% 0.17 55);
   --primary-active: oklch(85% 0.18 55);
   --primary-subtle: oklch(25% 0.08 55);
@@ -341,6 +343,7 @@ html {
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
+  font-family: var(--font-button);
   font-weight: 600;
   border: none;
   cursor: pointer;
