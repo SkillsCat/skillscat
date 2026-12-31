@@ -1,6 +1,5 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { rightsCopy } from '$lib/i18n/rights';
   import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
   import SEO from '$lib/components/common/SEO.svelte';
@@ -1068,10 +1067,6 @@
           </a>
         {/if}
       </div>
-      <a
-        class="mt-3 inline-block text-sm text-fg-muted hover:text-fg underline underline-offset-2 transition-colors"
-        href={i18n.href('/support')}
-      >{rightsCopy[i18n.locale()].title}</a>
     {/snippet}
 
     {#snippet renderInstallCard()}
@@ -1450,12 +1445,21 @@
               </span>
             {/if}
 
-            <span class="skill-meta-item">
-              <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              {i18n.t(copy.updated, { time: formatRelativeTime(data.skill.updatedAt) })}
-            </span>
+            <div class="skill-meta-end">
+              <span class="skill-meta-item">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+                {i18n.t(copy.updated, { time: formatRelativeTime(data.skill.updatedAt) })}
+              </span>
+
+              <a class="skill-meta-item" href={i18n.href('/support')} aria-label={copy.reportSkill}>
+                <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 22V4c6-5 10 5 16 0v11c-6 5-10-5-16 0" />
+                </svg>
+                {copy.report}
+              </a>
+            </div>
           </div>
         </div>
 
@@ -2211,6 +2215,20 @@
     color: var(--primary);
   }
 
+  .skill-meta-end {
+    display: flex;
+    flex: auto;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: inherit;
+  }
+
+  .skill-meta-end a {
+    padding-block: 0.5rem;
+    margin-block: -0.5rem;
+  }
+
   /* Download Button */
   .download-btn {
     --btn-shadow-offset: 4px;
@@ -2896,10 +2914,11 @@
     }
 
     .skill-meta {
-      gap: 0.75rem;
+      gap: 0.75rem 0.5rem;
     }
 
     .skill-meta-item {
+      gap: 0.25rem;
       font-size: 0.8125rem;
     }
 
