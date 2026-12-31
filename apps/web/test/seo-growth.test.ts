@@ -224,10 +224,12 @@ describe('idle and repair work budgets', () => {
   it('issues no external requests when the shared discovery allowance is exhausted', async () => {
     const { db, sqlite } = createMigratedDb();
     const { kv } = createMemoryKv();
-    await reserveDiscoveryAllowance(db, 500, 500);
-    const fetch = vi.spyOn(globalThis, 'fetch');
+    const dailyMax = 500;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected discovery request'));
     try {
-      await githubEventsWorker.scheduled({} as never, { DB: db, KV: kv } as never, {} as never);
+      expect(await reserveDiscoveryAllowance(db, dailyMax, dailyMax)).toBe(dailyMax);
+      const env = { DB: db, KV: kv, DISCOVERY_MAX_QUEUED_PER_DAY: String(dailyMax) };
+      await githubEventsWorker.scheduled({} as never, env as never, {} as never);
       expect(fetch).not.toHaveBeenCalled();
     } finally { fetch.mockRestore(); sqlite.close(); }
   });
